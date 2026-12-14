@@ -15,7 +15,8 @@ $ver = $version.Split('.')
 $lua = Get-Content -LiteralPath "$plugin/Info.lua" -Encoding utf8 -Raw
 if (!$ChannelConfig) { $ChannelConfig = "$app/updates/Client/Release.json" }
 $update = Get-Content -LiteralPath $ChannelConfig -Raw | ConvertFrom-Json
-if (!$lua.Contains("major = $($ver[0]), minor = $($ver[1]), revision = $($ver[2]),") -or $update.installedVersion -ne $version) {throw 'Version mismatch between Lua, Rust and updater'}
+$runtimeVersion = (Get-Content -LiteralPath "$plugin/PreviewGeneratorVersion.lua" -Encoding utf8 -Raw).Trim()
+if ($runtimeVersion -cne "return '$version'" -or !$lua.Contains("major = $($ver[0]), minor = $($ver[1]), revision = $($ver[2]),") -or $update.installedVersion -ne $version) {throw 'Version mismatch between Lua, Rust and updater'}
 # Keep local workspace and Cargo registry paths out of panic messages.
 $previousFlags = $env:CARGO_ENCODED_RUSTFLAGS
 try {
@@ -37,6 +38,8 @@ $release = Join-Path $projectRoot "output/lightroom-preview-generator-$version"
 $setupName = "PreviewGenerator-Setup-$version-x64.exe"
 New-Item -ItemType Directory -Force -Path "$bin/updates",$release | Out-Null
 Get-ChildItem -LiteralPath $plugin -File | Where-Object Extension -In '.lua','.txt' | Copy-Item -Destination $stage
+New-Item -ItemType Directory -Path "$stage/ExportPresets" | Out-Null
+Copy-Item -LiteralPath "$plugin/ExportPresets/Oryginały RAW + WebP.lrtemplate" -Destination "$stage/ExportPresets"
 Copy-Item -LiteralPath $ChannelConfig -Destination "$bin/updates/Release.json"
 # Public HTTPS builds do not need a script host on the photographer's PC.
 if ($update.deliveryMode -ceq 'download' -and !$update.installerSignerSha256.Count) {

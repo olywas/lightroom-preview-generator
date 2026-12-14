@@ -14,7 +14,7 @@ for extension in ([=[
     supported[extension] = true
 end
 
-local function supportedFile(name)
+function Catalog.supportedFile(name)
     return supported[LrPathUtils.extension(name):lower()]
 end
 
@@ -22,14 +22,18 @@ function Catalog.pathKey(path)
     return LrStringUtils.lower((path:gsub('/', '\\'):gsub('\\+$', '')))
 end
 
-local function photoPath(path)
+local function validName(name)
+    return name and name ~= '' and not name:find('[%z\1-\31:/\\]')
+end
+
+function Catalog.photoPath(path)
     if type(path) ~= 'string' or not LrPathUtils.isAbsolute(path) then return nil end
     local parent, name = LrPathUtils.parent(path), LrPathUtils.leafName(path)
-    if not parent or parent == '' or not name or name == '' or name:find('[%z\1-\31:/\\]') then return nil end
+    if not parent or parent == '' or not validName(name) then return nil end
     return parent, name
 end
 
-local function photoRating(item)
+function Catalog.photoRating(item)
     local rating = item.rating
     if rating == nil then return 0 end
     if type(rating) == 'number' and rating >= 0 and rating <= 5 and rating % 1 == 0 then return rating end
@@ -37,32 +41,69 @@ end
 
 local metadataKeys = { 'path', 'rating', 'isVirtualCopy' }
 
-local function folderRatings(catalog, folder, folderKey, originals, selectedNames)
+local function scanFolder(folder)
+    local scan = { count = 0, unsupported = 0, names = {}, paths = {} }
+    for path in LrFileUtils.files(folder) do
+        local name = LrPathUtils.leafName(path)
+        if Catalog.supportedFile(name) then
+            local key = LrStringUtils.lower(name)
+            if scan.names[key] then scan.duplicate = true end
+            local original = { name = name }
+            scan.names[key] = original
+            if validName(name) then scan.paths[path] = original end
+            scan.count = scan.count + 1
+        else
+            scan.unsupported = scan.unsupported + 1
+        end
+    end
+    return scan
+end
+
+local function entryForPath(scan, path, folderKey)
+    local original = scan.paths[path]
+    if original then return original, true end
+    local parent, name = Catalog.photoPath(path)
+    if not parent then return nil, false end
+    if Catalog.pathKey(parent) ~= folderKey then return nil, true end
+    return scan.names[LrStringUtils.lower(name)], true
+end
+
+local function folderRatings(catalog, folder, folderKey, scan, selectionMetadata)
     local catalogFolder = catalog.getFolderByPath and catalog:getFolderByPath(folder)
     local photos = catalogFolder and catalogFolder.getPhotos and catalogFolder:getPhotos(false)
     if not photos then return nil end
-    if #photos == 0 then return {}, 0 end
 
-    local metadata = catalog:batchGetRawMetadata(photos, metadataKeys)
-    local available, included = {}, {}
-    local rated = 0
+    local remaining = {}
     for _, photo in ipairs(photos) do
+        if not selectionMetadata[photo] then remaining[#remaining + 1] = photo end
+    end
+    if #remaining == 0 then return {}, 0, 'complete' end
+
+    local metadata = catalog:batchGetRawMetadata(remaining, metadataKeys)
+    if type(metadata) ~= 'table' then return nil end
+    local available, status = {}, 'complete'
+    local rated = 0
+    for _, photo in ipairs(remaining) do
         local item = metadata[photo]
-        if item and item.isVirtualCopy == false then
-            local parent, name = photoPath(item.path)
-            if parent and Catalog.pathKey(parent) == folderKey then
-                local key = LrStringUtils.lower(name)
-                local original = originals[key]
-                local rating = photoRating(item)
-                if original and not selectedNames[key] and not included[key] and rating then
-                    included[key] = true
+        if type(item) ~= 'table' or type(item.isVirtualCopy) ~= 'boolean' then
+            status = 'partial'
+        elseif not item.isVirtualCopy then
+            local original, valid = entryForPath(scan, item.path, folderKey)
+            if not valid then
+                status = 'partial'
+            elseif original and not original.included then
+                local rating = Catalog.photoRating(item)
+                if rating then
+                    original.included = true
                     if rating > 0 then rated = rated + 1 end
-                    available[#available + 1] = { name = original, rating = rating, selected = false }
+                    available[#available + 1] = { name = original.name, rating = rating, selected = false }
+                else
+                    status = 'partial'
                 end
             end
         end
     end
-    return available, rated
+    return available, rated, status
 end
 
 function Catalog.collect()
@@ -84,18 +125,18 @@ function Catalog.collect()
         local item = metadata[photo]
         if not item or type(item.isVirtualCopy) ~= 'boolean' then return nil, 'LR_SELECTION_READ_FAILED' end
         if item.isVirtualCopy then return nil, 'LR_SELECTION_VIRTUAL_COPY' end
-        local parent, name = photoPath(item.path)
+        local parent, name = Catalog.photoPath(item.path)
         if not parent then return nil, 'LR_SELECTION_INVALID_PATH' end
         local key = Catalog.pathKey(parent)
         if folderKey and key ~= folderKey then return nil, 'LR_SELECTION_MIXED_FOLDERS' end
         folder, folderKey = folder or parent, key
-        if not supportedFile(name) then return nil, 'LR_SELECTION_SOURCE_UNSUPPORTED' end
+        if not Catalog.supportedFile(name) then return nil, 'LR_SELECTION_SOURCE_UNSUPPORTED' end
 
         local nameKey = LrStringUtils.lower(name)
         if names[nameKey] then return nil, 'LR_SELECTION_DUPLICATE_NAME' end
         names[nameKey] = true
 
-        local rating = photoRating(item)
+        local rating = Catalog.photoRating(item)
         if not rating then return nil, 'LR_SELECTION_INVALID_RATING' end
         if rating > 0 then rated = rated + 1 end
         records[#records + 1] = { key = nameKey, rating = rating, selected = true }
@@ -103,40 +144,36 @@ function Catalog.collect()
     if not includesActive or catalog:getTargetPhoto() ~= active then return nil, 'LR_SELECTION_CHANGED' end
     if LrFileUtils.exists(folder) ~= 'directory' then return nil, 'LR_SELECTION_FOLDER_UNAVAILABLE' end
 
-    local originalCount = 0
-    local originals = {}
-    local duplicate = false
-    for path in LrFileUtils.files(folder) do
-        local name = LrPathUtils.leafName(path)
-        if supportedFile(name) then
-            local key = LrStringUtils.lower(name)
-            if originals[key] then duplicate = true end
-            originals[key] = name
-            originalCount = originalCount + 1
-        end
-    end
-    if duplicate then return nil, 'LR_SELECTION_DUPLICATE_NAME' end
+    local scanned, scan = LrTasks.pcall(scanFolder, folder)
+    if not scanned then return nil, 'LR_SELECTION_FOLDER_SCAN_FAILED' end
+    if scan.duplicate then return nil, 'LR_SELECTION_DUPLICATE_NAME' end
     for _, record in ipairs(records) do
-        local original = originals[record.key]
+        local original = scan.names[record.key]
         if not original then return nil, 'LR_SELECTION_SOURCE_MISSING' end
-        record.name = original
+        original.included = true
+        record.name = original.name
         record.key = nil
     end
 
     local selectedCount = #records
-    local read, extra, extraRated = LrTasks.pcall(folderRatings, catalog, folder, folderKey, originals, names)
-    local folderRatingsAvailable = read and extra ~= nil
-    if folderRatingsAvailable then
-        for _, record in ipairs(extra) do records[#records + 1] = record end
-        rated = rated + extraRated
+    local folderRatingsStatus = 'complete'
+    if selectedCount < scan.count then
+        local read, extra, extraRated, status = LrTasks.pcall(folderRatings, catalog, folder, folderKey, scan, metadata)
+        folderRatingsStatus = 'unavailable'
+        if read and extra then
+            for _, record in ipairs(extra) do records[#records + 1] = record end
+            rated = rated + extraRated
+            folderRatingsStatus = status
+        end
     end
 
     return {
         folder = folder,
-        originalCount = originalCount,
+        originalCount = scan.count,
+        unsupportedCount = scan.unsupported,
         selectedCount = selectedCount,
         rated = rated,
-        folderRatingsAvailable = folderRatingsAvailable,
+        folderRatingsStatus = folderRatingsStatus,
         photos = records,
     }
 end

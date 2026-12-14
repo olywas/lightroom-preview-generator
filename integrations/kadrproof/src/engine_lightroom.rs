@@ -12,6 +12,7 @@ enum Mode {
     Generate,
     Ratings,
     Replace,
+    Export,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -57,6 +58,7 @@ pub fn lightroom(
         "generate" => Mode::Generate,
         "ratings" => Mode::Ratings,
         "replace" => Mode::Replace,
+        "export" => Mode::Export,
         _ => {
             return Err(lr_error(
                 "LR_SELECTION_MODE",
@@ -65,6 +67,9 @@ pub fn lightroom(
         }
     };
     validate_quality(quality)?;
+    if mode == Mode::Export && destination.is_some() {
+        return Err(overlapping_output());
+    }
     let (source, _source_guards) = source_folder(folder)?;
     let canonical_source = canonical_path(&source)?;
     let source_comparison = path_comparison(&canonical_source);
@@ -91,7 +96,13 @@ pub fn lightroom(
         return Err(overlapping_output());
     }
 
-    let sources = discover(&source, cancel)?;
+    let exported = (mode == Mode::Export)
+        .then(|| export_stamps(&source, ratings, cancel))
+        .transpose()?;
+    let sources = match &exported {
+        Some(stamps) => stamps.keys().map(|name| source.join(name)).collect(),
+        None => discover(&source, cancel)?,
+    };
     let mut summary = Summary {
         total: sources.len(),
         generated: 0,
@@ -112,7 +123,10 @@ pub fn lightroom(
     let names = source_names(&sources)?;
     check_ratings(ratings, &names)?;
 
-    let existing = if separate {
+    let existing = if mode == Mode::Export {
+        Directory::open_optional(&summary.output_dir)
+            .map_err(|error| output_problem(&error).display())?
+    } else if separate {
         match Directory::open_optional(&summary.output_dir)
             .map_err(|error| output_problem(&error).display())?
         {
@@ -151,14 +165,49 @@ pub fn lightroom(
 
     let previous = read_selection(&output)?;
     let (sequence, active) = active_manifest(&output)?;
+    if let Some(exported) = &exported {
+        let same_set = match (&active, &previous) {
+            (None, None) => {
+                sequence == 0
+                    && session
+                        .as_ref()
+                        .is_none_or(|session| session.initial_quality == quality)
+            }
+            (Some((active_sequence, manifest)), Some(previous)) => {
+                *active_sequence == sequence
+                    && previous.selection.manifest == manifest_name(sequence)
+                    && previous.manifest == *manifest
+                    && manifest.quality == quality
+                    && exported.len() == manifest.files.len()
+                    && manifest
+                        .files
+                        .iter()
+                        .all(|(name, preview)| exported.get(name.as_str()) == Some(&preview.source))
+                    && previous
+                        .selection
+                        .files
+                        .values()
+                        .all(|entry| entry.selected)
+            }
+            _ => false,
+        };
+        if !same_set {
+            return Err(lr_error(
+                "LR_EXPORT_SET_CONFLICT",
+                "Folder zawiera zestaw z innymi zdjęciami, jakością lub zaznaczeniem. Wybierz inny folder w oknie eksportu Lightrooma.",
+            ));
+        }
+    }
     let current = active.as_ref().map(|(_, manifest)| manifest);
-    summary.quality = current
-        .map(|manifest| manifest.quality)
-        .or_else(|| session.as_ref().map(|session| session.initial_quality))
-        .unwrap_or(quality);
+    if mode != Mode::Export {
+        summary.quality = current
+            .map(|manifest| manifest.quality)
+            .or_else(|| session.as_ref().map(|session| session.initial_quality))
+            .unwrap_or(quality);
+    }
     summary.output_dir = images_path(&output.path);
 
-    if mode == Mode::Ratings {
+    if mode == Mode::Ratings || (mode == Mode::Export && active.is_some()) {
         let previous = previous.as_ref().ok_or_else(no_selection)?;
         let notes = &previous.selection;
         let Some((active_sequence, manifest)) = active.as_ref() else {
@@ -170,7 +219,14 @@ pub fn lightroom(
         let images = Directory::open(&summary.output_dir)
             .map_err(|error| output_problem(&error).display())?;
         emit(summary.progress(None));
-        let verified = verify_set(&source, &names, &images, manifest, cancel)?;
+        let verified = verify_set(
+            &source,
+            &names,
+            &images,
+            manifest,
+            exported.as_ref(),
+            cancel,
+        )?;
         summary.cancelled = !verified;
         if verified {
             let (hash, on_disk) =
@@ -210,7 +266,7 @@ pub fn lightroom(
             .map_err(|error| output_problem(&error).display())?;
     }
     if session.is_none() {
-        let initial_quality = if separate {
+        let initial_quality = if separate || mode == Mode::Export {
             quality
         } else {
             load_legacy_quality(&source)?.unwrap_or(quality)
@@ -234,7 +290,12 @@ pub fn lightroom(
         &image_directory
     };
 
-    let (files, failures) = collect_previews(&sources, images, &mut summary, cancel, &mut emit)?;
+    let (files, failures) =
+        collect_previews(&sources, images, &mut summary, cancel, &mut |progress| {
+            if mode != Mode::Export || progress.processed < progress.total {
+                emit(progress);
+            }
+        })?;
     if summary.cancelled {
         return Ok(summary);
     }
@@ -260,7 +321,14 @@ pub fn lightroom(
         quality: summary.quality,
         files,
     };
-    summary.cancelled = !verify_set(&source, &names, images, &manifest, cancel)?;
+    summary.cancelled = !verify_set(
+        &source,
+        &names,
+        images,
+        &manifest,
+        exported.as_ref(),
+        cancel,
+    )?;
     if !summary.cancelled {
         let session = SelectionSession {
             output: &output,
@@ -270,6 +338,9 @@ pub fn lightroom(
         };
         commit_selection(session, &manifest, ratings, mode)?;
         summary.available_output = Some((summary.quality, images.path.clone()));
+        if mode == Mode::Export {
+            emit(summary.progress(None));
+        }
     }
     Ok(summary)
 }
@@ -316,6 +387,49 @@ fn source_names(sources: &[PathBuf]) -> Result<BTreeSet<&str>, String> {
         }
     }
     Ok(names)
+}
+
+fn export_stamps<'a>(
+    source: &Path,
+    ratings: &'a BTreeMap<String, (u8, bool)>,
+    cancel: &AtomicBool,
+) -> Result<BTreeMap<&'a str, SourceStamp>, String> {
+    let mut stamps = BTreeMap::new();
+    for (name, &(_, selected)) in ratings {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let path = Path::new(name);
+        if !selected
+            || path.file_name() != Some(OsStr::new(name))
+            || name.contains([':', '*', '?', '"', '<', '>', '|'])
+            || name.contains(char::is_control)
+            || !supported_source(path)
+        {
+            return Err(unmatched_names());
+        }
+        stamps.insert(name.as_str(), exported_stamp(&source.join(path))?);
+    }
+    Ok(stamps)
+}
+
+fn exported_stamp(path: &Path) -> Result<SourceStamp, String> {
+    let unavailable = |error: io::Error| {
+        Diagnostic::new(
+            "LR_EXPORT_FILE_UNAVAILABLE",
+            "export",
+            "Nie można potwierdzić pliku z eksportu. Sprawdź jego nazwę i dostępność na dysku.",
+        )
+        .io(&error)
+        .display()
+    };
+    let stamp = storage::source_attributes(path).map_err(unavailable)?;
+    let actual = fs::canonicalize(path).map_err(unavailable)?;
+    // Windows accepts case-insensitive spelling and may accept a short-name alias.
+    if actual.file_name() != path.file_name() {
+        return Err(unavailable(io::Error::other("inna nazwa pliku na dysku")));
+    }
+    Ok(stamp)
 }
 
 fn check_ratings(
@@ -460,6 +574,7 @@ fn verify_set(
     names: &BTreeSet<&str>,
     images: &Directory,
     manifest: &Manifest,
+    exported: Option<&BTreeMap<&str, SourceStamp>>,
     cancel: &AtomicBool,
 ) -> Result<bool, String> {
     if cancel.load(Ordering::Relaxed) {
@@ -485,20 +600,31 @@ fn verify_set(
             ));
         }
     }
-    let current = discover(source, cancel)?;
-    if cancel.load(Ordering::Relaxed) {
-        return Ok(false);
-    }
-    if names != &source_names(&current)? {
-        return Err(stale_output());
+    if exported.is_none() {
+        let current = discover(source, cancel)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        if names != &source_names(&current)? {
+            return Err(stale_output());
+        }
     }
     for (name, preview) in &manifest.files {
         if cancel.load(Ordering::Relaxed) {
             return Ok(false);
         }
         // Request attribute access only. Refreshing ratings never opens a RAW for data access.
-        let stamp = storage::source_attributes(&source.join(name))
-            .map_err(|error| source_unavailable(&error).display())?;
+        let path = source.join(name);
+        let stamp = if let Some(exported) = exported {
+            let stamp = exported_stamp(&path)?;
+            if exported.get(name.as_str()) != Some(&stamp) {
+                return Err(stale_output());
+            }
+            stamp
+        } else {
+            storage::source_attributes(&path)
+                .map_err(|error| source_unavailable(&error).display())?
+        };
         if stamp != preview.source {
             return Err(stale_output());
         }
@@ -528,7 +654,7 @@ fn updated_selection(
                 .and_then(|previous| previous.selection.files.get(name));
             let (catalog_rating, catalog_selected) = ratings.get(name).copied().unzip();
             let annotation = Annotation {
-                selected: if previous.is_none() || mode == Mode::Replace {
+                selected: if previous.is_none() || matches!(mode, Mode::Replace | Mode::Export) {
                     catalog_selected.unwrap_or(false)
                 } else {
                     existing.is_some_and(|annotation| annotation.selected)

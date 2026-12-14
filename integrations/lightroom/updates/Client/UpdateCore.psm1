@@ -254,7 +254,11 @@ function Receive-PreviewGeneratorGitHubAsset {
     } catch [AggregateException] { throw 'LR_UPDATE_NETWORK' }
     catch [IO.IOException] { throw 'LR_UPDATE_NETWORK' }
     finally {
-        try { if (!$process.HasExited) { $process.Kill() } } catch [InvalidOperationException] {}
+        # The CLI can exit between HasExited and Kill. Keep the original
+        # download error if Windows denies termination of the exiting process.
+        try { if (!$process.HasExited) { $process.Kill() } }
+        catch [InvalidOperationException] {}
+        catch [ComponentModel.Win32Exception] {}
         finally { $process.Dispose() }
     }
 }

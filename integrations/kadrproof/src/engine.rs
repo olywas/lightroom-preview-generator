@@ -273,7 +273,11 @@ pub fn session_output(folder: &Path, defaults: u8) -> Result<(u8, Option<PathBuf
 }
 
 fn existing_session(source: &Path) -> Result<Option<(Directory, Session)>, String> {
-    for name in [OUTPUT_DIRECTORY, COMPAT_LOCAL_DIRECTORY, PREVIOUS_OUTPUT_DIRECTORY] {
+    for name in [
+        OUTPUT_DIRECTORY,
+        COMPAT_LOCAL_DIRECTORY,
+        PREVIOUS_OUTPUT_DIRECTORY,
+    ] {
         if let Some(output) = Directory::open_optional(&source.join(name))
             .map_err(|error| output_problem(&error).display())?
         {

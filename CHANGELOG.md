@@ -1,5 +1,12 @@
 # Historia zmian
 
+## 0.1.3 · Wydanie testowe
+
+- W menu widać numer wczytanej wersji. Sprawdzanie aktualizacji z GitHuba omija zapis zlecenia przez Lua i pokazuje obie wersje po weryfikacji podpisu.
+- Dokładniejsze kody określają etap błędu. Identyfikator w oknie aktualizacji odpowiada identyfikatorowi w raporcie.
+- Preset **Oryginały RAW + WebP** tworzy podglądy dla ukończonego eksportu. Dotychczasowy generator całego folderu pokazuje osobno liczbę plików na dysku, obsługiwanych, ocenionych i zaznaczonych.
+- Próby w izolacji objęły instalację, aktualizator, usuwanie i 707 podglądów z 990 zdjęć. Weryfikacja presetu w Lightroom Classic pozostaje otwarta.
+
 ## 0.1.2 · Wydanie testowe
 
 - Aktualizacje w publicznej wersji działają bez uruchamiania skryptów PowerShell. Moduł nadal sprawdza podpis wykazu, wersję, rozmiar i skrót instalatora.

@@ -20,7 +20,7 @@ using System.Web.Script.Serialization;
 internal static class TestUpdate
 {
     private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
-    private static readonly string Feed = "https://updates.example.test/lightroom/latest.p7m";
+    private static readonly string Feed = "https://gist.githubusercontent.com/example/lightroom/raw/latest.p7m";
     private static readonly string Sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     private static DateTimeOffset now;
     private static X509Certificate2 certificate;
@@ -51,6 +51,7 @@ internal static class TestUpdate
                     Require("approval before network", "LR_UPDATE_APPROVAL_REQUIRED",
                         () => Run("install", null));
                     VerifyManifestRules();
+                    VerifyVersionMessages();
                     VerifyInstallRules();
                     VerifyTransportRules();
                 }
@@ -129,6 +130,52 @@ internal static class TestUpdate
         Configure(Feed, Hash(certificate.RawData));
     }
 
+    private static void VerifyVersionMessages()
+    {
+        string release = Sign(Manifest());
+        Configure(Feed, Hash(certificate.RawData), "0.2.0");
+        foreach (string language in new[] { "pl", "en" })
+        {
+            var current = Run("check", null, language);
+            Equal("CURRENT", current["status"], "Use the signed latest version (" + language + ")");
+            string message = (string)current["message"];
+            if (message.Split(new[] { "0.2.0" }, StringSplitOptions.None).Length != 3 || !message.Contains("GitHub"))
+                throw new Exception("Current message must show both version numbers and their source (" + language + "): " + message);
+        }
+
+        Configure(Feed, Hash(certificate.RawData));
+        foreach (string language in new[] { "pl", "en" })
+            RequireVersions(Run("check", null, language), "0.1.1", "0.2.0", language, "Update available");
+
+        File.Delete(StatePath());
+        Configure(Feed, Hash(certificate.RawData), "0.3.0");
+        int requestsBefore = packageRequests;
+        foreach (string language in new[] { "pl", "en" })
+        {
+            var ahead = Run("check", null, language);
+            Equal("CURRENT", ahead["status"], "No update offered when the local version is ahead");
+            Equal("LR_UPDATE_LOCAL_NEWER", ahead["code"], "Distinguish a newer local version from the latest on GitHub");
+            RequireVersions(ahead, "0.3.0", "0.2.0", language, "Local version ahead");
+            if (ahead.ContainsKey("release") || !((string)ahead["message"]).Contains(language == "pl" ? "nowsza" : "newer"))
+                throw new Exception("A newer local version must be identified without offering a download.");
+        }
+        Require("Never install a lower release", "LR_UPDATE_DOWNGRADE", () => Run("install", release));
+        Equal(requestsBefore, packageRequests, "Never request a lower installer");
+
+        File.WriteAllText(StatePath(), "{\"version\":\"0.2.1\",\"sha256\":\"" + Sha256 + "\"}");
+        Require("Reject a previously seen downgrade even when installed is ahead", "LR_UPDATE_DOWNGRADE",
+            () => Run("check", null));
+        File.Delete(StatePath());
+
+        const string customFeed = "https://gist.githubusercontent.com.example.test/lightroom/latest.p7m";
+        Configure(customFeed, Hash(certificate.RawData));
+        var custom = PreviewGeneratorUpdate.Run("check", "pl", null, config, local,
+            (uri, destination, limit, timeout) => destination.Write(signed, 0, signed.Length));
+        if (((string)custom["message"]).Contains("GitHub"))
+            throw new Exception("A third-party domain must not be identified as GitHub.");
+        Configure(Feed, Hash(certificate.RawData));
+    }
+
     private static void VerifyInstallRules()
     {
         var installerPath = Path.Combine(Path.GetDirectoryName(StatePath()), "downloads",
@@ -159,11 +206,12 @@ internal static class TestUpdate
         var result = Run("install", release);
         Equal("OK", result["status"], "Save approved installer");
         Equal("LR_UPDATE_DOWNLOADED", result["code"], "Do not launch installers");
+        RequireVersions(result, "0.1.1", "0.2.0", "pl", "Downloaded installer");
         Equal(Path.GetDirectoryName(installerPath), result["output"], "Existing download folder contract");
         Equal(Hash(good), Hash(File.ReadAllBytes(installerPath)), "Exact installer bytes");
         Equal("[ZoneTransfer]\r\nZoneId=3\r\n", PreviewGeneratorUpdate.ReadZoneIdentifier(installerPath),
             "Internet zone persists after file rename");
-        Run("install", release);
+        RequireVersions(Run("install", release, "en"), "0.1.1", "0.2.0", "en", "Downloaded installer");
         Equal("[ZoneTransfer]\r\nZoneId=3\r\n", PreviewGeneratorUpdate.ReadZoneIdentifier(installerPath),
             "Internet zone persists after file replacement");
     }
@@ -232,9 +280,9 @@ internal static class TestUpdate
         }
     }
 
-    private static Dictionary<string, object> Run(string mode, string release)
+    private static Dictionary<string, object> Run(string mode, string release, string language = "pl")
     {
-        return PreviewGeneratorUpdate.Run(mode, "pl", release, config, local, Receive);
+        return PreviewGeneratorUpdate.Run(mode, language, release, config, local, Receive);
     }
 
     private static void Receive(Uri uri, Stream destination, long limit, int timeoutMs)
@@ -249,8 +297,8 @@ internal static class TestUpdate
         }
         else
         {
-            if (uri.AbsoluteUri != "https://updates.example.test/lightroom/PreviewGenerator-Setup-0.2.0-x64.exe" &&
-                uri.AbsoluteUri != "https://updates.example.test/lightroom/PreviewGenerator-Setup-0.3.0-x64.exe")
+            if (uri != new Uri(new Uri(Feed), "PreviewGenerator-Setup-0.2.0-x64.exe") &&
+                uri != new Uri(new Uri(Feed), "PreviewGenerator-Setup-0.3.0-x64.exe"))
                 throw new Exception("Unexpected package address.");
             Equal(120000, timeoutMs, "Package deadline");
             packageRequests++;
@@ -326,5 +374,15 @@ internal static class TestUpdate
     {
         if (!Equals(expected, actual))
             throw new Exception(name + ": expected '" + expected + "', got '" + actual + "'.");
+    }
+
+    private static void RequireVersions(Dictionary<string, object> result, string installed, string latest,
+        string language, string context)
+    {
+        string message = (string)result["message"];
+        int installedIndex = message.IndexOf(installed, StringComparison.Ordinal);
+        int latestIndex = message.IndexOf(latest, StringComparison.Ordinal);
+        if (installedIndex < 0 || latestIndex <= installedIndex || !message.Contains("GitHub"))
+            throw new Exception(context + " must show the installed and GitHub versions in order (" + language + "): " + message);
     }
 }

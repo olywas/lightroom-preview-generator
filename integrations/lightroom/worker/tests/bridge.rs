@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
-use std::fs;
 use std::process::Command;
+use std::{env, fs, path::PathBuf};
 
 const ID: &str = "92ad0bb9-1428-468a-8be3-8321879ad9c9";
 fn call(job: Value) -> Vec<String> {
@@ -51,6 +51,180 @@ fn verification_requires_matching_release() {
     let r = call(json!({"version":1,"lang":"en","mode":"install","release":"bad"}));
     assert_eq!(r[1], "LR_UPDATE_RELEASE");
 }
+
+fn direct_update_fixture() -> (tempfile::TempDir, Command) {
+    let dir = tempfile::Builder::new()
+        .prefix("aktualizacja Żółć ")
+        .tempdir()
+        .unwrap();
+    let exe = dir.path().join("PreviewGeneratorWorker.exe");
+    fs::copy(env!("CARGO_BIN_EXE_PreviewGeneratorWorker"), &exe).unwrap();
+    let updates = dir.path().join("updates");
+    fs::create_dir(&updates).unwrap();
+    fs::write(
+        updates.join("Release.json"),
+        json!({
+            "installedVersion": env!("CARGO_PKG_VERSION"),
+            "feedUrl": null,
+            "manifestSignerSha256": [],
+            "installerSignerSha256": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut command = Command::new(exe);
+    command
+        .env("TEMP", dir.path())
+        .env("TMP", dir.path())
+        .env("LOCALAPPDATA", dir.path());
+    (dir, command)
+}
+
+#[test]
+fn direct_check_and_install_do_not_use_a_json_job() {
+    let version = env!("CARGO_PKG_VERSION");
+    let hash = "a".repeat(64);
+    for args in [
+        ["--check", ID, "en", version].as_slice(),
+        &["--install", ID, "pl", version, &hash],
+    ] {
+        let (dir, mut command) = direct_update_fixture();
+        let base = dir.path().join(format!("preview-{ID}"));
+        fs::write(base.with_extension("json"), b"unrelated data").unwrap();
+        let status = command.args(args).status().unwrap();
+        assert_eq!(status.code(), Some(0));
+        let reply = fs::read_to_string(base.with_extension("result")).unwrap();
+        assert!(reply.starts_with("UNCONFIGURED\nLR_UPDATE_UNCONFIGURED\n"));
+        assert_eq!(
+            fs::read(base.with_extension("json")).unwrap(),
+            b"unrelated data"
+        );
+    }
+}
+
+#[test]
+fn direct_update_checks_the_loaded_plugin_version_before_opening_update_config() {
+    let hash = "a".repeat(64);
+    let old = "0.0.0";
+    for (args, expected) in [
+        (["--check", ID, "pl", old].as_slice(), "Przeładuj wtyczkę"),
+        (&["--install", ID, "en", old, &hash], "Reload the plug-in"),
+    ] {
+        let (dir, mut command) = direct_update_fixture();
+        fs::remove_file(dir.path().join("updates/Release.json")).unwrap();
+        let status = command.args(args).status().unwrap();
+        assert_eq!(status.code(), Some(1));
+        let path = dir.path().join(format!("preview-{ID}.result"));
+        let reply = fs::read_to_string(path).unwrap();
+        assert!(reply.starts_with("ERROR\nLR_UPDATE_VERSION_MISMATCH\n"));
+        assert!(reply.contains(expected));
+        assert!(!reply.lines().nth(2).unwrap().contains(ID));
+        let log: Value = serde_json::from_slice(
+            &fs::read(
+                dir.path()
+                    .join(format!("PreviewGenerator/Logs/job-{ID}.json")),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(log["stage"], args[0].trim_start_matches("--"));
+        assert_eq!(log["code"], "LR_UPDATE_VERSION_MISMATCH");
+        assert_eq!(log["job_id"], ID);
+        assert_eq!(log["event_id"], ID);
+    }
+}
+
+#[test]
+fn native_update_error_uses_the_lightroom_job_id_in_the_report() {
+    let (dir, mut command) = direct_update_fixture();
+    let updates = dir.path().join("updates");
+    let client = updates.join("PreviewGeneratorUpdate.exe");
+    let compiler = PathBuf::from(env::var_os("SystemRoot").unwrap())
+        .join("Microsoft.NET/Framework64/v4.0.30319/csc.exe");
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("updates")
+        .join("Native")
+        .join("PreviewGeneratorUpdate.cs");
+    let compiled = Command::new(compiler)
+        .args([
+            "/nologo",
+            "/target:exe",
+            "/platform:x64",
+            "/codepage:65001",
+            "/reference:System.Security.dll",
+            "/reference:System.Web.Extensions.dll",
+        ])
+        .arg(format!("/out:{}", client.display()))
+        .arg(source)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stdout)
+    );
+    fs::write(
+        updates.join("Release.json"),
+        json!({
+            "installedVersion": env!("CARGO_PKG_VERSION"),
+            "deliveryMode": "download",
+            "feedUrl": "http://example.test/latest.p7m",
+            "manifestSignerSha256": ["a".repeat(64)],
+            "installerSignerSha256": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let status = command
+        .args(["--check", ID, "en", env!("CARGO_PKG_VERSION")])
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(1));
+    let reply = fs::read_to_string(dir.path().join(format!("preview-{ID}.result"))).unwrap();
+    let lines: Vec<_> = reply.lines().collect();
+    assert_eq!(&lines[..2], &["ERROR", "LR_UPDATE_CONFIG"]);
+    let log: Value = serde_json::from_slice(&fs::read(lines[4]).unwrap()).unwrap();
+    assert_eq!(log["job_id"], ID);
+    assert_eq!(log["event_id"], ID);
+    let client_id = log["client_event_id"].as_str().unwrap();
+    assert_eq!(client_id.len(), 32);
+    assert_ne!(client_id, ID);
+    assert!(!lines[2].is_empty());
+    assert!(!lines[2].contains(ID));
+    assert!(!lines[2].contains(client_id));
+}
+
+#[test]
+fn direct_update_rejects_malformed_arguments_and_leaves_existing_results_intact() {
+    let version = env!("CARGO_PKG_VERSION");
+    for args in [
+        ["--check", "../../result", "en", version].as_slice(),
+        &["--check", ID, "en-US", version],
+        &["--check", ID, "en", "01.0.0"],
+        &["--check", ID, "en", "0.0.0&x"],
+        &["--check", ID, "en", "2147483648.0.0"],
+        &["--check", ID, "en", version, "extra"],
+        &["--install", ID, "en", version, "invalid"],
+    ] {
+        let (dir, mut command) = direct_update_fixture();
+        let status = command.args(args).status().unwrap();
+        assert_eq!(status.code(), Some(2), "{args:?}");
+        assert!(!dir.path().join(format!("preview-{ID}.result")).exists());
+    }
+
+    let (dir, mut command) = direct_update_fixture();
+    let result = dir.path().join(format!("preview-{ID}.result"));
+    fs::write(&result, b"unrelated data").unwrap();
+    let status = command
+        .args(["--check", ID, "en", version])
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(2));
+    assert_eq!(fs::read(&result).unwrap(), b"unrelated data");
+}
 #[test]
 fn round_trip_including_separate_destination() {
     let root = tempfile::tempdir().unwrap();
@@ -92,6 +266,85 @@ fn round_trip_including_separate_destination() {
 }
 
 #[test]
+fn export_counts_only_rendered_files_in_the_export_folder() {
+    let dest = tempfile::tempdir().unwrap();
+    fs::write(
+        dest.path().join("Łąka-wynik.jpg"),
+        include_bytes!("../../../../tests/fixtures/gradient-landscape.jpg"),
+    )
+    .unwrap();
+    fs::write(dest.path().join("spoza-eksportu.jpg"), b"broken JPEG").unwrap();
+    let reply = call(json!({
+        "version":1,"lang":"pl","mode":"export","folder":dest.path(),"destination":null,
+        "quality":80,"photos":[{"name":"Łąka-wynik.jpg","selected":true,"rating":4}]
+    }));
+    assert_eq!(
+        (&reply[0][..], &reply[1][..]),
+        ("OK", "LR_JOB_DONE"),
+        "{reply:?}"
+    );
+    assert!(reply[2].contains("Podglądy: 1. Utworzono: 1. Aktualne: 0."));
+    let output = dest.path().join(".previews-local");
+    let notes: Value =
+        serde_json::from_slice(&fs::read(output.join("lightroom-selection.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        notes["files"],
+        json!({"Łąka-wynik.jpg":{"rating":4,"selected":true}})
+    );
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(output.join(notes["manifest"].as_str().unwrap())).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manifest["files"].as_object().unwrap().len(), 1);
+    assert!(
+        output
+            .join(
+                manifest["files"]["Łąka-wynik.jpg"]["preview"]
+                    .as_str()
+                    .unwrap()
+            )
+            .is_file()
+    );
+}
+
+#[test]
+fn export_must_use_the_rendered_folder_and_only_selected_entries() {
+    let dest = tempfile::tempdir().unwrap();
+    let job = json!({
+        "version":1,"lang":"en","mode":"export","folder":dest.path(),"destination":null,
+        "quality":80,"photos":[{"name":"export.jpg","selected":false,"rating":0}]
+    });
+    assert_eq!(call(job.clone())[1], "LR_JOB_SELECTION");
+    let mut invalid = job;
+    invalid["photos"][0]["selected"] = json!(true);
+    invalid["destination"] = json!(dest.path());
+    assert_eq!(call(invalid)[1], "LR_JOB_FORMAT");
+    assert!(!dest.path().join(".previews-local").exists());
+}
+
+#[test]
+fn ratings_without_a_saved_set_ask_to_generate_previews_first() {
+    let source = tempfile::tempdir().unwrap();
+    fs::write(
+        source.path().join("photo.jpg"),
+        include_bytes!("../../../../tests/fixtures/gradient-landscape.jpg"),
+    )
+    .unwrap();
+    for (lang, instruction) in [
+        ("pl", "Najpierw wygeneruj"),
+        ("en", "Generate previews first"),
+    ] {
+        let reply = call(json!({
+            "version":1,"lang":lang,"mode":"ratings","folder":source.path(),
+            "photos":[{"name":"photo.jpg","selected":true,"rating":1}]
+        }));
+        assert_eq!(reply[1], "LR_SELECTION_MISSING");
+        assert!(reply[2].contains(instruction), "{reply:?}");
+    }
+}
+
+#[test]
 fn missing_update_program_reports_component_without_exposing_paths() {
     let dir = tempfile::tempdir().unwrap();
     let exe = dir.path().join("PreviewGeneratorWorker.exe");
@@ -101,7 +354,7 @@ fn missing_update_program_reports_component_without_exposing_paths() {
     fs::write(
         updates.join("Release.json"),
         json!({
-            "installedVersion": "0.1.2",
+            "installedVersion": env!("CARGO_PKG_VERSION"),
             "feedUrl": "https://example.invalid/latest.p7m",
             "deliveryMode": "download",
             "manifestSignerSha256": ["b".repeat(64)],

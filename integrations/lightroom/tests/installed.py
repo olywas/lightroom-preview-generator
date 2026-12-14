@@ -61,6 +61,7 @@ with tempfile.TemporaryDirectory(dir=root / 'work',prefix='lr-setup-') as scratc
     assert (occupied/'keep.txt').read_text() == 'KEEP'
     run_setup(target)
     assert (target/'Info.lua').exists()
+    assert (target/'ExportPresets'/'Oryginały RAW + WebP.lrtemplate').is_file()
     worker = target/'bin/PreviewGeneratorWorker.exe'
     assert worker.is_file()
     # Reinstall, preserving the previous bundle next to the active one.
@@ -87,11 +88,19 @@ with tempfile.TemporaryDirectory(dir=root / 'work',prefix='lr-setup-') as scratc
         assert old.get('deliveryMode') == 'download'
         old['installedVersion'] = '0.1.1'
         config.write_text(json.dumps(old), 'utf-8')
-        update,_ = job(mode='check')
-        assert update[0] == 'UPDATE' and len(update[5]) == 64, update
-        downloaded,_ = job(mode='install', release=update[5])
-        assert downloaded[:2] == ['OK','LR_UPDATE_DOWNLOADED'], downloaded
-        path = Path(downloaded[3])/package.name
+        mismatch,_ = job(mode='check')
+        assert mismatch[:2] == ['ERROR','LR_UPDATE_VERSION_MISMATCH'], mismatch
+        # The worker deliberately rejects a channel configured for a different version.
+        # Test the older-client scenario at the native channel boundary instead.
+        def native(*args):
+            result = subprocess.run([config.parent/'PreviewGeneratorUpdate.exe', *args], cwd=test, env=profile,
+                timeout=110, creationflags=subprocess.CREATE_NO_WINDOW, capture_output=True, check=True)
+            return json.loads(result.stdout)
+        update = native('-Mode', 'check', '-Lang', 'pl')
+        assert update['status'] == 'UPDATE' and len(update['release']) == 64, update
+        downloaded = native('-Mode', 'install', '-Lang', 'pl', '-Release', update['release'])
+        assert downloaded['code'] == 'LR_UPDATE_DOWNLOADED' and downloaded['status'] == 'OK', downloaded
+        path = Path(downloaded['output'])/package.name
         assert path.is_absolute() and checksum(path) == checksum(package)
         with open(str(path) + ':Zone.Identifier', encoding='ascii') as mark:
             assert 'ZoneId=3' in mark.read().splitlines()
@@ -148,6 +157,20 @@ with tempfile.TemporaryDirectory(dir=root / 'work',prefix='lr-setup-') as scratc
         assert (checksum(p),p.stat().st_mtime_ns)==stamp
     assert all(checksum(p)==sha for p,sha in originals.items())
     print('PASS: setup, reinstall, unowned destination, updates PL+EN, UTF-8 CR3, XMP, selection, ratings, retry')
+    # Simulate the output of Lightroom's render step. The worker must ignore
+    # every file outside its invocation, even if it is otherwise supported.
+    exported = test/'Eksport 707 z 990'
+    exported.mkdir()
+    items = [record(f'image-{i:04}.jpg', i % 6, True) for i in range(707)]
+    for i in range(990):
+        shutil.copyfile(root/'tests/fixtures/gradient-landscape.jpg', exported/f'image-{i:04}.jpg')
+    result,_ = job(mode='export', folder=str(exported), quality=80, photos=items)
+    assert result[0] == 'OK'
+    previews = exported/'.previews-local'
+    saved = json.loads((previews/'lightroom-selection.json').read_bytes())['files']
+    assert len(list(previews.glob('*.webp'))) == 707
+    assert saved == {item['name']:dict(rating=item['rating'], selected=True) for item in items}
+    print('PASS: native export of 707/990, names, selection and ratings')
     if len(sys.argv)>2:
         # Optional small synthetic source on SMB. All output stays inside the scratch directory.
         network=Path(sys.argv[2])

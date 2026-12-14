@@ -1,8 +1,8 @@
 # Preview Generator do Lightroom Classic
 
-**Polski** · [English](README.en.md) · Wersja próbna 0.1.2 dla Windows x64 i Lightroom Classic 15
+**Polski** · [English](README.en.md) · Wersja próbna 0.1.3 dla Windows x64 i Lightroom Classic 15
 
-Wtyczka tworzy podglądy WebP całego folderu. Osobno zapisuje zaznaczenie i gwiazdki z katalogu Lightrooma. Wszystko zostaje na wybranym dysku. Możesz pracować bez połączenia z internetem i bez konta w panelu strony.
+Wtyczka tworzy podglądy WebP eksportowanych zdjęć albo całego folderu. Osobno zapisuje zaznaczenie i gwiazdki z katalogu Lightrooma. Wszystko zostaje na wybranym dysku. Możesz pracować bez połączenia z internetem i bez konta w panelu strony.
 
 ## Dodanie bez instalatora
 
@@ -15,12 +15,20 @@ Użyj jednej metody. Aktualizując wtyczkę dodaną ręcznie, zachowaj jej dotyc
 ## Instalacja z użyciem EXE
 
 1. Zamknij Lightroom Classic i poczekaj na zakończenie generowania.
-2. Uruchom `PreviewGenerator-Setup-0.1.2-x64.exe`. Instalator zawiera wtyczkę, generator oraz kodeki. Wersja próbna nie ma podpisu wydawcy. Jeśli Windows blokuje instalację, nie wyłączaj zabezpieczeń.
+2. Uruchom `PreviewGenerator-Setup-0.1.3-x64.exe`. Instalator zawiera wtyczkę, generator oraz kodeki. Wersja próbna nie ma podpisu wydawcy. Jeśli Windows blokuje instalację, nie wyłączaj zabezpieczeń.
 3. Uruchom Lightroom Classic i otwórz moduł Biblioteka. Poszukaj **Biblioteka → Dodatki do wtyczki → Preview Generator – Generuj podglądy**. W angielskim menu wybierz **Library → Plug-in Extras → Preview Generator – Generate previews**.
 
 Wtyczka jest instalowana dla bieżącego użytkownika w `%APPDATA%\Adobe\Lightroom\Modules\PreviewGenerator.lrplugin`. Jeśli menu nie widać, otwórz **Plik → Menedżer wtyczek** (File → Plug-in Manager) i sprawdź, czy Preview Generator jest włączona. Jeśli jej brakuje, użyj **Dodaj** i wskaż cały folder `PreviewGenerator.lrplugin`. [Instrukcja Adobe](https://helpx.adobe.com/lightroom-classic/desktop/export-photos/export-presets-settings-plug-ins.html)
 
-## Pierwsza sesja
+## Eksport wybranych oryginałów z WebP
+
+1. Zaznacz oryginały RAW lub JPEG. W oknie **Plik → Eksportuj** wybierz preset **Oryginały RAW + WebP** w grupie Preview Generator. Możesz też wybrać **Preview Generator** z listy miejsc docelowych.
+2. Wskaż nowy, pusty folder, oddzielny od źródła. Zachowaj oryginalne nazwy. Wybierz **Eksportuj**.
+3. Lightroom kopiuje oryginały i może zapisać powiązane dane Adobe. Po pełnym eksporcie wtyczka tworzy po jednym WebP dla każdego wyeksportowanego zdjęcia w ukrytym podfolderze `.previews-local`. Lista zawiera wyłącznie te zdjęcia i ich oceny. Nie trzeba otwierać osobnego okna generatora.
+
+Przy kolizji nazw, kopii wirtualnej lub pominięciu pliku wtyczka nie tworzy częściowej listy dla klienta. Po przerwaniu mogą pozostać wyeksportowane pliki. Zachowaj je i do następnej próby wybierz nowy, pusty folder.
+
+## Same podglądy dla całego folderu
 
 Na początek użyj kopii kilku zdjęć. W tej wersji przetestowano instalator oraz generator z symulowanym katalogiem. Próba w rzeczywistym Lightroomie pozostaje do wykonania.
 
@@ -49,18 +57,24 @@ W spisie `selected` oznacza przynależność do selekcji. Pole `rating` to ocena
 - Jeśli folder wynikowy jest uszkodzony lub należy do innej sesji, wybierz nowy, pusty folder nadrzędny. Zachowaj dotychczasowe pliki.
 - Przy zgłoszeniu problemu dołącz kod i identyfikator z wyniku. Jeśli dostępny jest przycisk **Pokaż raport**, możesz otworzyć raport diagnostyczny. Przed wysłaniem sprawdź jego treść.
 
-## Aktualizacja z wersji 0.1.1
+## Aktualizacja z wersji 0.1.1 lub 0.1.2
 
-Jeśli pojawił się błąd LR_UPDATE_CLIENT, pobierz [instalator 0.1.2](https://github.com/olywas/lightroom-preview-generator/releases/download/v0.1.2/PreviewGenerator-Setup-0.1.2-x64.exe) ręcznie. Zakończ poprzedni instalator. Jeśli stary instalator już nie odpowiada, zamknij tylko jego okno. Przed zamknięciem Lightrooma sprawdź w Menedżerze wtyczek, z którego folderu korzysta Preview Generator. Zakończ generowanie i zamknij Lightroom Classic.
+Jeśli poprzednia wersja zgłasza `LR_UPDATE_CLIENT` lub `LR_WORKER_WRITE_FAILED`, pobierz [instalator 0.1.3](https://github.com/olywas/lightroom-preview-generator/releases/download/v0.1.3/PreviewGenerator-Setup-0.1.3-x64.exe) ręcznie. Zakończ poprzedni instalator. Jeśli stary instalator już nie odpowiada, zamknij tylko jego okno. Przed zamknięciem Lightrooma sprawdź w Menedżerze wtyczek, z którego folderu korzysta Preview Generator. Zakończ generowanie i zamknij Lightroom Classic.
 
-W instalatorze **wybierz ten sam folder** zakończony nazwą `PreviewGenerator.lrplugin`. Jeśli wtyczka była dodana ręcznie, użycie innego folderu może utworzyć drugą kopię. Jeśli instalator zgłasza aktywny program, poczekaj na jego zamknięcie i wybierz **Ponów**. **Anuluj** kończy instalację. Po uruchomieniu Lightrooma sprawdź w Menedżerze wtyczek, czy aktywna jest wersja 0.1.2.
+W instalatorze **wybierz ten sam folder** zakończony nazwą `PreviewGenerator.lrplugin`. Jeśli wtyczka była dodana ręcznie, użycie innego folderu może utworzyć drugą kopię. Jeśli instalator zgłasza aktywny program, poczekaj na jego zamknięcie i wybierz **Ponów**. **Anuluj** kończy instalację. Po uruchomieniu Lightrooma sprawdź w Menedżerze wtyczek, czy aktywna jest wersja 0.1.3.
 
 ## Kolejne aktualizacje
 
-Wybierz **Sprawdź aktualizacje**. Opcjonalnie włącz sprawdzanie raz dziennie podczas korzystania z wtyczki. Publiczne wydanie 0.1.2 korzysta z osobnego modułu Windows bez uruchamiania skryptów PowerShell. Po potwierdzeniu pobiera instalator i sprawdza go według podpisanego manifestu. Zamknij Lightroom i uruchom pobrany EXE samodzielnie. Szablon źródłowy działa offline. [Konfiguracja dla wydawcy](updates/README.md)
+Wybierz **Biblioteka → Dodatki do wtyczki → Preview Generator – Sprawdź aktualizacje (0.1.3)**. Numer w menu wskazuje wersję wczytaną przez Lightroom. Po sprawdzeniu pojawi się także wersja z GitHuba. Jeśli pliki pochodzą z różnych wydań (`LR_UPDATE_VERSION_MISMATCH`), uruchom Lightroom ponownie i sprawdź folder w Menedżerze wtyczek. Błąd połączenia oznacza, że nie udało się potwierdzić dostępnej wersji. Skopiuj kod i ID do zgłoszenia. Przycisk raportu pojawia się, gdy moduł Windows zapisał raport.
+
+Sprawdzanie aktualizacji nie wymaga zapisywania przez Lightroom pliku zlecenia. Odpowiedź programu i zlecenia generowania nadal wymagają dostępnego folderu tymczasowego. Po błędzie możesz ponowić próbę jeszcze tego samego dnia.
+
+Opcjonalnie włącz sprawdzanie raz dziennie podczas korzystania z wtyczki. Publiczne wydanie 0.1.3 korzysta z osobnego modułu Windows bez uruchamiania skryptów PowerShell. Po potwierdzeniu pobiera instalator i sprawdza go według podpisanego manifestu. Zamknij Lightroom i uruchom pobrany EXE samodzielnie. Szablon źródłowy działa offline. [Konfiguracja dla wydawcy](updates/README.md)
 
 ## Usunięcie lub przywrócenie
 
 - **Instalacja przez EXE od 0.1.2**. Zamknij Lightroom. Na liście zainstalowanych aplikacji Windows wybierz **Preview Generator → Odinstaluj**. Pliki użytkownika, zmienione pliki i wcześniejsze kopie pozostają na dysku.
 - **Ręcznie dodany folder**. Usuń wpis w Menedżerze wtyczek i po zamknięciu Lightrooma przenieś folder poza Modules. Samo dodanie folderu nie tworzy wpisu w aplikacjach Windows.
-- **Przywrócenie 0.1.1**. Przy aktualizacji instalator zachowuje poprzednią kopię obok wtyczki jako `PreviewGenerator-….previous`. Sprawdź najpierw, czy masz właściwą kopię. Odinstaluj aktywną 0.1.2 przez Windows, żeby usunąć jej wpis. Umieść kopię poprzedniej wersji w osobnym pustym katalogu pod nazwą `PreviewGenerator.lrplugin` i dodaj ją ręcznie. Nie zastępuj plików pozostawionych przez deinstalator.
+- **Przywrócenie 0.1.1**. Przy aktualizacji instalator zachowuje poprzednią kopię obok wtyczki jako `PreviewGenerator-….previous`. Sprawdź najpierw, czy masz właściwą kopię. Odinstaluj aktywną 0.1.3 przez Windows, żeby usunąć jej wpis. Umieść kopię poprzedniej wersji w osobnym pustym katalogu pod nazwą `PreviewGenerator.lrplugin` i dodaj ją ręcznie. Nie zastępuj plików pozostawionych przez deinstalator.
+
+Wersja 0.1.0 figuruje jako osobna wtyczka **HayFoto**. Jeśli dodano ją ręcznie, wybierz wyłącznie ten wpis w Menedżerze wtyczek i kliknij **Usuń**. Jeśli folder został już usunięty z Modules, uruchom Lightroom ponownie i sprawdź listę.

@@ -48,8 +48,8 @@ struct Reply {
     message: String,
     #[serde(default)]
     release: Option<String>,
-    #[serde(default)]
-    id: Option<String>,
+    #[serde(default, rename = "id")]
+    client_event_id: Option<String>,
     #[serde(default)]
     output: Option<PathBuf>,
     #[serde(skip)]
@@ -63,11 +63,22 @@ fn error(code: &str, en: bool) -> Reply {
         ),
         "LR_JOB_SELECTION"
         | "LR_SELECTION_NAMES"
-        | "LR_SELECTION_MISSING"
         | "LR_SELECTION_RATING"
         | "LR_SELECTION_EMPTY" => (
             "Zaznacz oryginały obsługiwanego typu z jednego folderu. Sprawdź nazwy i oceny.",
             "Select supported originals from one folder and check their names and ratings.",
+        ),
+        "LR_SELECTION_MISSING" => (
+            "Brakuje zapisanego zestawu. Najpierw wygeneruj podglądy w Lightroomie.",
+            "No saved set was found. Generate previews first in Lightroom.",
+        ),
+        "LR_EXPORT_FILE_UNAVAILABLE" => (
+            "Nie można potwierdzić jednego z wyeksportowanych plików. Sprawdź nazwy plików i dostęp do folderu eksportu.",
+            "A rendered file could not be verified. Check the filenames and access to the export folder.",
+        ),
+        "LR_EXPORT_SET_CONFLICT" => (
+            "Ten folder zawiera inny zapisany zestaw. Wybierz nowy folder w oknie eksportu Lightrooma.",
+            "This folder already contains a different saved set. Choose a new folder in Lightroom's export dialog.",
         ),
         "LR_SELECTION_STALE" | "KADR_SOURCE_CHANGED" => (
             "Zestaw uległ zmianie. Uruchom generowanie podglądów.",
@@ -99,6 +110,10 @@ fn error(code: &str, en: bool) -> Reply {
         "LR_UPDATE_RELEASE" => (
             "Sprawdź aktualizacje ponownie i zatwierdź wydanie.",
             "Check for updates again and confirm the release.",
+        ),
+        "LR_UPDATE_VERSION_MISMATCH" => (
+            "Lightroom używa innej wersji wtyczki niż program Preview Generator. Przeładuj wtyczkę w Menedżerze wtyczek lub uruchom Lightroom ponownie, a następnie sprawdź aktualizacje.",
+            "Lightroom is using a different plug-in version than the Preview Generator worker. Reload the plug-in in Plug-in Manager or restart Lightroom, then check for updates again.",
         ),
         "LR_SELECTION_DAMAGED" => (
             "Spis zestawu jest uszkodzony. Zachowaj poprzedni folder i wygeneruj podglądy w nowym, pustym miejscu.",
@@ -144,7 +159,7 @@ fn error(code: &str, en: bool) -> Reply {
         output: None,
         report: None,
         release: None,
-        id: None,
+        client_event_id: None,
     }
 }
 fn absolute(path: &Path) -> bool {
@@ -161,6 +176,18 @@ fn code_from(description: &str) -> &str {
 }
 fn valid_hash(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+fn valid_version(value: &str) -> bool {
+    let mut parts = value.split('.');
+    (0..3).all(|_| {
+        parts.next().is_some_and(|part| {
+            !part.is_empty()
+                && (part.len() == 1 || !part.starts_with('0'))
+                && part.bytes().all(|byte| byte.is_ascii_digit())
+                && part.parse::<i32>().is_ok()
+        })
+    }) && parts.next().is_none()
 }
 
 // Only skip PowerShell for the offline template. Repository channels use no feed URL.
@@ -199,12 +226,16 @@ fn run(j: &Job, progress: &Path) -> Reply {
             }
             return updater::run(j);
         }
-        "generate" | "ratings" | "replace" => {}
+        "generate" | "ratings" | "replace" | "export" => {}
         _ => return error("LR_JOB_FORMAT", en),
     }
     let Some(source) = j.folder.as_deref().filter(|p| absolute(p)) else {
         return error("LR_JOB_FORMAT", en);
     };
+    let export = j.mode == "export";
+    if export && (j.destination.is_some() || j.release.is_some()) {
+        return error("LR_JOB_FORMAT", en);
+    }
     if j.destination.as_deref().is_some_and(|p| !absolute(p)) {
         return error("LR_JOB_FORMAT", en);
     }
@@ -215,6 +246,7 @@ fn run(j: &Job, progress: &Path) -> Reply {
     let mut ratings = BTreeMap::new();
     for photo in &j.photos {
         if photo.rating > 5
+            || (export && !photo.selected)
             || photo.name.is_empty()
             || photo.name.contains(['\\', '/', ':'])
             || photo.name.contains(char::is_control)
@@ -320,7 +352,7 @@ fn run(j: &Job, progress: &Path) -> Reply {
         }),
         report: s.report_path,
         release: None,
-        id: None,
+        client_event_id: None,
     }
 }
 
@@ -360,7 +392,18 @@ fn report(id: &str, reply: &Reply, mode: &str) -> Option<PathBuf> {
         return None;
     }
     let path = dir.join(format!("job-{id}.json"));
-    let data = serde_json::json!({"component":"PreviewGeneratorWorker","version":env!("CARGO_PKG_VERSION"),"stage":mode,"job_id":id,"code":reply.code,"event_id":reply.id.as_deref().unwrap_or(id),"unix_time":SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs()});
+    let mut data = serde_json::json!({
+        "component": "PreviewGeneratorWorker",
+        "version": env!("CARGO_PKG_VERSION"),
+        "stage": mode,
+        "job_id": id,
+        "code": reply.code,
+        "event_id": id,
+        "unix_time": SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs(),
+    });
+    if let Some(client_event_id) = &reply.client_event_id {
+        data["client_event_id"] = serde_json::Value::String(client_event_id.clone());
+    }
     let mut file = File::create_new(&path).ok()?;
     file.write_all(data.to_string().as_bytes()).ok()?;
     // Only rotate generated job records. Never touch photos, reports in a session or unknown files.
@@ -397,19 +440,28 @@ fn report(id: &str, reply: &Reply, mode: &str) -> Option<PathBuf> {
 fn one_line(s: &str) -> String {
     s.replace(char::is_control, " ")
 }
-fn bridge(id: &str) -> io::Result<bool> {
+fn bridge(id: &str, direct: Option<(Job, &str)>) -> io::Result<bool> {
     let base = std::env::temp_dir().join(format!("preview-{id}"));
-    let input = base.with_extension("json");
     let result = base.with_extension("result");
-    if result.try_exists()? {
-        return Err(io::Error::other("LR_JOB_EXISTS"));
-    }
-    let job = read_job(&input)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Job>(&b).ok());
+    // Reserve the result before starting the update so another invocation with this ID cannot run it twice.
+    let mut f = File::create_new(&result)?;
+    let direct_update = direct.is_some();
+    let (job, version_mismatch) = match direct {
+        Some((job, version)) => (Some(job), version != env!("CARGO_PKG_VERSION")),
+        None => (
+            read_job(&base.with_extension("json"))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Job>(&b).ok()),
+            false,
+        ),
+    };
     let mut reply = if let Some(j) = &job {
-        std::panic::catch_unwind(|| run(j, &base.with_extension("progress")))
-            .unwrap_or_else(|_| error("LR_WORKER_PANIC", j.lang == "en"))
+        if version_mismatch {
+            error("LR_UPDATE_VERSION_MISMATCH", j.lang == "en")
+        } else {
+            std::panic::catch_unwind(|| run(j, &base.with_extension("progress")))
+                .unwrap_or_else(|_| error("LR_WORKER_PANIC", j.lang == "en"))
+        }
     } else {
         error("LR_JOB_FORMAT", false)
     };
@@ -418,13 +470,18 @@ fn bridge(id: &str) -> io::Result<bool> {
         let mode = job
             .as_ref()
             .map(|j| j.mode.as_str())
-            .filter(|m| matches!(*m, "generate" | "replace" | "ratings" | "install" | "check"))
+            .filter(|m| {
+                matches!(
+                    *m,
+                    "generate" | "replace" | "ratings" | "export" | "install" | "check"
+                )
+            })
             .unwrap_or("parse");
         let incident = report(id, &reply, mode);
         if reply.report.is_none() {
             reply.report = incident;
         }
-        if reply.id.is_none() {
+        if !direct_update {
             reply
                 .message
                 .push_str(&format!(" [{} / {}]", reply.code, id));
@@ -444,24 +501,44 @@ fn bridge(id: &str) -> io::Result<bool> {
     {
         lines.push(release);
     }
-    let mut f = File::create_new(&result)?;
     writeln!(f, "{}", lines.join("\n"))?;
     Ok(!failed)
 }
+
+fn call(args: &[&str]) -> io::Result<bool> {
+    let (id, mode, lang, version, release) = match *args {
+        ["--job", id] if valid_id(id) => return bridge(id, None),
+        ["--check", id, lang, version] => (id, "check", lang, version, None),
+        ["--install", id, lang, version, release] if valid_hash(release) => {
+            (id, "install", lang, version, Some(release.to_owned()))
+        }
+        _ => return Err(io::Error::other("LR_JOB_FORMAT")),
+    };
+    if !valid_id(id) || !matches!(lang, "pl" | "en") || !valid_version(version) {
+        return Err(io::Error::other("LR_JOB_FORMAT"));
+    }
+    let job = Job {
+        version: 1,
+        lang: lang.into(),
+        mode: mode.into(),
+        folder: None,
+        destination: None,
+        quality: None,
+        photos: Vec::new(),
+        release,
+    };
+    bridge(id, Some((job, version)))
+}
+
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if let [option, id] = args.as_slice()
-        && option == "--job"
-        && let Some(id) = id.to_str()
-        && valid_id(id)
-    {
-        std::process::exit(match bridge(id) {
-            Ok(true) => 0,
-            Ok(false) => 1,
-            Err(_) => 2,
-        });
-    }
-    std::process::exit(2)
+    let args: Option<Vec<_>> = args.iter().map(|arg| arg.to_str()).collect();
+    let result = match args.as_deref().map(call) {
+        Some(Ok(true)) => 0,
+        Some(Ok(false)) => 1,
+        _ => 2,
+    };
+    std::process::exit(result);
 }
 
 #[cfg(test)]

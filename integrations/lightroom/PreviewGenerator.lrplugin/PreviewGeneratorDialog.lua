@@ -19,6 +19,7 @@ local outputName = '.previews-local'
 
 local channelLabels = {
     CURRENT = 'channelCurrent',
+    LOCAL_NEWER = 'channelLocalNewer',
     UPDATE = 'channelAvailable',
     UNCONFIGURED = 'channelUnconfigured',
     ERROR = 'channelFailed',
@@ -26,11 +27,10 @@ local channelLabels = {
 
 local function displayDestination(source, destination)
     local proposed = LrPathUtils.child(destination or source, outputName)
-    if not LrFileUtils.exists(proposed) then
-        local previous = LrPathUtils.child(destination or source, '.hayfoto-previews-local')
-        if LrFileUtils.exists(previous) == 'directory' then return previous end
-    end
-    if not destination and not LrFileUtils.exists(proposed) then
+    if LrFileUtils.exists(proposed) then return proposed end
+    local previous = LrPathUtils.child(destination or source, '.hayfoto-previews-local')
+    if LrFileUtils.exists(previous) == 'directory' then return previous end
+    if not destination then
         local legacy = LrPathUtils.child(source, '.kadrproof-previews')
         if LrFileUtils.exists(LrPathUtils.child(legacy, 'webp')) == 'directory' then return legacy end
     end
@@ -76,6 +76,11 @@ local function configure(context, strings, lang, prefs, selection)
         }
     end
 
+    local ratingNotes = {
+        unavailable = strings.folderRatingsUnavailable,
+        partial = strings.folderRatingsPartial,
+    }
+    local ratingNote = ratingNotes[selection.folderRatingsStatus]
     local answer = LrDialogs.presentModalDialog {
         title = strings.configure,
         actionVerb = strings.start,
@@ -83,8 +88,12 @@ local function configure(context, strings, lang, prefs, selection)
         contents = f:column {
             bind_to_object = props,
             spacing = f:control_spacing(),
-            f:static_text { title = Strings.selectionCount(lang, selection), font = '<system/bold>' },
-            f:static_text { title = strings.folderRatingsLimited, visible = not selection.folderRatingsAvailable,
+            f:static_text { title = Strings.fileCount(lang, selection), font = '<system/bold>' },
+            f:static_text { title = strings.unsupportedCount:format(selection.unsupportedCount),
+                visible = selection.unsupportedCount > 0 },
+            f:static_text { title = strings.selectedCount:format(selection.selectedCount) },
+            f:static_text { title = strings.ratingsCount:format(#selection.photos, selection.originalCount, selection.rated) },
+            f:static_text { title = ratingNote or '', visible = ratingNote ~= nil,
                 height_in_lines = -1, width = width },
             f:static_text { title = strings.source },
             f:static_text { title = selection.folder, width = width, truncation = 'middle' },
@@ -118,7 +127,7 @@ local function previewToReveal(path)
     return path
 end
 
-local function showResult(strings, result, channel)
+function Dialog.showResult(strings, result, channel)
     local f = LrView.osFactory()
     local hasError = result.status == 'ERROR'
     local message = result.message or strings[result.code] or strings.LR_WORKER_UNEXPECTED
@@ -127,8 +136,14 @@ local function showResult(strings, result, channel)
         f:edit_field { value = message, width = width, height_in_lines = 3 },
     }
 
-    if hasError and result.code == 'LR_JOB_INCOMPLETE' then
-        fields[#fields + 1] = f:static_text { title = strings.retryIncomplete, height_in_lines = -1, width = width }
+    if result.updateError then
+        fields[#fields + 1] = f:static_text { title = strings.updateInstalled:format(Worker.loadedVersion()), width = width }
+        if result.updateError == 'check' then
+            fields[#fields + 1] = f:static_text { title = strings.updateUnknown, width = width }
+        end
+    end
+    if hasError and (result.retryHint or result.code == 'LR_JOB_INCOMPLETE') then
+        fields[#fields + 1] = f:static_text { title = result.retryHint or strings.retryIncomplete, height_in_lines = -1, width = width }
         if result.failedNames then
             fields[#fields + 1] = f:static_text { title = strings.failedNames }
             fields[#fields + 1] = f:edit_field { value = result.failedNames, width = width, height_in_lines = 5 }
@@ -198,15 +213,23 @@ local function channelStatus(strings, prefs)
     return strings[channelLabels[prefs.lastCheckStatus] or 'channelUnknown']
 end
 
+local function rememberCheck(prefs, result)
+    local status = result and result.status or 'ERROR'
+    if result and result.code == 'LR_UPDATE_LOCAL_NEWER' then status = 'LOCAL_NEWER' end
+    prefs.lastCheckVersion = Worker.loadedVersion()
+    prefs.lastCheckStatus = status
+    prefs.lastCheckDay = status ~= 'ERROR' and os.date('%Y-%m-%d') or nil
+end
+
 local function checkInBackground(lang, strings, prefs)
     local today = os.date('%Y-%m-%d')
-    if not prefs.autoCheck or checking or prefs.lastCheckDay == today then return end
+    if not prefs.autoCheck or checking then return end
+    if prefs.lastCheckDay == today and prefs.lastCheckVersion == Worker.loadedVersion() then return end
     checking = true
-    prefs.lastCheckDay = today
     prefs.lastCheckStatus = nil
     LrTasks.startAsyncTask(function()
         local ok, result = LrTasks.pcall(Worker.run, Worker.newId(), lang, 'check')
-        prefs.lastCheckStatus = ok and result and result.status or 'ERROR'
+        rememberCheck(prefs, ok and result)
         checking = false
         if prefs.autoCheck and prefs.lastCheckStatus == 'UPDATE' then
             LrTasks.pcall(LrDialogs.showBezel, strings.channel:format(strings.channelAvailable), 5)
@@ -214,26 +237,35 @@ local function checkInBackground(lang, strings, prefs)
     end)
 end
 
+function Dialog.afterExport(lang, strings)
+    -- An optional update check must never turn a completed export into a failed one.
+    LrTasks.pcall(function()
+        checkInBackground(lang, strings, LrPrefs.prefsForPlugin())
+    end)
+end
+
 local function manualCheck(context, strings, lang, prefs, id)
-    if checking then return showResult(strings, failure(id, 'LR_WORKER_ALREADY_RUNNING')) end
-    local result = withProgress(context, strings, lang, id, 'check')
-    prefs.lastCheckDay = os.date('%Y-%m-%d')
-    prefs.lastCheckStatus = result.status
-    if result.status ~= 'UPDATE' then return showResult(strings, result) end
+    local result = checking and failure(id, 'LR_WORKER_ALREADY_RUNNING')
+        or withProgress(context, strings, lang, id, 'check')
+    if not checking then rememberCheck(prefs, result) end
+    if result.status == 'ERROR' or result.status == 'UNCONFIGURED' then result.updateError = 'check' end
+    if result.status ~= 'UPDATE' then return Dialog.showResult(strings, result) end
     local answer = LrDialogs.confirm(strings.update, result.message .. '\n\n' .. strings.updatePrompt, strings.install, strings.later)
     if answer == 'ok' then
         local installed = withProgress(context, strings, lang, Worker.newId(), 'install', nil, nil, result.release)
         if installed.status == 'CURRENT' or installed.status == 'UNCONFIGURED' then
-            prefs.lastCheckStatus = installed.status
+            rememberCheck(prefs, installed)
+        elseif installed.status == 'ERROR' then
+            installed.updateError = 'install'
         end
-        return showResult(strings, installed)
+        return Dialog.showResult(strings, installed)
     end
 end
 
 local function preparePreviews(context, strings, lang, prefs, id)
     local read, selection, code = LrTasks.pcall(Catalog.collect)
     if not read then selection, code = nil, 'LR_SELECTION_READ_FAILED' end
-    if not selection then return showResult(strings, failure(id, code)) end
+    if not selection then return Dialog.showResult(strings, failure(id, code)) end
     local job = configure(context, strings, lang, prefs, selection)
     if not job then return end
     if job.mode == 'replace' then
@@ -243,16 +275,16 @@ local function preparePreviews(context, strings, lang, prefs, id)
     prefs.autoCheck = job.autoCheck == true
     checkInBackground(lang, strings, prefs)
     local result = withProgress(context, strings, lang, id, job.mode, selection, job.destination)
-    return showResult(strings, result, channelStatus(strings, prefs))
+    return Dialog.showResult(strings, result, channelStatus(strings, prefs))
 end
 
 function Dialog.start(isCheck)
     LrFunctionContext.postAsyncTaskWithContext('Preview Generator', function(context)
         local lang, strings = Strings.current()
-        if not WIN_ENV then return showResult(strings, failure(nil, 'LR_WORKER_WINDOWS_REQUIRED')) end
+        if not WIN_ENV then return Dialog.showResult(strings, failure(nil, 'LR_WORKER_WINDOWS_REQUIRED')) end
         local id = Worker.newId()
-        if not id then return showResult(strings, failure(nil, 'LR_WORKER_INVALID_ID')) end
-        if busy then return showResult(strings, failure(id, 'LR_WORKER_ALREADY_RUNNING')) end
+        if not id then return Dialog.showResult(strings, failure(nil, 'LR_WORKER_INVALID_ID')) end
+        if busy then return Dialog.showResult(strings, failure(id, 'LR_WORKER_ALREADY_RUNNING')) end
         busy = true
         local outcome = LrTasks.pcall(function()
             local prefs = LrPrefs.prefsForPlugin()
@@ -260,7 +292,7 @@ function Dialog.start(isCheck)
             return preparePreviews(context, strings, lang, prefs, id)
         end)
         busy = false
-        if not outcome then showResult(strings, failure(id, 'LR_WORKER_UNEXPECTED')) end
+        if not outcome then Dialog.showResult(strings, failure(id, 'LR_WORKER_UNEXPECTED')) end
     end)
 end
 

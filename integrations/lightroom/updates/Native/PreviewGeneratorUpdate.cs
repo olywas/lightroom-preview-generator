@@ -145,7 +145,8 @@ internal static class PreviewGeneratorUpdate
 
             string statePath = Path.Combine(directory, "latest.json");
             ReleaseState previous = ReadState(statePath);
-            if (release.Version < channel.Installed || (previous != null && release.Version < previous.Version))
+            if ((mode == "install" && release.Version < channel.Installed) ||
+                (previous != null && release.Version < previous.Version))
                 throw new UpdateFailure("LR_UPDATE_DOWNGRADE");
             if (previous != null && release.Version == previous.Version && release.Sha256 != previous.Sha256)
                 throw new UpdateFailure("LR_UPDATE_RELEASE_CHANGED");
@@ -154,11 +155,13 @@ internal static class PreviewGeneratorUpdate
             if (mode == "install" && approved != release.Fingerprint)
                 throw new UpdateFailure("LR_UPDATE_RELEASE_CHANGED");
             if (release.Version == channel.Installed)
-                return Reply("CURRENT", "LR_UPDATE_CURRENT", language);
+                return VersionReply("CURRENT", "LR_UPDATE_CURRENT", language, channel, release);
+            if (release.Version < channel.Installed)
+                return VersionReply("CURRENT", "LR_UPDATE_LOCAL_NEWER", language, channel, release);
             if (mode == "check")
             {
-                var result = Reply("UPDATE", "LR_UPDATE_AVAILABLE", language);
-                string message = string.Format(CultureInfo.InvariantCulture, (string)result["message"], release.Version);
+                var result = VersionReply("UPDATE", "LR_UPDATE_AVAILABLE", language, channel, release);
+                string message = (string)result["message"];
                 if (release.Changes != null)
                     message += " " + ((string)release.Changes[language]).Trim();
                 result["message"] = message + " " + Message("LR_UPDATE_NEXT_DOWNLOAD", language);
@@ -169,7 +172,7 @@ internal static class PreviewGeneratorUpdate
 
             string downloads = EnsureDirectory(Path.Combine(directory, "downloads"));
             SaveInstaller(channel, release, downloads, receive);
-            var downloaded = Reply("OK", "LR_UPDATE_DOWNLOADED", language);
+            var downloaded = VersionReply("OK", "LR_UPDATE_DOWNLOADED", language, channel, release);
             downloaded["output"] = downloads;
             return downloaded;
         }
@@ -681,6 +684,21 @@ internal static class PreviewGeneratorUpdate
         return Messages[code][language == "en" ? 1 : 0];
     }
 
+    private static Dictionary<string, object> VersionReply(string status, string code, string language,
+        Channel channel, Release release)
+    {
+        string host = channel.Feed.Host;
+        bool github = host == "github.com" || host == "gist.github.com" ||
+            host == "gist.githubusercontent.com" || host == "raw.githubusercontent.com";
+        string source = language == "en"
+            ? (github ? "in the GitHub update channel" : "in the update channel")
+            : (github ? "w kanale aktualizacji na GitHubie" : "w kanale aktualizacji");
+        var result = Reply(status, code, language);
+        result["message"] = string.Format(CultureInfo.InvariantCulture, (string)result["message"],
+            channel.Installed, release.Version, source);
+        return result;
+    }
+
     private static readonly Dictionary<string, string[]> Messages = new Dictionary<string, string[]>
     {
         { "LR_UPDATE_UNCONFIGURED", new[]
@@ -691,14 +709,20 @@ internal static class PreviewGeneratorUpdate
         },
         { "LR_UPDATE_CURRENT", new[]
             {
-                "Masz aktualną wersję wtyczki Preview Generator do Lightrooma.",
-                "The Preview Generator plug-in is up to date."
+                "Masz najnowszą wersję Preview Generator {0}. Tę samą wersję {1} potwierdzono {2}.",
+                "You have the latest Preview Generator version, {0}. Version {1} is confirmed {2}."
             }
         },
         { "LR_UPDATE_AVAILABLE", new[]
             {
-                "Dostępna jest wersja {0}.",
-                "Version {0} is available."
+                "Używasz Preview Generator {0}. Najnowsza wersja dostępna {2} to {1}.",
+                "You are using Preview Generator {0}. The latest version available {2} is {1}."
+            }
+        },
+        { "LR_UPDATE_LOCAL_NEWER", new[]
+            {
+                "Używasz Preview Generator {0}. To wersja nowsza niż {1} dostępna {2}.",
+                "You are using Preview Generator {0}. This is newer than version {1} available {2}."
             }
         },
         { "LR_UPDATE_NEXT_DOWNLOAD", new[]
@@ -709,8 +733,8 @@ internal static class PreviewGeneratorUpdate
         },
         { "LR_UPDATE_DOWNLOADED", new[]
             {
-                "Pobrano i sprawdzono instalator. Zamknij Lightroom Classic, otwórz folder pobrania i uruchom instalator.",
-                "The installer was downloaded and verified. Close Lightroom Classic, open the download folder, and run the installer."
+                "Używasz Preview Generator {0}. Pobrano i sprawdzono instalator najnowszej wersji {1} dostępnej {2}. Zamknij Lightroom Classic, otwórz folder pobrania i uruchom instalator.",
+                "You are using Preview Generator {0}. The installer for the latest version {1} available {2} was downloaded and verified. Close Lightroom Classic, open the download folder, and run the installer."
             }
         },
         { "LR_UPDATE_ARGUMENTS", new[]

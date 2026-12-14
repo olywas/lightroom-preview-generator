@@ -31,6 +31,10 @@ fn invoke(j: &Job) -> Result<Reply, &'static str> {
         .parent()
         .ok_or(MISSING)?
         .join("updates");
+    invoke_in(j, &dir)
+}
+
+fn invoke_in(j: &Job, dir: &Path) -> Result<Reply, &'static str> {
     let file = std::fs::File::open(dir.join("Release.json")).map_err(|_| CONFIG)?;
     let mut bytes = Vec::new();
     file.take(8193)
@@ -47,8 +51,12 @@ fn invoke(j: &Job) -> Result<Reply, &'static str> {
             status:"UNCONFIGURED".into(),code:"LR_UPDATE_UNCONFIGURED".into(),
             message: if j.lang=="en"{"This build has no update channel. Use the latest installer from the publisher."}
             else{"Ta wersja nie ma podłączonego kanału aktualizacji. Użyj nowszego instalatora od wydawcy."}.into(),
-            id:None,release:None,output:None,report:None
+            client_event_id:None,release:None,output:None,report:None
         });
+    }
+    let installed = config["installedVersion"].as_str().ok_or(CONFIG)?;
+    if installed != env!("CARGO_PKG_VERSION") {
+        return Err("LR_UPDATE_VERSION_MISMATCH");
     }
     // Never fall back to another delivery mode when a verification component is missing.
     let mut cmd = if native_download(&config) {
@@ -77,14 +85,14 @@ fn invoke(j: &Job) -> Result<Reply, &'static str> {
             .arg(script);
         ps
     };
-    cmd.current_dir(&dir)
+    cmd.current_dir(dir)
         .args(["-Mode", &j.mode, "-Lang", &j.lang]);
     if let Some(release) = &j.release {
         cmd.args(["-Release", release]);
     }
     let timeout = Duration::from_secs(if j.mode == "install" { 165 } else { 35 });
     let stdout = read_child(cmd, timeout)?;
-    let reply: Reply = serde_json::from_slice(&stdout).map_err(|_| INVALID)?;
+    let mut reply: Reply = serde_json::from_slice(&stdout).map_err(|_| INVALID)?;
     if !reply.code.starts_with("LR_UPDATE_")
         || !reply
             .code
@@ -97,6 +105,16 @@ fn invoke(j: &Job) -> Result<Reply, &'static str> {
         || (reply.status == "UPDATE" && !reply.release.as_deref().is_some_and(valid_hash))
     {
         return Err(INVALID);
+    }
+    if let Some(client_event_id) = &reply.client_event_id {
+        if client_event_id.len() != 32 || !client_event_id.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(INVALID);
+        }
+        // The standalone clients include their ID in the message. Lightroom shows the job ID.
+        let suffix = format!(" [{} / {client_event_id}]", reply.code);
+        if reply.message.ends_with(&suffix) {
+            reply.message.truncate(reply.message.len() - suffix.len());
+        }
     }
     Ok(reply)
 }
@@ -160,6 +178,61 @@ fn read_child(mut cmd: Command, timeout: Duration) -> Result<Vec<u8>, &'static s
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn check_with_config(config: serde_json::Value) -> Result<Reply, &'static str> {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Release.json"), config.to_string()).unwrap();
+        let job = serde_json::from_value(json!({"version":1,"lang":"en","mode":"check"})).unwrap();
+        invoke_in(&job, dir.path())
+    }
+
+    #[test]
+    fn rejects_a_different_version_for_an_active_channel_before_selecting_the_client() {
+        let config = json!({
+            "installedVersion":"0.0.0",
+            "deliveryMode":"download",
+            "feedUrl":"https://example.test/latest.p7m"
+        });
+        assert_eq!(
+            check_with_config(config).err(),
+            Some("LR_UPDATE_VERSION_MISMATCH")
+        );
+    }
+
+    #[test]
+    fn detects_missing_client_for_a_matching_version() {
+        let config = json!({
+            "installedVersion":env!("CARGO_PKG_VERSION"),
+            "deliveryMode":"download",
+            "feedUrl":"https://example.test/latest.p7m"
+        });
+        assert_eq!(check_with_config(config).err(), Some(MISSING));
+    }
+
+    #[test]
+    fn detects_invalid_active_channel_version() {
+        let config = json!({
+            "installedVersion":false,
+            "deliveryMode":"download",
+            "feedUrl":"https://example.test/latest.p7m"
+        });
+        assert_eq!(check_with_config(config).err(), Some(CONFIG));
+    }
+
+    #[test]
+    fn leaves_the_offline_template_unconfigured() {
+        let config = json!({
+            "installedVersion":"0.0.0",
+            "feedUrl":null,
+            "manifestSignerSha256":[],
+            "installerSignerSha256":[]
+        });
+        assert_eq!(
+            check_with_config(config).ok().unwrap().status,
+            "UNCONFIGURED"
+        );
+    }
+
     #[test]
     fn download_client_never_ignores_an_authenticode_pin() {
         assert!(native_download(

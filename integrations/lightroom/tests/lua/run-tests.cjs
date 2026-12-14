@@ -21,6 +21,19 @@ async function main() {
       const folder = join(cwd, 'Oryginały & sesja')
       lua.global.set('installedFolder', folder)
       lua.global.set('installedPlugin', plugin)
+      if (process.env.PREVIEW_TEST_LIVE === '1') {
+        lua.global.set('runInstalledCheck', (id, lang, version) => {
+          assert.match(id, /^[a-f0-9-]{36}$/)
+          assert.match(lang, /^(pl|en)$/)
+          assert.match(version, /^\d+\.\d+\.\d+$/)
+          const base = join(process.env.TEMP, 'preview-' + id)
+          assert(!existsSync(base + '.json'))
+          execFileSync(join(plugin, 'bin', 'PreviewGeneratorWorker.exe'), ['--check', id, lang, version],
+            { windowsHide: true, timeout: 90000 })
+          assert(!existsSync(base + '.json'))
+          return readFileSync(base + '.result', 'utf8')
+        })
+      }
       lua.global.set('runInstalledWorker', (id, body) => {
         assert.match(id, /^[a-f0-9-]{36}$/)
         const job = JSON.parse(body)
@@ -35,6 +48,9 @@ async function main() {
       })
     }
     fs.mkdir('/PreviewGenerator.lrplugin')
+    fs.mkdir('/PreviewGenerator.lrplugin/ExportPresets')
+    const preset = 'Oryginały RAW + WebP.lrtemplate'
+    lua.mountFile('/PreviewGenerator.lrplugin/ExportPresets/' + preset, readFileSync(join(plugin, 'ExportPresets', preset)))
     fs.mkdir('/test-output')
     for (const file of readdirSync(plugin).filter(file => file.endsWith('.lua') || file.endsWith('.txt'))) {
       lua.mountFile(`/PreviewGenerator.lrplugin/${file}`, readFileSync(join(plugin, file)))

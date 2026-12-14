@@ -1,0 +1,22 @@
+s = {
+    id = "39F685DC-B936-4497-9DC2-4A1A30F05B2A",
+    internalName = "Oryginały RAW + WebP",
+    title = "Oryginały RAW + WebP",
+    type = "Export",
+    value = {
+        exportServiceProvider = "com.previewgenerator.lightroom",
+        exportServiceProviderTitle = "Preview Generator",
+        export_destinationType = "chooseLater",
+        export_useSubfolder = false,
+        format = "ORIGINAL",
+        collisionHandling = "skip",
+        renamingTokensOn = false,
+        reimportExportedPhoto = false,
+        includeVideoFiles = false,
+        embeddedMetadataOption = "all",
+        removeLocationMetadata = false,
+        useWatermark = false,
+        outputSharpeningOn = false,
+    },
+    version = 0,
+}

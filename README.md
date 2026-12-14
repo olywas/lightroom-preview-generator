@@ -6,7 +6,7 @@
 Windows x64 &nbsp;·&nbsp; Lightroom Classic 15 &nbsp;·&nbsp; Polski / English</p>
 
 <p align="center">
-  <a href="https://github.com/olywas/lightroom-preview-generator/releases/download/v0.1.2/PreviewGenerator-Setup-0.1.2-x64.exe"><strong>Pobierz 0.1.2 dla Windows</strong></a> &nbsp;·&nbsp;
+  <a href="https://github.com/olywas/lightroom-preview-generator/releases/download/v0.1.3/PreviewGenerator-Setup-0.1.3-x64.exe"><strong>Pobierz 0.1.3 dla Windows</strong></a> &nbsp;·&nbsp;
   <a href="integrations/lightroom/README.md">Instalacja i obsługa</a> &nbsp;·&nbsp;
   <a href="integrations/lightroom/README.en.md">English guide</a> &nbsp;·&nbsp;
   <a href="CHANGELOG.md">Co nowego</a> &nbsp;·&nbsp;
@@ -15,23 +15,27 @@ Windows x64 &nbsp;·&nbsp; Lightroom Classic 15 &nbsp;·&nbsp; Polski / English<
 
 ---
 
-Zaznacz najlepsze kadry w Lightroomie. Wtyczka odczyta folder sesji i przygotuje lekkie podglądy wszystkich obsługiwanych zdjęć, także tych, których nie ma w katalogu. Zaznaczenie i gwiazdki zapisze osobno. Oryginały RAW, JPEG i pliki XMP pozostają bez zmian.
+Zaznacz zdjęcia w Lightroom Classic i wybierz **Plik → Eksportuj → Preview Generator → Oryginały RAW + WebP**. Lightroom zapisze kopie oryginałów w wybranym folderze. Wtyczka przygotuje podglądy tych samych zdjęć, razem z ocenami z katalogu. Wszystko pozostaje na dysku.
 
 ## Pierwsze uruchomienie
 
-Pobierz plik **PreviewGenerator-Setup-0.1.2-x64.exe** z [wydania 0.1.2](https://github.com/olywas/lightroom-preview-generator/releases/tag/v0.1.2). Plik `latest.p7m` służy do sprawdzania aktualizacji przez wtyczkę.
+Pobierz plik **PreviewGenerator-Setup-0.1.3-x64.exe** z [wydania 0.1.3](https://github.com/olywas/lightroom-preview-generator/releases/tag/v0.1.3). Plik `latest.p7m` służy do sprawdzania aktualizacji przez wtyczkę.
 
 1. Zamknij Lightroom Classic i uruchom **instalator EXE**. Jeśli masz już zbudowany folder `PreviewGenerator.lrplugin`, możesz go zamiast tego dodać w **Plik → Menedżer wtyczek → Dodaj**.
-2. W Bibliotece zaznacz oryginały z jednego folderu. Po selekcji AI zaznacz wszystkie zaakceptowane kadry.
-3. Uruchom **Biblioteka → Dodatki do wtyczki → Preview Generator – Generuj podglądy**. Sprawdź liczbę zdjęć i kliknij **Wykonaj**.
+2. W Bibliotece zaznacz zdjęcia do przekazania. W oknie **Eksportuj** wybierz preset **Oryginały RAW + WebP** z grupy Preview Generator. Wskaż nowy, pusty folder.
+3. Kliknij **Eksportuj**. Po zakończeniu sprawdź liczbę oryginałów i podglądów. Dla 707 wyeksportowanych oryginałów otrzymasz 707 WebP, nawet gdy w katalogu źródłowym jest więcej zdjęć.
 
-> **Wersja próbna 0.1.2** · Zacznij od kopii kilku zdjęć. Weryfikacja w aplikacji Lightroom Classic pozostaje otwarta. Archiwum źródeł GitHuba nie zawiera skompilowanego generatora.
+**Masz już komplet oryginałów w jednym folderze?** Wybierz **Biblioteka → Dodatki do wtyczki → Preview Generator – Generuj podglądy**. To polecenie skanuje wszystkie obsługiwane oryginały w tym folderze, także spoza katalogu Lightrooma. Zaznaczenie i gwiazdki zapisuje osobno.
 
-### Aktualizujesz wersję 0.1.1?
+> **Wersja próbna 0.1.3** · Zacznij od kopii kilku zdjęć. Weryfikacja w aplikacji Lightroom Classic pozostaje otwarta. Archiwum źródeł GitHuba nie zawiera skompilowanego generatora.
 
-Jeżeli pojawia się `LR_UPDATE_CLIENT`, pobierz powyższy instalator. Zamknij Lightroom Classic. Jeśli poprzednią wtyczkę dodano ręcznie, wybierz jej istniejący folder `PreviewGenerator.lrplugin`. Po zamknięciu programu kliknij **Ponów**, jeśli instalator o to poprosi. Od wersji 0.1.2 publiczna wtyczka sprawdza aktualizacje bez PowerShella. Instalacja przez EXE dodaje wpis **Preview Generator** na liście zainstalowanych aplikacji Windows.
+### Jak sprawdzić wersję i pobrać aktualizację?
 
-## Jedna sesja, trzy czynności
+Wybierz **Biblioteka → Dodatki do wtyczki → Preview Generator – Sprawdź aktualizacje (0.1.3)**. Numer w menu wskazuje wczytaną wersję. Komunikat porównuje ją z podpisanym wydaniem z GitHuba. Jeśli połączenie się nie uda, skopiuj kod i identyfikator z okna błędu.
+
+Jeżeli stara wersja zgłasza `LR_UPDATE_CLIENT` albo `LR_WORKER_WRITE_FAILED`, pobierz powyższy instalator. Zamknij Lightroom Classic. Jeśli poprzednią wtyczkę dodano ręcznie, wybierz jej istniejący folder `PreviewGenerator.lrplugin`. Po zamknięciu programu kliknij **Ponów**, jeśli instalator o to poprosi. Od wersji 0.1.2 publiczna wtyczka sprawdza aktualizacje bez PowerShella. Instalacja przez EXE dodaje wpis **Preview Generator** na liście zainstalowanych aplikacji Windows.
+
+## Praca na istniejącym folderze
 
 | Chcę… | Polecenie wtyczki | Co się zmieni |
 | --- | --- | --- |
@@ -47,22 +51,22 @@ Nowe zestawy powstają w ukrytym podfolderze `.previews-local`. Możesz wskazać
 - **lightroom-selection.json** · oryginalna nazwa pliku, informacja o zaznaczeniu i ocena. Brak danych o ocenie jest odróżniony od zera gwiazdek.
 - **Manifest** · przypisuje oryginały do podglądów i pozwala sprawdzić, które pliki można wykorzystać ponownie.
 
-Generowanie działa lokalnie i nie wymaga logowania. Wtyczka nie publikuje galerii ani zdjęć. W wydaniu 0.1.2 polecenie **Sprawdź aktualizacje** po potwierdzeniu pobiera instalator. Wtyczka sprawdza podpis manifestu i skrót pliku. Zamknij Lightroom i uruchom EXE samodzielnie. Instalator testowy nie ma podpisu Authenticode.
+Generowanie działa lokalnie i nie wymaga logowania. Wtyczka nie publikuje galerii ani zdjęć. W wydaniu 0.1.3 polecenie **Sprawdź aktualizacje** po potwierdzeniu pobiera instalator. Wtyczka sprawdza podpis manifestu i skrót pliku. Zamknij Lightroom i uruchom EXE samodzielnie. Instalator testowy nie ma podpisu Authenticode.
 
-## Sprawdzone w wersji 0.1.2
+## Sprawdzone w wersji 0.1.3
 
 | Próba | Wynik |
 | --- | --- |
 | Generowanie podglądów z próbek RAW, w tym CR3 | Odczytano osadzony JPEG i dane matrycy. |
 | Uszkodzony plik w sesji | Po naprawie powstał tylko brakujący podgląd. |
-| Oryginały na dysku sieciowym | Podglądy i oceny zapisano w osobnym folderze lokalnym. |
+| Eksport na danych próbnych | Symulator przekazał 707 pozycji. Generator zapisany w instalatorze przygotował 707 WebP i ocen z listy 707 spośród 990 plików. |
 | Aktualizacja z GitHuba | Nowy moduł sprawdził podpisany wykaz również przy zablokowanym uruchamianiu skryptów. |
 
 ## English
 
-[Download the Windows x64 preview](https://github.com/olywas/lightroom-preview-generator/releases/download/v0.1.2/PreviewGenerator-Setup-0.1.2-x64.exe) · [Installation and usage](integrations/lightroom/README.en.md)
+[Download the Windows x64 preview](https://github.com/olywas/lightroom-preview-generator/releases/download/v0.1.3/PreviewGenerator-Setup-0.1.3-x64.exe) · [Installation and usage](integrations/lightroom/README.en.md)
 
-Generate WebP previews for a folder of RAW and JPEG files. Keep Lightroom selections and star ratings separate from the originals. If version 0.1.1 reports LR_UPDATE_CLIENT, download the installer above and select the existing plug-in folder. The 0.1.2 preview uses a signed update manifest without running PowerShell on your PC. The installer is unsigned and testing inside Lightroom Classic is still pending.
+Select photos and open **File → Export**. Choose **Oryginały RAW + WebP** under Preview Generator, then export to a new empty folder. For previews of a complete folder, use **Library → Plug-in Extras → Generate previews**. Keep Lightroom selections and star ratings separate from the originals. If an older version reports LR_UPDATE_CLIENT or LR_WORKER_WRITE_FAILED, download the installer above and select the existing plug-in folder. The 0.1.3 preview uses a signed update manifest without running PowerShell on your PC. The installer is unsigned and testing inside Lightroom Classic is still pending.
 
 ## Dla programistów
 

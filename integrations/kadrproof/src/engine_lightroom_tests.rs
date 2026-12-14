@@ -559,3 +559,202 @@ fn neutral_folder_for_fresh_sets_and_reuse_previous_sets() {
     assert_eq!(repeated.generated, 0);
     assert!(!source.join(".previews-local").exists());
 }
+
+#[test]
+fn export_refuses_partial_or_aliased_results_before_creating_an_output() {
+    let fixture = Fixture::new();
+    let source = fixture.folder("export");
+    jpeg(&source, "a.jpg", 80);
+    jpeg(&source, "valid.jpg", 90);
+    fs::create_dir(source.join("folder.jpg")).unwrap();
+    for invalid in ["missing.jpg", "A.JPG", "folder.jpg"] {
+        let error = apply(&source, None, "export", &[("valid.jpg", 1), (invalid, 3)]).unwrap_err();
+        assert!(error.contains("LR_EXPORT_FILE_UNAVAILABLE"), "{error}");
+        assert!(!source.join(OUTPUT_DIRECTORY).exists());
+    }
+}
+
+#[test]
+fn repeat_export_refreshes_ratings_for_the_same_set() {
+    let fixture = Fixture::new();
+    let source = fixture.folder("export");
+    jpeg(&source, "a.jpg", 80);
+    let output = apply(&source, None, "export", &[("a.jpg", 2)])
+        .unwrap()
+        .output_dir;
+    let selection = contents(&output);
+    let manifest = fs::read(output.join(selection["manifest"].as_str().unwrap())).unwrap();
+    fs::write(source.join("unrelated.jpg"), b"broken JPEG").unwrap();
+
+    let summary = apply(&source, None, "export", &[("a.jpg", 5)]).unwrap();
+    assert_eq!(
+        (
+            summary.total,
+            summary.generated,
+            summary.skipped,
+            summary.failed
+        ),
+        (1, 0, 1, 0)
+    );
+    let updated = contents(&output);
+    assert_eq!(updated["manifest"], selection["manifest"]);
+    assert_eq!(
+        updated["files"],
+        serde_json::json!({"a.jpg": {"selected": true, "rating": 5}})
+    );
+    assert_eq!(
+        fs::read(output.join(updated["manifest"].as_str().unwrap())).unwrap(),
+        manifest
+    );
+}
+
+#[test]
+fn repeat_export_refuses_an_incomplete_saved_set_without_rebuilding_it() {
+    let fixture = Fixture::new();
+    let source = fixture.folder("export");
+    jpeg(&source, "a.jpg", 80);
+    let output = apply(&source, None, "export", &[("a.jpg", 2)])
+        .unwrap()
+        .output_dir;
+    let saved = fs::read(notes(&output)).unwrap();
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(output.join(manifest_name(1))).unwrap()).unwrap();
+    let preview = output.join(manifest["files"]["a.jpg"]["preview"].as_str().unwrap());
+    fs::remove_file(&preview).unwrap();
+
+    let error = apply(&source, None, "export", &[("a.jpg", 5)]).unwrap_err();
+    assert!(error.contains("LR_OUTPUT_UNVERIFIED"), "{error}");
+    assert_eq!(fs::read(notes(&output)).unwrap(), saved);
+    assert!(!preview.exists());
+}
+
+#[test]
+fn export_cannot_replace_another_saved_set_or_selection() {
+    let fixture = Fixture::new();
+    let source = fixture.folder("export");
+    jpeg(&source, "a.jpg", 80);
+    jpeg(&source, "b.jpg", 90);
+    let output = apply(&source, None, "generate", &[("a.jpg", 2)])
+        .unwrap()
+        .output_dir;
+    let saved = fs::read(notes(&output)).unwrap();
+    let files: BTreeMap<_, _> = fs::read_dir(&output)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_type().unwrap().is_file())
+        .map(|entry| (entry.path(), fs::read(entry.path()).unwrap()))
+        .collect();
+    for attempted in [&[("b.jpg", 5)][..], &[("a.jpg", 1), ("b.jpg", 5)][..]] {
+        let error = apply(&source, None, "export", attempted).unwrap_err();
+        assert!(error.contains("LR_EXPORT_SET_CONFLICT"), "{error}");
+        assert_eq!(fs::read(notes(&output)).unwrap(), saved);
+        assert!(!output.join(manifest_name(2)).exists());
+        for (path, previous) in &files {
+            assert_eq!(fs::read(path).unwrap(), *previous, "{path:?}");
+        }
+    }
+}
+
+#[test]
+fn export_reports_full_progress_only_after_the_set_is_published() {
+    let fixture = Fixture::new();
+    let source = fixture.folder("export");
+    jpeg(&source, "a.jpg", 80);
+    let output = source.join(OUTPUT_DIRECTORY);
+    let mut completed = 0;
+    let summary = lightroom(
+        &source,
+        None,
+        80,
+        &[("a.jpg".into(), (1, true))].into(),
+        "export",
+        &AtomicBool::new(false),
+        |progress| {
+            if progress.processed == progress.total {
+                completed += 1;
+                let selection = contents(&output);
+                assert!(
+                    output
+                        .join(selection["manifest"].as_str().unwrap())
+                        .is_file()
+                );
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(completed, 1);
+    assert!(summary.available_output.is_some());
+}
+
+#[test]
+fn export_cannot_replace_saved_set_when_a_same_named_original_changes() {
+    let fixture = Fixture::new();
+    let source = fixture.folder("export");
+    jpeg(&source, "a.jpg", 80);
+    let output = apply(&source, None, "export", &[("a.jpg", 2)])
+        .unwrap()
+        .output_dir;
+    let old_selection = fs::read(notes(&output)).unwrap();
+    let manifest_path = output.join(manifest_name(1));
+    let old_manifest_bytes = fs::read(&manifest_path).unwrap();
+    let old_manifest: serde_json::Value = serde_json::from_slice(&old_manifest_bytes).unwrap();
+    let old_preview = output.join(old_manifest["files"]["a.jpg"]["preview"].as_str().unwrap());
+    let old_webp = fs::read(&old_preview).unwrap();
+    jpeg(&source, "a.jpg", 230);
+
+    let error = apply(&source, None, "export", &[("a.jpg", 5)]).unwrap_err();
+    assert!(error.contains("LR_EXPORT_SET_CONFLICT"), "{error}");
+    assert_eq!(fs::read(notes(&output)).unwrap(), old_selection);
+    assert_eq!(fs::read(&manifest_path).unwrap(), old_manifest_bytes);
+    assert!(!output.join(manifest_name(2)).exists());
+    assert_eq!(fs::read(old_preview).unwrap(), old_webp);
+}
+
+#[test]
+fn export_cannot_inherit_the_quality_of_a_saved_set() {
+    let fixture = Fixture::new();
+    let source = fixture.folder("export");
+    jpeg(&source, "a.jpg", 80);
+    let old = lightroom(
+        &source,
+        None,
+        73,
+        &[("a.jpg".into(), (1, true))].into(),
+        "generate",
+        &AtomicBool::new(false),
+        |_| {},
+    )
+    .unwrap();
+    assert_eq!(old.quality, 73);
+    let saved = fs::read(notes(&old.output_dir)).unwrap();
+
+    let error = apply(&source, None, "export", &[("a.jpg", 5)]).unwrap_err();
+    assert!(error.contains("LR_EXPORT_SET_CONFLICT"), "{error}");
+    assert_eq!(fs::read(notes(&old.output_dir)).unwrap(), saved);
+    assert!(!old.output_dir.join(manifest_name(2)).exists());
+}
+
+#[test]
+fn export_cannot_inherit_the_quality_of_an_interrupted_session() {
+    let fixture = Fixture::new();
+    let source = fixture.folder("export");
+    jpeg(&source, "a.jpg", 80);
+    let cancel = AtomicBool::new(false);
+    let old = lightroom(
+        &source,
+        None,
+        73,
+        &[("a.jpg".into(), (1, true))].into(),
+        "generate",
+        &cancel,
+        |_| cancel.store(true, Ordering::Relaxed),
+    )
+    .unwrap();
+    assert!(old.cancelled);
+    assert_eq!(old.quality, 73);
+
+    let error = apply(&source, None, "export", &[("a.jpg", 5)]).unwrap_err();
+    assert!(error.contains("LR_EXPORT_SET_CONFLICT"), "{error}");
+    assert!(!old.output_dir.join(manifest_name(1)).exists());
+    assert!(!notes(&old.output_dir).exists());
+}
