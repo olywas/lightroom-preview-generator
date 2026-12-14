@@ -19,6 +19,8 @@ Zaznacz najlepsze kadry w Lightroomie. Wtyczka odczyta folder sesji i przygotuje
 
 ## Pierwsze uruchomienie
 
+Pobierz plik **PreviewGenerator-Setup-0.1.1-x64.exe** z [wydania 0.1.1](https://github.com/olywas/lightroom-preview-generator/releases/tag/v0.1.1). Plik `latest.p7m` służy do sprawdzania aktualizacji przez wtyczkę.
+
 1. Zamknij Lightroom Classic i uruchom **instalator EXE**. Jeśli masz już zbudowany folder `PreviewGenerator.lrplugin`, możesz go zamiast tego dodać w **Plik → Menedżer wtyczek → Dodaj**.
 2. W Bibliotece zaznacz oryginały z jednego folderu. Po selekcji AI zaznacz wszystkie zaakceptowane kadry.
 3. Uruchom **Biblioteka → Dodatki do wtyczki → Preview Generator – Generuj podglądy**. Sprawdź liczbę zdjęć i kliknij **Wykonaj**.
@@ -51,6 +53,12 @@ Generowanie działa lokalnie i nie wymaga logowania. Wtyczka nie publikuje galer
 | Uszkodzony plik w sesji | Po naprawie powstał tylko brakujący podgląd. |
 | Oryginały na dysku sieciowym | Podglądy i oceny zapisano w osobnym folderze lokalnym. |
 | Aktualizacja z GitHuba | Symulacja starszej wersji pobrała zgodny instalator z podpisanego wykazu. |
+
+## English
+
+[Download the Windows x64 preview](https://github.com/olywas/lightroom-preview-generator/releases/download/v0.1.1/PreviewGenerator-Setup-0.1.1-x64.exe) · [Installation and usage](integrations/lightroom/README.en.md)
+
+Generate WebP previews for a folder of RAW and JPEG files. Keep Lightroom selections and star ratings separate from the originals. The 0.1.1 preview includes a signed update manifest. The installer is unsigned and testing inside Lightroom Classic is still pending.
 
 ## Dla programistów
 

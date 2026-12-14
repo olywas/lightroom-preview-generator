@@ -1,6 +1,6 @@
 # Składniki zewnętrzne
 
-Kod projektu jest udostępniony w prywatnym repozytorium. Składniki zewnętrzne zachowują własne warunki licencji.
+Repozytorium zawiera publicznie dostępny kod Preview Generator. Składniki zewnętrzne zachowują własne warunki licencji. Wykaz poniżej dotyczy tych składników.
 
 - [LibRaw 0.22.3](https://www.libraw.org/download) · kodek RAW. Źródła i informacje o licencji znajdują się w katalogu `bin/codec` dystrybucji.
 - [WebP](https://chromium.googlesource.com/webm/libwebp/) · kodowanie podglądów. Wersje bibliotek Rust są przypięte w [Cargo.lock](integrations/lightroom/worker/Cargo.lock).
