@@ -118,7 +118,7 @@ fn local_layout_resumes_the_existing_kadrproof_checkpoint_in_place() {
     let output = Directory::make(&root.path.join("webp")).unwrap();
     let state_parent = Directory::make(&output.path.join(".state")).unwrap();
     let state = Directory::make(&state_parent.path.join("q072")).unwrap();
-    let (preview, created) = prepare_preview(&first, 72, &output, &BTreeMap::new(), None)
+    let (preview, created) = prepare_preview(&first, 72, &output, &BTreeMap::new(), None, None)
         .unwrap()
         .finish(&output, Some(&state))
         .unwrap();

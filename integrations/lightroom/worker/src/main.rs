@@ -3,11 +3,13 @@
 #[allow(dead_code)]
 #[path = "../../../kadrproof/src/codec.rs"]
 mod codec;
+mod diagnostics;
 #[allow(dead_code)]
 #[path = "../../../kadrproof/src/engine.rs"]
 mod engine;
 mod updater;
 
+use engine::metrics::Metrics;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
@@ -15,7 +17,7 @@ use std::io::{self, Read, Seek, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::atomic::AtomicBool;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
 };
@@ -24,8 +26,11 @@ use windows_sys::Win32::Storage::FileSystem::{
 #[serde(deny_unknown_fields)]
 struct Photo {
     name: String,
-    rating: u8,
+    rating: Option<u8>,
     selected: bool,
+    flag: Option<i8>,
+    ai: Option<bool>,
+    rendered_name: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -80,16 +85,21 @@ fn error(code: &str, en: bool) -> Reply {
             "Ten folder zawiera inny zapisany zestaw. Wybierz nowy folder w oknie eksportu Lightrooma.",
             "This folder already contains a different saved set. Choose a new folder in Lightroom's export dialog.",
         ),
+        "KADR_QUALITY_RANGE" => (
+            "Sprawdź jakość WebP. W eksporcie wybierz wartość od 1 do 100.",
+            "Check the WebP quality. For export, choose a value from 1 to 100.",
+        ),
         "LR_SELECTION_STALE" | "KADR_SOURCE_CHANGED" => (
             "Zestaw uległ zmianie. Uruchom generowanie podglądów.",
             "The set has changed. Generate previews again.",
         ),
-        "LR_OUTPUT_OVERLAP"
-        | "LR_OUTPUT_FOREIGN"
-        | "LR_OUTPUT_UNVERIFIED"
-        | "KADR_OUTPUT_UNSAFE" => (
+        "LR_OUTPUT_OVERLAP" | "LR_OUTPUT_FOREIGN" | "KADR_OUTPUT_UNSAFE" => (
             "Wybierz osobny, pusty folder docelowy poza katalogiem zdjęć lub użyj zapisu domyślnego.",
             "Choose a separate empty destination outside the source folder or use the default.",
+        ),
+        "LR_OUTPUT_UNVERIFIED" => (
+            "Nie udało się potwierdzić wszystkich podglądów WebP. Sprawdź dostęp do folderu i ponów generowanie WebP.",
+            "Some WebP previews could not be verified. Check access to the folder and retry WebP generation.",
         ),
         "KADR_MANIFEST_INVALID" | "KADR_OUTPUT_VERIFY" => (
             "Nie można zweryfikować zestawu. Sprawdź dostęp i wybierz nowy cel.",
@@ -211,7 +221,7 @@ fn channel_disabled(config: &serde_json::Value) -> bool {
             })
 }
 
-fn run(j: &Job, progress: &Path) -> Reply {
+fn run(j: &Job, progress: &Path, metrics: &Metrics) -> Reply {
     let en = j.lang == "en";
     if j.version != 1 || !matches!(j.lang.as_str(), "en" | "pl") {
         return error("LR_JOB_FORMAT", en);
@@ -226,17 +236,21 @@ fn run(j: &Job, progress: &Path) -> Reply {
             }
             return updater::run(j);
         }
-        "generate" | "ratings" | "replace" | "export" => {}
+        "generate" | "ratings" | "replace" | "export" | "folder_export" => {}
         _ => return error("LR_JOB_FORMAT", en),
     }
     let Some(source) = j.folder.as_deref().filter(|p| absolute(p)) else {
         return error("LR_JOB_FORMAT", en);
     };
     let export = j.mode == "export";
+    let folder_export = j.mode == "folder_export";
     if export && (j.destination.is_some() || j.release.is_some()) {
         return error("LR_JOB_FORMAT", en);
     }
     if j.destination.as_deref().is_some_and(|p| !absolute(p)) {
+        return error("LR_JOB_FORMAT", en);
+    }
+    if folder_export && (j.destination.is_none() || j.release.is_some()) {
         return error("LR_JOB_FORMAT", en);
     }
     if j.photos.is_empty() || j.photos.len() > 50000 {
@@ -244,9 +258,18 @@ fn run(j: &Job, progress: &Path) -> Reply {
     }
     let mut seen = HashSet::new();
     let mut ratings = BTreeMap::new();
+    let mut annotations = BTreeMap::new();
     for photo in &j.photos {
-        if photo.rating > 5
+        if photo.rating.is_some_and(|rating| rating > 5)
             || (export && !photo.selected)
+            || (!folder_export
+                && (photo.rating.is_none()
+                    || photo.flag.is_some()
+                    || photo.ai.is_some()
+                    || photo.rendered_name.is_some()))
+            || (folder_export
+                && (photo.flag.is_some_and(|flag| !(-1..=1).contains(&flag))
+                    || (!photo.selected && photo.rendered_name.is_some())))
             || photo.name.is_empty()
             || photo.name.contains(['\\', '/', ':'])
             || photo.name.contains(char::is_control)
@@ -255,29 +278,71 @@ fn run(j: &Job, progress: &Path) -> Reply {
         {
             return error("LR_JOB_SELECTION", en);
         }
-        ratings.insert(photo.name.clone(), (photo.rating, photo.selected));
+        if folder_export {
+            annotations.insert(
+                photo.name.clone(),
+                engine::Annotation {
+                    rating: photo.rating,
+                    selected: photo.selected,
+                    flag: photo.flag,
+                    ai: photo.ai,
+                    rendered_name: photo.rendered_name.clone(),
+                },
+            );
+        } else if let Some(rating) = photo.rating {
+            ratings.insert(photo.name.clone(), (rating, photo.selected));
+        }
     }
     let mut channel = File::create_new(progress).ok();
     let mut last = None;
-    let result = engine::lightroom(
-        source,
-        j.destination.as_deref(),
-        j.quality.unwrap_or(80),
-        &ratings,
-        &j.mode,
-        &AtomicBool::new(false),
-        |p| {
-            if let Some(f) = &mut channel
-                && (p.processed == p.total
-                    || last.is_none_or(|t: std::time::Instant| t.elapsed().as_millis() >= 250))
-            {
-                let _ = f
-                    .rewind()
-                    .and_then(|_| write!(f, "{}/{}", p.processed, p.total));
-                last = Some(std::time::Instant::now());
-            }
-        },
-    );
+    let observer = |p: engine::Progress| {
+        metrics.progress(&p);
+        if let Some(f) = &mut channel
+            && (p.processed == p.total
+                || last.is_none_or(|t: std::time::Instant| t.elapsed().as_millis() >= 250))
+        {
+            let _ = f
+                .rewind()
+                .and_then(|_| write!(f, "{}/{}", p.processed, p.total));
+            last = Some(std::time::Instant::now());
+        }
+    };
+    let cancel = AtomicBool::new(false);
+    let result = if folder_export {
+        let Some(destination) = j.destination.as_deref() else {
+            return error("LR_JOB_FORMAT", en);
+        };
+        metrics.selection(
+            j.photos.iter().filter(|photo| photo.selected).count(),
+            j.photos
+                .iter()
+                .filter(|photo| photo.flag == Some(-1))
+                .count(),
+            j.photos.iter().filter(|photo| photo.ai.is_some()).count(),
+        );
+        engine::folder_export(
+            source,
+            destination,
+            j.quality.unwrap_or(80),
+            annotations,
+            &cancel,
+            metrics,
+            observer,
+        )
+    } else {
+        engine::lightroom_observed(
+            engine::LightroomRequest {
+                folder: source,
+                destination: j.destination.as_deref(),
+                quality: j.quality.unwrap_or(80),
+                ratings: &ratings,
+                mode: &j.mode,
+            },
+            &cancel,
+            metrics,
+            observer,
+        )
+    };
     if let Some(f) = channel {
         drop(f);
         let _ = fs::remove_file(progress);
@@ -286,11 +351,14 @@ fn run(j: &Job, progress: &Path) -> Reply {
         Ok(s) => s,
         Err(message) => return error(code_from(&message), en),
     };
+    metrics.summary(&s);
     let failed = s.cancelled
         || s.failed != 0
         || !s.errors.is_empty()
         || s.total == 0
-        || s.available_output.is_none();
+        || s.available_output.is_none()
+        || ((export || folder_export)
+            && (s.total != j.photos.len() || s.generated + s.skipped != s.total));
     if !s.failed_files.is_empty()
         && let Ok(mut f) = File::create_new(progress.with_extension("failed"))
     {
@@ -324,6 +392,14 @@ fn run(j: &Job, progress: &Path) -> Reply {
         (true, false, _) => format!(
             "Błędy: {}. Sprawdź raport i ponów generowanie. Nie zmieniono selekcji.",
             s.failed
+        ),
+        (false, true, "export" | "folder_export") => format!(
+            "Previews: {}. Created: {}. Up to date: {}. Quality: {}. Verified: {}.",
+            s.total, s.generated, s.skipped, s.quality, s.total
+        ),
+        (false, false, "export" | "folder_export") => format!(
+            "Podglądy: {}. Utworzono: {}. Aktualne: {}. Jakość: {}. Sprawdzono: {}.",
+            s.total, s.generated, s.skipped, s.quality, s.total
         ),
         (_, true, _) => format!(
             "Previews: {}. Created: {}. Up to date: {}. Quality: {}.",
@@ -385,62 +461,12 @@ fn read_job(path: &Path) -> io::Result<Vec<u8>> {
     fs::remove_file(path)?;
     Ok(bytes)
 }
-fn report(id: &str, reply: &Reply, mode: &str) -> Option<PathBuf> {
-    let dir = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("PreviewGenerator/Logs");
-    fs::create_dir_all(&dir).ok()?;
-    if fs::symlink_metadata(&dir).ok()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return None;
-    }
-    let path = dir.join(format!("job-{id}.json"));
-    let mut data = serde_json::json!({
-        "component": "PreviewGeneratorWorker",
-        "version": env!("CARGO_PKG_VERSION"),
-        "stage": mode,
-        "job_id": id,
-        "code": reply.code,
-        "event_id": id,
-        "unix_time": SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs(),
-    });
-    if let Some(client_event_id) = &reply.client_event_id {
-        data["client_event_id"] = serde_json::Value::String(client_event_id.clone());
-    }
-    let mut file = File::create_new(&path).ok()?;
-    file.write_all(data.to_string().as_bytes()).ok()?;
-    // Only rotate generated job records. Never touch photos, reports in a session or unknown files.
-    let mut reports: Vec<_> = fs::read_dir(&dir)
-        .ok()?
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            let other = name.to_str()?.strip_prefix("job-")?.strip_suffix(".json")?;
-            let meta = entry.metadata().ok()?;
-            if valid_id(other)
-                && other != id
-                && meta.is_file()
-                && meta.len() < 4096
-                && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
-            {
-                Some((meta.modified().ok()?, entry.path()))
-            } else {
-                None
-            }
-        })
-        .collect();
-    reports.sort_by_key(|r| r.0);
-    for (_, old) in reports.iter().take(reports.len().saturating_sub(255)) {
-        let Ok(payload) = fs::read(old) else { continue };
-        if let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&payload)
-            && doc["component"] == "PreviewGeneratorWorker"
-        {
-            let _ = fs::remove_file(old);
-        }
-    }
-    Some(path)
-}
 fn one_line(s: &str) -> String {
     s.replace(char::is_control, " ")
 }
 fn bridge(id: &str, direct: Option<(Job, &str)>) -> io::Result<bool> {
+    let started = Instant::now();
+    let metrics = Metrics::default();
     let base = std::env::temp_dir().join(format!("preview-{id}"));
     let result = base.with_extension("result");
     // Reserve the result before starting the update so another invocation with this ID cannot run it twice.
@@ -449,35 +475,57 @@ fn bridge(id: &str, direct: Option<(Job, &str)>) -> io::Result<bool> {
     let (job, version_mismatch) = match direct {
         Some((job, version)) => (Some(job), version != env!("CARGO_PKG_VERSION")),
         None => (
-            read_job(&base.with_extension("json"))
+            metrics
+                .measure("read_job", || read_job(&base.with_extension("json")))
                 .ok()
-                .and_then(|b| serde_json::from_slice::<Job>(&b).ok()),
+                .and_then(|b| {
+                    metrics
+                        .measure("parse_job", || serde_json::from_slice::<Job>(&b))
+                        .ok()
+                }),
             false,
         ),
     };
+    let mode = job
+        .as_ref()
+        .map(|j| j.mode.as_str())
+        .filter(|mode| {
+            matches!(
+                *mode,
+                "generate"
+                    | "replace"
+                    | "ratings"
+                    | "export"
+                    | "folder_export"
+                    | "install"
+                    | "check"
+            )
+        })
+        .unwrap_or("parse");
     let mut reply = if let Some(j) = &job {
         if version_mismatch {
             error("LR_UPDATE_VERSION_MISMATCH", j.lang == "en")
         } else {
-            std::panic::catch_unwind(|| run(j, &base.with_extension("progress")))
-                .unwrap_or_else(|_| error("LR_WORKER_PANIC", j.lang == "en"))
+            let started = Instant::now();
+            let reply =
+                std::panic::catch_unwind(|| run(j, &base.with_extension("progress"), &metrics))
+                    .unwrap_or_else(|_| error("LR_WORKER_PANIC", j.lang == "en"));
+            metrics.record("run_job", started.elapsed(), reply.status == "ERROR");
+            reply
         }
     } else {
         error("LR_JOB_FORMAT", false)
     };
     let failed = reply.status == "ERROR";
+    let requested = job.as_ref().map_or(0, |job| job.photos.len());
+    let incident = diagnostics::write_job(
+        id,
+        &reply,
+        mode,
+        started.elapsed(),
+        metrics.finish(requested),
+    );
     if failed {
-        let mode = job
-            .as_ref()
-            .map(|j| j.mode.as_str())
-            .filter(|m| {
-                matches!(
-                    *m,
-                    "generate" | "replace" | "ratings" | "export" | "install" | "check"
-                )
-            })
-            .unwrap_or("parse");
-        let incident = report(id, &reply, mode);
         if reply.report.is_none() {
             reply.report = incident;
         }

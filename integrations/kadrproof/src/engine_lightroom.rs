@@ -35,12 +35,18 @@ struct Selection {
     files: BTreeMap<String, Annotation>,
 }
 
-#[derive(Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Annotation {
-    selected: bool,
+pub struct Annotation {
+    pub selected: bool,
     #[serde(deserialize_with = "Deserialize::deserialize")]
-    rating: Option<u8>,
+    pub rating: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flag: Option<i8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ai: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rendered_name: Option<String>,
 }
 
 struct SelectionSnapshot {
@@ -48,15 +54,168 @@ struct SelectionSnapshot {
     manifest: Manifest,
 }
 
-pub fn lightroom(
+struct FolderSelection<'a> {
+    annotations: &'a BTreeMap<String, Annotation>,
+    rendered: BTreeMap<String, SourceStamp>,
+    destination: &'a Path,
+}
+
+pub fn folder_export(
+    folder: &Path,
+    destination: &Path,
+    quality: u8,
+    mut photos: BTreeMap<String, Annotation>,
+    cancel: &AtomicBool,
+    metrics: &Metrics,
+    mut emit: impl FnMut(Progress),
+) -> Result<Summary, String> {
+    validate_export_quality(quality)?;
+    let (source, _source_guards) = source_folder(folder)?;
+    let (parent, _destination_guards) = source_folder(destination)?;
+    let canonical = canonical_path(&source)?;
+    let source_comparison = path_comparison(&canonical);
+    let parent_comparison = path_comparison(&canonical_path(&parent)?);
+    if source_comparison == parent_comparison
+        || managed_folder(&source_comparison)
+        || managed_folder(&parent_comparison)
+    {
+        return Err(overlapping_output());
+    }
+    let sources = metrics.measure("inspect_sources", || discover(&source, cancel))?;
+    let mut summary = Summary {
+        total: sources.len(),
+        generated: 0,
+        skipped: 0,
+        failed: 0,
+        quality,
+        cancelled: cancel.load(Ordering::Relaxed),
+        output_dir: parent.join(OUTPUT_DIRECTORY),
+        available_output: None,
+        errors: Vec::new(),
+        failed_files: Vec::new(),
+        report_path: None,
+    };
+    let mut rendered = BTreeMap::new();
+    let mut folded = BTreeSet::new();
+    if summary.cancelled {
+        return Ok(summary);
+    }
+    let names = source_names(&sources)?;
+    if !names.iter().copied().eq(photos.keys().map(String::as_str)) {
+        return Err(unmatched_names());
+    }
+    for (name, annotation) in &mut photos {
+        if cancel.load(Ordering::Relaxed) {
+            summary.cancelled = true;
+            return Ok(summary);
+        }
+        if !valid_source_name(name) || !valid_annotation(annotation) {
+            return Err(unmatched_names());
+        }
+        if annotation.selected {
+            let leaf = annotation.rendered_name.get_or_insert_with(|| name.clone());
+            if !valid_source_name(leaf) || !folded.insert(leaf.to_lowercase()) {
+                return Err(unmatched_names());
+            }
+            let stamp =
+                metrics.measure("inspect_rendered", || exported_stamp(&parent.join(&leaf)))?;
+            rendered.insert(leaf.clone(), stamp);
+        }
+    }
+    if rendered.is_empty() {
+        return Err(no_selection());
+    }
+    let source_stamps = metrics.measure("inspect_sources", || {
+        names
+            .iter()
+            .map(|&name| exported_stamp(&source.join(name)).map(|stamp| (name, stamp)))
+            .collect::<Result<BTreeMap<_, _>, _>>()
+    })?;
+    let scope = FolderSelection {
+        annotations: &photos,
+        rendered,
+        destination: &parent,
+    };
+    let batch = compact::Batch {
+        source: &source,
+        canonical: &canonical,
+        sources: &sources,
+        names: &names,
+        exported: Some(&source_stamps),
+        ratings: &BTreeMap::new(),
+        folder_selection: Some(&scope),
+        mode: Mode::Export,
+        cancel,
+        metrics,
+    };
+    let output = Directory::open_optional(&summary.output_dir)
+        .map_err(|error| output_problem(&error).display())?;
+    if let Some(output) = output {
+        if !compact::is_compact(&output)? {
+            return Err(foreign_output());
+        }
+        batch.update(&output, summary, &mut emit)
+    } else {
+        let parent = Directory::open(&parent).map_err(|error| output_problem(&error).display())?;
+        batch.create(&parent, summary, &mut emit)
+    }
+}
+
+fn validate_export_quality(quality: u8) -> Result<(), String> {
+    if !(1..=100).contains(&quality) {
+        return Err(lr_error(
+            "KADR_QUALITY_RANGE",
+            "Podaj jakość WebP w zakresie od 1 do 100.",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn lightroom(
     folder: &Path,
     destination: Option<&Path>,
     quality: u8,
     ratings: &BTreeMap<String, (u8, bool)>,
     mode: &str,
     cancel: &AtomicBool,
+    emit: impl FnMut(Progress),
+) -> Result<Summary, String> {
+    lightroom_observed(
+        LightroomRequest {
+            folder,
+            destination,
+            quality,
+            ratings,
+            mode,
+        },
+        cancel,
+        &Metrics::default(),
+        emit,
+    )
+}
+
+pub struct LightroomRequest<'a> {
+    pub folder: &'a Path,
+    pub destination: Option<&'a Path>,
+    pub quality: u8,
+    pub ratings: &'a BTreeMap<String, (u8, bool)>,
+    pub mode: &'a str,
+}
+
+pub fn lightroom_observed(
+    request: LightroomRequest<'_>,
+    cancel: &AtomicBool,
+    metrics: &Metrics,
     mut emit: impl FnMut(Progress),
 ) -> Result<Summary, String> {
+    let LightroomRequest {
+        folder,
+        destination,
+        quality,
+        ratings,
+        mode,
+    } = request;
     let mode = match mode {
         "generate" => Mode::Generate,
         "ratings" => Mode::Ratings,
@@ -69,11 +228,16 @@ pub fn lightroom(
             ));
         }
     };
-    validate_quality(quality)?;
+    if mode == Mode::Export {
+        validate_export_quality(quality)?;
+    } else {
+        validate_quality(quality)?;
+    }
     if mode == Mode::Export && destination.is_some() {
         return Err(overlapping_output());
     }
-    let (source, _source_guards) = source_folder(folder)?;
+    let (source, _source_guards) =
+        metrics.measure("open_source_folder", || source_folder(folder))?;
     let canonical_source = canonical_path(&source)?;
     let source_comparison = path_comparison(&canonical_source);
     if managed_folder(&source_comparison) {
@@ -100,11 +264,15 @@ pub fn lightroom(
     }
 
     let exported = (mode == Mode::Export)
-        .then(|| export_stamps(&source, ratings, cancel))
+        .then(|| {
+            metrics.measure("inspect_sources", || {
+                export_stamps(&source, ratings, cancel)
+            })
+        })
         .transpose()?;
     let sources = match &exported {
         Some(stamps) => stamps.keys().map(|name| source.join(name)).collect(),
-        None => discover(&source, cancel)?,
+        None => metrics.measure("inspect_sources", || discover(&source, cancel))?,
     };
     let mut summary = Summary {
         total: sources.len(),
@@ -132,8 +300,10 @@ pub fn lightroom(
         names: &names,
         exported: exported.as_ref(),
         ratings,
+        folder_selection: None,
         mode,
         cancel,
+        metrics,
     };
 
     let compact_output = Directory::open_optional(&summary.output_dir)
@@ -242,14 +412,16 @@ pub fn lightroom(
         let images = Directory::open(&summary.output_dir)
             .map_err(|error| output_problem(&error).display())?;
         emit(summary.progress(None));
-        let verified = verify_set(
-            &source,
-            &names,
-            &images,
-            manifest,
-            exported.as_ref(),
-            cancel,
-        )?;
+        let verified = metrics.measure("verify_set", || {
+            verify_set(
+                &source,
+                &names,
+                &images,
+                manifest,
+                exported.as_ref(),
+                cancel,
+            )
+        })?;
         summary.cancelled = !verified;
         if verified {
             let (hash, on_disk) =
@@ -270,8 +442,14 @@ pub fn lightroom(
                 Some(previous),
                 mode,
             );
-            publish_selection(&output, &next, Some(notes))
+            metrics
+                .measure("write_manifest", || {
+                    publish_selection(&output, &next, Some(notes))
+                })
                 .map_err(|error| selection_write_error(&error))?;
+            if mode == Mode::Export {
+                check_published_selection(&output, &next)?;
+            }
             summary.skipped = summary.total;
             summary.available_output = Some((summary.quality, images.path.clone()));
         }
@@ -319,6 +497,7 @@ pub fn lightroom(
         PreviewCache::Checkpoints,
         &mut summary,
         cancel,
+        Some(metrics),
         &mut |progress| {
             if mode != Mode::Export || progress.processed < progress.total {
                 emit(progress);
@@ -350,14 +529,16 @@ pub fn lightroom(
         quality: summary.quality,
         files,
     };
-    summary.cancelled = !verify_set(
-        &source,
-        &names,
-        images,
-        &manifest,
-        exported.as_ref(),
-        cancel,
-    )?;
+    summary.cancelled = !metrics.measure("verify_set", || {
+        verify_set(
+            &source,
+            &names,
+            images,
+            &manifest,
+            exported.as_ref(),
+            cancel,
+        )
+    })?;
     if !summary.cancelled {
         let session = SelectionSession {
             output: &output,
@@ -365,7 +546,12 @@ pub fn lightroom(
             sequence,
             previous: previous.as_ref(),
         };
-        commit_selection(session, &manifest, ratings, mode)?;
+        let selection = metrics.measure("write_manifest", || {
+            commit_selection(session, &manifest, ratings, mode)
+        })?;
+        if mode == Mode::Export {
+            check_published_selection(&output, &selection)?;
+        }
         summary.available_output = Some((summary.quality, images.path.clone()));
         if mode == Mode::Export {
             emit(summary.progress(None));
@@ -428,18 +614,25 @@ fn export_stamps<'a>(
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        let path = Path::new(name);
-        if !selected
-            || path.file_name() != Some(OsStr::new(name))
-            || name.contains([':', '*', '?', '"', '<', '>', '|'])
-            || name.contains(char::is_control)
-            || !supported_source(path)
-        {
+        if !selected || !valid_source_name(name) {
             return Err(unmatched_names());
         }
-        stamps.insert(name.as_str(), exported_stamp(&source.join(path))?);
+        stamps.insert(name.as_str(), exported_stamp(&source.join(name))?);
     }
     Ok(stamps)
+}
+
+fn valid_source_name(name: &str) -> bool {
+    Path::new(name).file_name() == Some(OsStr::new(name))
+        && !name.contains([':', '*', '?', '"', '<', '>', '|'])
+        && !name.contains(char::is_control)
+        && supported_source(Path::new(name))
+}
+
+fn valid_annotation(annotation: &Annotation) -> bool {
+    annotation.rating.is_none_or(|rating| rating <= 5)
+        && annotation.flag.is_none_or(|flag| (-1..=1).contains(&flag))
+        && (annotation.selected || annotation.rendered_name.is_none())
 }
 
 fn exported_stamp(path: &Path) -> Result<SourceStamp, String> {
@@ -606,6 +799,28 @@ fn verify_set(
     exported: Option<&BTreeMap<&str, SourceStamp>>,
     cancel: &AtomicBool,
 ) -> Result<bool, String> {
+    if !verify_sources(source, names, manifest, exported, cancel)? {
+        return Ok(false);
+    }
+    let mut previews = BTreeSet::new();
+    for preview in manifest.files.values() {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        if !previews.insert(&preview.preview) || !verified_manifest_preview(images, preview) {
+            return Err(unverified_output());
+        }
+    }
+    Ok(!cancel.load(Ordering::Relaxed))
+}
+
+fn verify_sources(
+    source: &Path,
+    names: &BTreeSet<&str>,
+    manifest: &Manifest,
+    exported: Option<&BTreeMap<&str, SourceStamp>>,
+    cancel: &AtomicBool,
+) -> Result<bool, String> {
     if cancel.load(Ordering::Relaxed) {
         return Ok(false);
     }
@@ -616,18 +831,6 @@ fn verify_set(
             .eq(manifest.files.keys().map(String::as_str))
     {
         return Err(stale_output());
-    }
-    let mut previews = BTreeSet::new();
-    for preview in manifest.files.values() {
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(false);
-        }
-        if !previews.insert(&preview.preview) || !verified_manifest_preview(images, preview) {
-            return Err(lr_error(
-                "LR_OUTPUT_UNVERIFIED",
-                "Nie można potwierdzić podglądów WebP. Ponownie wygeneruj komplet podglądów.",
-            ));
-        }
     }
     if exported.is_none() {
         let current = discover(source, cancel)?;
@@ -661,6 +864,13 @@ fn verify_set(
     Ok(!cancel.load(Ordering::Relaxed))
 }
 
+fn unverified_output() -> String {
+    lr_error(
+        "LR_OUTPUT_UNVERIFIED",
+        "Nie można potwierdzić podglądów WebP. Ponownie wygeneruj komplet podglądów.",
+    )
+}
+
 fn updated_selection(
     manifest: String,
     manifest_sha256: String,
@@ -690,6 +900,9 @@ fn updated_selection(
                 },
                 rating: catalog_rating
                     .or_else(|| existing.and_then(|annotation| annotation.rating)),
+                flag: None,
+                ai: None,
+                rendered_name: None,
             };
             (name.clone(), annotation)
         })
@@ -715,7 +928,7 @@ fn commit_selection(
     manifest: &Manifest,
     ratings: &BTreeMap<String, (u8, bool)>,
     mode: Mode,
-) -> Result<(), String> {
+) -> Result<Selection, String> {
     let previous_notes = session.previous.map(|previous| &previous.selection);
     if let Some((sequence, _)) = session
         .active
@@ -728,6 +941,7 @@ fn commit_selection(
         }
         let data = updated_selection(name, hash, &manifest.files, ratings, session.previous, mode);
         return publish_selection(session.output, &data, previous_notes)
+            .map(|()| data)
             .map_err(|error| selection_write_error(&error));
     }
     let sequence = session.sequence.checked_add(1).ok_or_else(stale_output)?;
@@ -746,6 +960,7 @@ fn commit_selection(
         writing_selection = true;
         publish_selection(session.output, &data, previous_notes)
     })
+    .map(|()| data)
     .map_err(|error| {
         if writing_selection {
             selection_write_error(&error)
@@ -753,6 +968,14 @@ fn commit_selection(
             output_problem(&error).display()
         }
     })
+}
+
+fn check_published_selection(output: &Directory, expected: &Selection) -> Result<(), String> {
+    let published = read_selection(output)?.ok_or_else(stale_output)?;
+    if published.selection != *expected {
+        return Err(stale_output());
+    }
+    Ok(())
 }
 
 fn publish_selection(

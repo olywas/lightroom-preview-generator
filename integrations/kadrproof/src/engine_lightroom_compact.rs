@@ -16,6 +16,8 @@ struct LightroomMetadata {
     version: u8,
     source_sha256: String,
     files: BTreeMap<String, Annotation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rendered: Option<BTreeMap<String, SourceStamp>>,
 }
 
 pub(super) fn is_compact(output: &Directory) -> Result<bool, String> {
@@ -32,8 +34,10 @@ pub(super) struct Batch<'a> {
     pub names: &'a BTreeSet<&'a str>,
     pub exported: Option<&'a BTreeMap<&'a str, SourceStamp>>,
     pub ratings: &'a BTreeMap<String, (u8, bool)>,
+    pub folder_selection: Option<&'a FolderSelection<'a>>,
     pub mode: Mode,
     pub cancel: &'a AtomicBool,
+    pub metrics: &'a Metrics,
 }
 
 impl Batch<'_> {
@@ -44,16 +48,17 @@ impl Batch<'_> {
         emit: &mut impl FnMut(Progress),
     ) -> Result<Summary, String> {
         let stage = Stage::new(parent)?;
+        if self.mode == Mode::Export {
+            return self.export(summary, None, Some(stage), emit);
+        }
         let mut summary = self.write(stage.directory(), summary, None, emit)?;
         if summary.available_output.is_some() {
-            stage.publish(&summary.output_dir)?;
+            self.metrics
+                .measure("publish_set", || stage.publish(&summary.output_dir))?;
             if let Ok(output) = Directory::open(&summary.output_dir) {
                 let _ = output.ensure_hidden();
             }
             summary.available_output = Some((summary.quality, summary.output_dir.clone()));
-            if self.mode == Mode::Export {
-                emit(summary.progress(None));
-            }
         }
         Ok(summary)
     }
@@ -77,7 +82,9 @@ impl Batch<'_> {
                 output_problem(&error).display()
             }
         })?;
-        let bytes = read_json_bytes(&output.path.join(NAME))
+        let bytes = self
+            .metrics
+            .measure("read_manifest", || read_json_bytes(&output.path.join(NAME)))
             .map_err(|error| selection_read_error(&error))?
             .ok_or_else(no_selection)?;
         let stored: ExportManifest =
@@ -85,6 +92,18 @@ impl Batch<'_> {
         validate(&stored)?;
         if stored.lightroom.source_sha256 != source_key(self.source, self.canonical)? {
             return Err(foreign_output());
+        }
+        if stored.lightroom.rendered.as_ref() != self.folder_selection.map(|scope| &scope.rendered)
+            || self.folder_selection.is_some_and(|scope| {
+                scope.annotations.iter().any(|(name, expected)| {
+                    stored.lightroom.files.get(name).is_none_or(|saved| {
+                        saved.selected != expected.selected
+                            || saved.rendered_name != expected.rendered_name
+                    })
+                })
+            })
+        {
+            return Err(export_conflict());
         }
         if let Some(exported) = self.exported
             && (stored.manifest.quality != summary.quality
@@ -94,7 +113,8 @@ impl Batch<'_> {
                     .files
                     .iter()
                     .any(|(name, preview)| exported.get(name.as_str()) != Some(&preview.source))
-                || stored.lightroom.files.values().any(|entry| !entry.selected))
+                || (self.folder_selection.is_none()
+                    && stored.lightroom.files.values().any(|entry| !entry.selected)))
         {
             return Err(export_conflict());
         }
@@ -110,11 +130,214 @@ impl Batch<'_> {
             },
             manifest: stored.manifest,
         };
-        let summary = self.write(output, summary, Some(&previous), emit)?;
         if self.mode == Mode::Export {
-            emit(summary.progress(None));
+            return self.export(summary, Some((output, &previous)), None, emit);
         }
+        self.write(output, summary, Some(&previous), emit)
+    }
+
+    fn export(
+        &self,
+        mut summary: Summary,
+        existing: Option<(&Directory, &SelectionSnapshot)>,
+        stage: Option<Stage>,
+        emit: &mut impl FnMut(Progress),
+    ) -> Result<Summary, String> {
+        let output = existing
+            .map(|(directory, _)| directory)
+            .or_else(|| stage.as_ref().map(Stage::directory))
+            .ok_or_else(stale_output)?;
+        let previous = existing.map(|(_, previous)| previous);
+        let mut files = BTreeMap::new();
+        let mut verified = BTreeMap::new();
+        if let Some(previous) = previous {
+            emit(summary.progress(None));
+            for (name, preview) in &previous.manifest.files {
+                if self.cancel.load(Ordering::Relaxed) {
+                    summary.cancelled = true;
+                    return Ok(summary);
+                }
+                if let Ok(stamp) = self.metrics.measure("inspect_existing_webp", || {
+                    export_preview_path(output, summary.quality, name, preview)
+                        .and_then(|path| verified_stamp(&path, preview))
+                        .ok_or(())
+                }) {
+                    files.insert(name.clone(), preview.clone());
+                    verified.insert(name.clone(), stamp);
+                }
+            }
+        }
+        summary.skipped = files.len();
+        let to_build: Vec<_> = self
+            .sources
+            .iter()
+            .filter(|path| {
+                !path
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|name| files.contains_key(name))
+            })
+            .cloned()
+            .collect();
+        if !to_build.is_empty() {
+            let (new, failures) = collect_previews(
+                &to_build,
+                output,
+                PreviewCache::Manifest(None),
+                &mut summary,
+                self.cancel,
+                Some(self.metrics),
+                &mut |progress| {
+                    if progress.processed < progress.total {
+                        emit(progress);
+                    }
+                },
+            )?;
+            if summary.cancelled || !failures.is_empty() {
+                if !failures.is_empty() {
+                    report_failures(&mut summary, &failures);
+                }
+                return Ok(summary);
+            }
+            files.extend(new);
+        }
+        let manifest = Manifest {
+            schema: MANIFEST_SCHEMA.into(),
+            version: MANIFEST_VERSION,
+            source_format_version: 1,
+            max_edge: MAX_EDGE,
+            quality: summary.quality,
+            files,
+        };
+        if !self
+            .metrics
+            .measure("verify_sources", || self.verify_export_sources(&manifest))?
+        {
+            summary.cancelled = true;
+            return Ok(summary);
+        }
+        let metadata = LightroomMetadata {
+            version: VERSION,
+            source_sha256: source_key(self.source, self.canonical)?,
+            files: self.folder_selection.map_or_else(
+                || {
+                    self.ratings
+                        .iter()
+                        .map(|(name, &(rating, selected))| {
+                            (
+                                name.clone(),
+                                Annotation {
+                                    selected,
+                                    rating: Some(rating),
+                                    flag: None,
+                                    ai: None,
+                                    rendered_name: None,
+                                },
+                            )
+                        })
+                        .collect()
+                },
+                |scope| scope.annotations.clone(),
+            ),
+            rendered: self.folder_selection.map(|scope| scope.rendered.clone()),
+        };
+        let expected = ExportManifest {
+            manifest,
+            lightroom: metadata,
+        };
+        validate(&expected)?;
+        let hash = self
+            .metrics
+            .measure("write_manifest", || publish(output, &expected, previous))?;
+        let fresh = stage.is_some();
+        if let Some(stage) = stage {
+            self.metrics
+                .measure("publish_set", || stage.publish(&summary.output_dir))?;
+        }
+        let output = Directory::open(&summary.output_dir)
+            .map_err(|error| output_problem(&error).display())?;
+        if fresh {
+            let _ = output.ensure_hidden();
+        }
+        let mut checking = summary.progress(None);
+        checking.processed = checking.total.saturating_sub(1);
+        emit(checking);
+        let _manifest_file = self.metrics.measure("verify_manifest", || {
+            let file = storage::read_file(&output.path.join(NAME)).map_err(|_| stale_output())?;
+            let contents = read_json_file(&file).map_err(|_| stale_output())?;
+            if digest(&contents) != hash {
+                return Err(stale_output());
+            }
+            Ok(file)
+        })?;
+        let mut paths = BTreeSet::new();
+        for (name, preview) in &expected.manifest.files {
+            if self.cancel.load(Ordering::Relaxed) {
+                summary.cancelled = true;
+                return Ok(summary);
+            }
+            self.metrics.measure("verify_webp", || {
+                let path = export_preview_path(&output, summary.quality, name, preview)
+                    .ok_or_else(unverified_output)?;
+                // Previously verified bytes are still valid if the published file has the same identity and times.
+                let unchanged = verified.get(name).is_some_and(|stamp| {
+                    storage::source_attributes(&path).is_ok_and(|actual| actual == *stamp)
+                });
+                if !paths.insert(&preview.preview)
+                    || (!unchanged
+                        && !matches!(
+                            read_verified(&path, preview.size, &preview.sha256),
+                            Ok(Some(_))
+                        ))
+                {
+                    return Err(unverified_output());
+                }
+                Ok(())
+            })?;
+        }
+        if !self.metrics.measure("verify_sources", || {
+            self.verify_export_sources(&expected.manifest)
+        })? {
+            summary.cancelled = true;
+            return Ok(summary);
+        }
+        summary.available_output = Some((summary.quality, output.path.clone()));
+        emit(summary.progress(None));
         Ok(summary)
+    }
+
+    fn verify_export_sources(&self, manifest: &Manifest) -> Result<bool, String> {
+        if !verify_sources(
+            self.source,
+            self.names,
+            manifest,
+            self.exported,
+            self.cancel,
+        )? {
+            return Ok(false);
+        }
+        if let Some(scope) = self.folder_selection {
+            let current = discover(self.source, self.cancel)?;
+            if self.cancel.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
+            if &source_names(&current)? != self.names {
+                return Err(unmatched_names());
+            }
+            self.metrics.measure("verify_rendered", || {
+                for (name, stamp) in &scope.rendered {
+                    if self.cancel.load(Ordering::Relaxed) {
+                        return Ok(false);
+                    }
+                    if &exported_stamp(&scope.destination.join(name))? != stamp {
+                        return Err(stale_output());
+                    }
+                }
+                Ok(true)
+            })
+        } else {
+            Ok(true)
+        }
     }
 
     fn write(
@@ -124,7 +347,7 @@ impl Batch<'_> {
         previous: Option<&SelectionSnapshot>,
         emit: &mut impl FnMut(Progress),
     ) -> Result<Summary, String> {
-        let metadata_only = matches!(self.mode, Mode::Ratings | Mode::Export) && previous.is_some();
+        let metadata_only = self.mode == Mode::Ratings;
         let manifest;
         let current = if metadata_only {
             emit(summary.progress(None));
@@ -137,11 +360,8 @@ impl Batch<'_> {
                 cache,
                 &mut summary,
                 self.cancel,
-                &mut |progress| {
-                    if self.mode != Mode::Export || progress.processed < progress.total {
-                        emit(progress);
-                    }
-                },
+                Some(self.metrics),
+                emit,
             )?;
             if summary.cancelled || !failures.is_empty() {
                 if !failures.is_empty() {
@@ -159,14 +379,16 @@ impl Batch<'_> {
             };
             &manifest
         };
-        summary.cancelled = !verify_set(
-            self.source,
-            self.names,
-            output,
-            current,
-            self.exported,
-            self.cancel,
-        )?;
+        summary.cancelled = !self.metrics.measure("verify_set", || {
+            verify_set(
+                self.source,
+                self.names,
+                output,
+                current,
+                self.exported,
+                self.cancel,
+            )
+        })?;
         if !summary.cancelled {
             let notes = updated_selection(
                 NAME.into(),
@@ -176,12 +398,15 @@ impl Batch<'_> {
                 previous,
                 self.mode,
             );
-            let metadata = LightroomMetadata {
+            let lightroom = LightroomMetadata {
                 version: VERSION,
                 source_sha256: source_key(self.source, self.canonical)?,
                 files: notes.files,
+                rendered: None,
             };
-            publish(output, current, &metadata, previous)?;
+            self.metrics.measure("write_manifest", || {
+                publish_manifest(output, current, &lightroom, previous)
+            })?;
             if metadata_only {
                 summary.skipped = summary.total;
             }
@@ -192,6 +417,30 @@ impl Batch<'_> {
         }
         Ok(summary)
     }
+}
+
+fn export_preview_path(
+    output: &Directory,
+    quality: u8,
+    name: &str,
+    preview: &Preview,
+) -> Option<PathBuf> {
+    let key = preview_key(name, quality, &preview.source).ok()?;
+    if !valid_preview_name(&preview.preview, &key) || !is_hex(&preview.sha256, 64) {
+        return None;
+    }
+    let suffix = preview
+        .preview
+        .strip_prefix(&key)?
+        .strip_prefix('-')?
+        .strip_prefix(&preview.sha256[..16])?;
+    (suffix == ".webp" || suffix.starts_with('-')).then(|| output.path.join(&preview.preview))
+}
+
+fn verified_stamp(path: &Path, preview: &Preview) -> Option<SourceStamp> {
+    let file = storage::read_file(path).ok()?;
+    read_verified_file(&file, preview.size, &preview.sha256).ok()??;
+    SourceStamp::read(&file).ok()
 }
 
 fn validate(stored: &ExportManifest) -> Result<(), String> {
@@ -209,7 +458,7 @@ fn validate(stored: &ExportManifest) -> Result<(), String> {
         || metadata
             .files
             .values()
-            .any(|entry| entry.rating.is_some_and(|rating| rating > 5))
+            .any(|entry| !valid_annotation(entry))
     {
         return Err(damaged_selection());
     }
@@ -218,19 +467,28 @@ fn validate(stored: &ExportManifest) -> Result<(), String> {
 
 fn publish(
     output: &Directory,
+    value: &ExportManifest,
+    previous: Option<&SelectionSnapshot>,
+) -> Result<String, String> {
+    publish_manifest(output, &value.manifest, &value.lightroom, previous)
+}
+
+fn publish_manifest(
+    output: &Directory,
     manifest: &Manifest,
     metadata: &LightroomMetadata,
     previous: Option<&SelectionSnapshot>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let actual = read_json_bytes(&output.path.join(NAME)).map_err(|_| stale_output())?;
     if actual.as_deref().map(digest).as_ref() != previous.map(|old| &old.selection.manifest_sha256)
     {
         return Err(stale_output());
     }
-    if previous
-        .is_some_and(|old| manifest == &old.manifest && metadata.files == old.selection.files)
+    if let Some(old) = previous
+        && manifest == &old.manifest
+        && metadata.files == old.selection.files
     {
-        return Ok(());
+        return Ok(old.selection.manifest_sha256.clone());
     }
     #[derive(Serialize)]
     struct Published<'a> {
@@ -246,7 +504,8 @@ fn publish(
     storage::publish_with(output, OsStr::new(NAME), &bytes, previous.is_some(), || {
         Ok(())
     })
-    .map_err(|error| selection_write_error(&error))
+    .map_err(|error| selection_write_error(&error))?;
+    Ok(digest(&bytes))
 }
 
 fn report_failures(summary: &mut Summary, failures: &[Diagnostic]) {

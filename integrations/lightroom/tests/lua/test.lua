@@ -24,7 +24,7 @@ for _, command in ipairs(manifest.LrLibraryMenuItems) do
     assert(command.title:match('^Preview Generator '), command.title)
 end
 assert(manifest.LrSdkVersion >= 15 and manifest.LrSdkMinimumVersion <= 15)
-assert(#manifest.LrLibraryMenuItems == 2, 'Biblioteka ma zawierać generowanie i sprawdzanie aktualizacji')
+assert(#manifest.LrLibraryMenuItems == 3, 'Biblioteka ma zawierać generowanie, sprawdzanie aktualizacji i diagnostykę')
 
 local source = '\\\\NAS\\Sesja & Żuraw'
 local temp = 'C:\\Users\\Żółć\\Temp'
@@ -125,7 +125,7 @@ local function simulate(options)
         local batch = {}
         for _, photo in ipairs(selection) do
             if not photo.missingMetadata then
-                local raw = { path = photo[1], rating = photo[2], isVirtualCopy = photo[3] == true }
+                local raw = { path = photo[1], rating = photo[2], isVirtualCopy = photo[3] == true, pickStatus = photo[4] }
                 batch[photo] = {}
                 for _, key in ipairs(keys) do batch[photo][key] = raw[key] end
             end
@@ -231,7 +231,7 @@ local function simulate(options)
             reenterExport = nil
             secondExport()
         end
-        if options.failFirstExport and #result.jobs == 1 and mode == 'export' then return 9009 end
+        if options.failFirstExport and #result.jobs == 1 and (mode == 'export' or mode == 'folder_export') then return 9009 end
         if options.launchFailure then
             if options.launchFailure == 'changed' then put(base .. '.json', 'cudza zawartość') end
             return 9009
@@ -264,9 +264,9 @@ local function simulate(options)
         if response == nil then
             if mode == 'check' then
                 response = 'UNCONFIGURED\nUPDATES_CHANNEL_UNCONFIGURED\nBrak kanału.\n\n\n'
-            elseif mode == 'export' then
-                local _, count = bytes:gsub('"selected":true', '')
-                response = ('OK\nLR_JOB_DONE\nWebP: %d.\n%s\n\n'):format(count, output)
+            elseif mode == 'export' or mode == 'folder_export' then
+                local _, count = bytes:gsub('"selected":', '')
+                response = ('OK\nLR_JOB_DONE\nWebP: %d.\n%s\n\n'):format(count, options.wrongResult and output or destination .. '\\.previews-local')
             else
                 response = 'OK\nLR_WORKER_OK\nNowe 4 · istniejące 0 · błędy 0\n' .. (options.legacy and legacy or output) .. '\n\n'
             end
@@ -277,6 +277,8 @@ local function simulate(options)
     end
 
     local sdk = {
+        LrColor = function(r, g, b) return {r, g, b} end,
+        LrDate = { currentTime = os.time },
         LrApplication = { activeCatalog = function()
             assert(not options.check, 'Sprawdzanie aktualizacji nie może odczytywać katalogu')
             return catalog
@@ -416,7 +418,14 @@ local function simulate(options)
         }
     end
     local oldRequire = require
-    local modules = {}
+    result.logs = {}
+    local modules = { PreviewGeneratorDiagnostics = {
+        open = function() end,
+        log = function(id, stage, code, ms, counts)
+            result.logs[#result.logs+1] = { id = id, stage = stage, code = code, ms = ms, counts = counts }
+            return true
+        end,
+    } }
     function require(name)
         if name == 'PreviewGeneratorVersion' and options.pluginVersion then return options.pluginVersion end
         modules[name] = modules[name] or dofile(plugin .. name:gsub('%.lua$', '') .. '.lua')
@@ -427,7 +436,13 @@ local function simulate(options)
         assert(service.title == 'Preview Generator' and not service.builtInPresetsDir)
         assert(manifest.LrToolkitIdentifier == 'com.previewgenerator.lightroom')
         local provider = dofile(plugin .. service.file)
+        local observers = {}
         local settings = {
+            previewQuality = options.quality,
+            previewScope = options.scope or (not options.folderDefault and 'selected' or nil),
+            stopOnReject = options.stopOnReject,
+            addObserver = function(_, key, owner, callback) observers[key] = callback; result.observerOwner = owner end,
+            removeObserver = function(_, key, owner) assert(result.observerOwner == owner); observers[key] = nil end,
             LR_export_destinationType = options.destinationType or 'specificFolder',
             LR_export_destinationPathPrefix = destination,
             LR_collisionHandling = 'overwrite',
@@ -439,8 +454,13 @@ local function simulate(options)
             LR_reimportExportedPhoto = true,
             LR_includeVideoFiles = true,
         }
+        if options.mockStats then
+            require('PreviewGeneratorCatalog').exportStats = function() return options.mockStats end
+        end
         if provider.startDialog then provider.startDialog(settings) end
-        local sections = provider.sectionsForBottomOfDialog(sdk.LrView.osFactory(), settings)
+        if options.ai then settings.pgAI = options.ai end
+        result.observers = observers
+        local sections = provider.sectionsForTopOfDialog(sdk.LrView.osFactory(), settings)
         result.sections, result.settings, result.provider = sections, settings, provider
         assert(result.listed == 0 and result.targetCalls == 0 and result.batchCalls == 0 and #result.jobs == 0)
         assert(#result.dialogs == 0 and #result.confirms == 0, 'Otwieranie Eksportu ma odbywać się bez dodatkowych okien')
@@ -1037,19 +1057,104 @@ test('wersja w menu i sprawdzanie po eksporcie korzystają z wczytanego wydania'
     assert(#simulate(options).jobs == 1)
 end)
 
-test('sekcja ustawień pokazuje jakość WebP, gwiazdki i ukryty folder bez odczytu zdjęć', function()
-    for _, sample in ipairs {
-        { 'pl', 'gwiazdki z Lightrooma', 'ukryty' },
-        { 'en', 'Lightroom ratings', 'hidden' },
-    } do
-        local result = simulate { exportRenditions = {}, dialogOnly = true, lang = sample[1] }
+test('natywny panel nad lokalizacją liczy osobno dysk, flagi, oceny i plan', function()
+    for _, lang in ipairs { 'pl', 'en' } do
+        local stats = { folders = { source }, fileCount = 1000, rawCount = 986, jpegCount = 4,
+            xmpCount = 9, otherCount = 1, otherExtensions = { png = 1 }, originalCount = 990,
+            ratedCount = 40, pickedCount = 122, rejectedCount = 44, catalogCount = 707,
+            ratings = { 1, 2, 3, 4, 30 }, selectedCount = 24, selectedRatedCount = 9,
+            selectedVirtualCount = 0, selectedUnknownCount = 0,
+            diskStatus = 'complete', selectionStatus = 'complete', catalogStatus = 'complete' }
+        local result = simulate { exportRenditions = {}, dialogOnly = true, lang = lang,
+            finishTasks = true, mockStats = stats }
+        local s = result.settings
         assert(#result.sections == 1 and result.sections[1].title == 'Preview Generator')
-        local view = viewText { contents = result.sections[1] }
-        contains(view, 'WebP 80%')
-        contains(view, sample[2])
-        contains(view, sample[3])
-        contains(view, '.previews-local')
+        local slider = find(result.sections[1], function(v) return v.kind == 'slider' end)
+        assert(slider.min == 1 and slider.max == 100 and slider.integral and slider.value == 'previewQuality')
+        assert(s.previewQuality == 80 and s.pgPercent == '80%')
+        assert(result.provider.exportPresetFields[1].key == 'previewQuality')
+        contains(s.pgDetails, '1000')
+        contains(s.pgDetails, '707 / 990')
+        assert(s.pgPhotos == '990' and s.pgWebP == '24' and s.pgRated == '40' and s.pgRejected == '44')
+        s.previewScope = 'folder'
+        result.observers.previewScope()
+        assert(s.pgWebP == '990')
+        contains(s.pgMessage, '24')
+        assert(s.pgAI == 'unknown' and s.pgPicked == '—')
+        s.pgAI = 'flags'
+        result.observers.pgAI()
+        assert(s.pgPicked == '122')
+        s.pgAI = 'import'
+        result.observers.pgAI()
+        assert(s.pgPicked == '707')
+        contains(s.pgPath, destination .. '\\.previews-local')
+        s.LR_export_useSubfolder, s.LR_export_destinationPathSuffix = true, 'Test'
+        result.observers.LR_export_destinationPathSuffix()
+        contains(s.pgPath, destination .. '\\Test\\.previews-local')
+        s.previewQuality = 73
+        result.observers.previewQuality()
+        assert(s.pgPercent == '73%')
+        result.provider.endDialog(s, 'cancel')
+        assert(not next(result.observers))
+        stats.diskStatus, stats.catalogStatus, stats.selectionStatus = 'unavailable', 'unavailable', 'partial'
+        local incomplete = simulate { exportRenditions = {}, dialogOnly = true, lang = lang,
+            finishTasks = true, mockStats = stats }.settings
+        contains(incomplete.pgPhotos, '—')
+        contains(incomplete.pgPicked, '—')
+        contains(incomplete.pgWebP, '—')
     end
+end)
+
+test('cały folder oznacza także odrzucone i zdjęcia bez importu. Ponowienie nie kopiuje RAW', function()
+    local row = exportRow('A.CR3', 5)
+    row.photo[4] = 1
+    local args = {
+        exportRenditions = { row }, folderDefault = true, ai = 'flags',
+        files = { row.photo[1], source .. '\\B.CR3', source .. '\\C.CR3', source .. '\\A.xmp' },
+        catalogPhotos = { row.photo, {source .. '\\B.CR3', 0, false, -1} },
+        failFirstExport = true, retryPreviews = true,
+    }
+    local result = simulate(args)
+    assert(result.settings.previewScope == 'folder')
+    assert(result.renderCalls == 1 and #result.jobs == 2 and result.jobs[1].mode == 'folder_export')
+    local body = result.jobs[1].body
+    assert(result.jobs[2].body == body)
+    contains(body, '"name":"B.CR3","rating":0,"selected":false,"flag":-1,"ai":false')
+    contains(body, '"name":"C.CR3","rating":null,"selected":false,"flag":null,"ai":null')
+    contains(body, '"name":"A.CR3","rating":5,"selected":true,"flag":1,"ai":true')
+    contains(viewText(result.summary), 'WebP: 3.')
+    args.stopOnReject = true
+    local stopped = simulate(args)
+    rejected(stopped, 'LR_EXPORT_FOLDER_REJECTED')
+    assert(stopped.renderCalls == 0)
+    args.stopOnReject = false
+    args.exportRenditions[2] = exportRow('D.CR3', 2, 'D:\\Drugi')
+    rejected(simulate(args), 'LR_SELECTION_MIXED_FOLDERS')
+end)
+
+test('eksport przekazuje wybraną jakość i odrzuca złą jakość lub błędny folder wyniku', function()
+    local rows = { exportRow('A.CR3', 4) }
+    local result = simulate { exportRenditions = rows, quality = 73 }
+    contains(result.jobs[1].body, '"quality":73,')
+    contains(viewText(result.summary), 'Oryginały: 1 z 1')
+    for _, quality in ipairs { 0, 101, 2.5, 'x' } do
+        local bad = simulate { exportRenditions = rows, quality = quality }
+        rejected(bad, 'LR_EXPORT_QUALITY_INVALID')
+        assert(bad.renderCalls == 0)
+    end
+    local denied = exportRow('R.CR3', 5)
+    denied.photo[4] = -1
+    local protected = simulate { exportRenditions = { denied }, stopOnReject = true }
+    rejected(protected, 'LR_EXPORT_REJECTED_SELECTED')
+    assert(protected.renderCalls == 0)
+    rejected(simulate { exportRenditions = rows, stopOnReject = true }, 'LR_EXPORT_FLAGS_UNKNOWN')
+    denied.photo[4] = 0
+    local accepted = simulate { exportRenditions = { denied }, stopOnReject = true }
+    assert(#accepted.jobs == 1 and #accepted.logs >= 3)
+    assert(accepted.logs[#accepted.logs].code == 'LR_JOB_DONE')
+    assert(accepted.logs[#accepted.logs].id == accepted.jobs[1].id)
+    local wrong = simulate { exportRenditions = rows, wrongResult = true }
+    contains(viewText(wrong.summary), 'LR_WORKER_RESULT_INVALID')
 end)
 
 test('wtyczka wymusza trwały eksport oryginałów bez przemianowania i nadpisania plików', function()
@@ -1079,7 +1184,7 @@ test('worker eksportu otrzymuje dokładnie 707 ukończonych zdjęć spośród 99
     local result = simulate { exportRenditions = rows, files = files, lang = 'en' }
     assert(result.waited == 707 and result.metadataRows == 707 and result.batchCalls == 1)
     assert(result.listed == 0 and result.targetCalls == 0 and result.folderCalls == 0)
-    assert(#result.jobs == 1 and #result.dialogs == 0 and result.exportCancelable == false)
+    assert(#result.jobs == 1 and #result.dialogs == 1 and result.exportCancelable == false)
     local body = result.jobs[1].body
     local _, submitted = body:gsub('"selected":true', '')
     assert(submitted == 707 and not body:find('Kadr-0708', 1, true))
@@ -1087,8 +1192,8 @@ test('worker eksportu otrzymuje dokładnie 707 ukończonych zdjęć spośród 99
     contains(body, '"folder":"E:\\\\Katalog podglądów & !100%","destination":null,"quality":80')
     contains(body, '{"name":"Kadr-0001.CR3","rating":0,"selected":true}')
     contains(body, '{"name":"Kadr-0707.CR3","rating":5,"selected":true}')
-    contains(result.bezels[1], '707')
-    contains(result.bezels[1], 'WebP: 707.')
+    contains(viewText(result.summary), '707')
+    contains(viewText(result.summary), 'WebP: 707.')
 end)
 
 test('eksport z błędem i pominięciem pokazuje liczby i nie zapisuje okrojonego zestawu', function()
@@ -1230,8 +1335,8 @@ end)
 test('drugi równoległy eksport do tego samego folderu kończy się czytelnym błędem', function()
     local result = simulate { exportRenditions = { exportRow('A.CR3') }, reenterExport = true }
     assert(result.waited == 1 and #result.jobs == 1)
-    contains(viewText(result.summary), 'LR_EXPORT_DESTINATION_BUSY')
-    assert(#result.bezels == 1)
+    contains(viewText(result.dialogs[1]), 'LR_EXPORT_DESTINATION_BUSY')
+    assert(#result.dialogs == 2)
 end)
 
 test('dwa pliki RAW o wspólnej nazwie XMP nie trafiają do jednego eksportu', function()
@@ -1257,13 +1362,13 @@ test('po zapisaniu RAW ponowienie dotyczy tylko WebP, ma nowe ID i czytelny opis
         exportRenditions = { exportRow('IMG_0001(kopia).cr3', 4) },
         failFirstExport = true, retryPreviews = true,
     }
-    assert(result.summary.otherVerb == 'Ponów tylko WebP')
-    assert(find(result.summary.contents, function(view)
+    assert(result.dialogs[1].otherVerb == 'Ponów tylko WebP')
+    assert(find(result.dialogs[1].contents, function(view)
         return view.kind == 'static_text' and view.height_in_lines == -1 and view.title:find('Oryginały: 1 z 1', 1, true)
     end), 'Opis po błędzie nadal jest ucięty')
     assert(result.waited == 1 and result.renderCalls == 1 and #result.jobs == 2)
     assert(result.jobs[1].id ~= result.jobs[2].id and result.jobs[1].body == result.jobs[2].body)
-    assert(#result.bezels == 1 and #result.dialogs == 1 and result.progressDone == 2)
+    assert(#result.bezels == 0 and #result.dialogs == 2 and result.progressDone == 2)
 end)
 
 test('zamknięcie błędu nie powtarza operacji, niepełny eksport nie proponuje ponowienia', function()
@@ -1304,13 +1409,13 @@ if runInstalledWorker then
     print('PASS: installed Lua plug-in to native Rust worker and back')
     local sampleName = 'Łąka (kopia).cr3'
     local export = simulate {
-        native = true, pluginPath = installedPlugin,
+        native = true, pluginPath = installedPlugin, quality = 73,
         exportRenditions = { { photo = { source .. '\\' .. sampleName, 4 },
             path = installedExportFolder .. '\\' .. sampleName } },
     }
     assert(export.renderCalls == 1 and export.waited == 1 and #export.jobs == 1)
-    assert(#export.bezels == 1 and #export.dialogs == 0, export.summary and viewText(export.summary))
-    contains(export.bezels[1], 'Podglądy: 1. Utworzono: 1.')
+    assert(#export.bezels == 0 and #export.dialogs == 1, export.summary and viewText(export.summary))
+    contains(viewText(export.summary), 'Jakość: 73. Sprawdzono: 1.')
     print('PASS: installed Export provider to native Rust worker and back')
     if runInstalledCheck then
         for _, lang in ipairs { 'pl', 'en' } do

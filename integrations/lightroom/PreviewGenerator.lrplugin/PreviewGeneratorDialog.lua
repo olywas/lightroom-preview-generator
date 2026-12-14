@@ -185,7 +185,7 @@ function Dialog.showResult(strings, result, channel)
 
     return LrDialogs.presentModalDialog {
         otherVerb = result.allowPreviewRetry and strings.retryPreviews or nil,
-        title = hasError and strings.error or strings.result,
+        title = hasError and strings.error or result.title or strings.result,
         actionVerb = strings.close,
         cancelVerb = '< exclude >',
         contents = f:column(fields),
@@ -194,7 +194,7 @@ end
 
 local function withProgress(context, strings, lang, id, mode, selection, destination, release)
     local progress = LrDialogs.showModalProgressDialog {
-        title = mode == 'export' and strings.exportGenerating or strings[mode],
+        title = (mode == 'export' or mode == 'folder_export') and strings.exportGenerating or strings[mode],
         functionContext = context,
         cannotCancel = true,
     }
@@ -204,14 +204,14 @@ local function withProgress(context, strings, lang, id, mode, selection, destina
         progress:setCaption(strings.countProgress:format(done, total))
     end
     local ok, result, code = LrTasks.pcall(Worker.run, id, lang, mode, selection, destination, release,
-        (mode == 'generate' or mode == 'export') and update or nil)
+        (mode == 'generate' or mode == 'export' or mode == 'folder_export') and update or nil)
     progress:done()
     if not ok then return failure(id, 'LR_WORKER_UNEXPECTED') end
     return result or failure(id, code)
 end
 
 function Dialog.retryPreviews(context, strings, lang, id, selection)
-    return withProgress(context, strings, lang, id, 'export', selection)
+    return withProgress(context, strings, lang, id, selection.mode, selection, selection.destination)
 end
 
 local function channelStatus(strings, prefs)

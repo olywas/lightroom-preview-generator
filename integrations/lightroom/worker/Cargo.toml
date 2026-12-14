@@ -1,6 +1,6 @@
 [package]
 name = "lightroom-preview-generator"
-version = "0.1.4"
+version = "1.5.0"
 edition = "2024"
 publish = false
 

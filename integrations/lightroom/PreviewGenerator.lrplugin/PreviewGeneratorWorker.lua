@@ -5,6 +5,8 @@ local uuidAvailable, LrUUID = pcall(import, 'LrUUID')
 local Catalog = require 'PreviewGeneratorCatalog'
 local versionAvailable, pluginVersion = pcall(require, 'PreviewGeneratorVersion')
 
+local LrDate = import 'LrDate'
+local Diagnostics = require 'PreviewGeneratorDiagnostics'
 local Worker = {}
 
 local function jsonString(value)
@@ -20,12 +22,18 @@ local function jobJson(lang, mode, selection, destination)
 
     local records = {}
     for _, photo in ipairs(selection.photos) do
-        records[#records + 1] = string.format('{"name":%s,"rating":%d,"selected":%s}',
-            jsonString(photo.name), photo.rating, photo.selected and 'true' or 'false')
+        local extra = ''
+        if mode == 'folder_export' then
+            extra = ',"flag":' .. tostring(photo.flag or 'null')
+                .. ',"ai":' .. (photo.ai == nil and 'null' or tostring(photo.ai))
+            if photo.rendered_name then extra = extra .. ',"rendered_name":' .. jsonString(photo.rendered_name) end
+        end
+        records[#records + 1] = string.format('{"name":%s,"rating":%s,"selected":%s%s}',
+            jsonString(photo.name), tostring(photo.rating or 'null'), photo.selected and 'true' or 'false', extra)
     end
     return head .. ',"folder":' .. jsonString(selection.folder)
         .. ',"destination":' .. (destination and jsonString(destination) or 'null')
-        .. ',"quality":80,"photos":[' .. table.concat(records, ',') .. ']}\n'
+        .. ',"quality":' .. tostring(selection.quality or 80) .. ',"photos":[' .. table.concat(records, ',') .. ']}\n'
 end
 
 local function validId(id)
@@ -207,7 +215,7 @@ local function watchProgress(path, update)
     return function() watching = false end
 end
 
-function Worker.run(id, lang, mode, selection, destination, release, updateProgress)
+local function run(id, lang, mode, selection, destination, release, updateProgress)
     if not validId(id) then return nil, 'LR_WORKER_INVALID_ID' end
     if not WIN_ENV then return nil, 'LR_WORKER_WINDOWS_REQUIRED' end
     local exe = LrPathUtils.child(LrPathUtils.child(_PLUGIN.path, 'bin'), 'PreviewGeneratorWorker.exe')
@@ -262,6 +270,17 @@ function Worker.run(id, lang, mode, selection, destination, release, updateProgr
         result.failedNames = failedNames(failedPath)
     end
     return result
+end
+
+function Worker.run(id, lang, mode, selection, destination, release, updateProgress)
+    local start = LrDate.currentTime()
+    local stage = (mode == 'install' or mode == 'check') and 'updates' or 'worker'
+    local counts = selection and { total = #selection.photos, quality = selection.quality or 80 }
+    Diagnostics.log(id, stage, 'LR_WORKER_STARTED', 0, counts)
+    local ok, result, code = LrTasks.pcall(run, id, lang, mode, selection, destination, release, updateProgress)
+    if not ok then result, code = nil, 'LR_WORKER_UNEXPECTED' end
+    Diagnostics.log(id, stage, code or (result and result.code), (LrDate.currentTime() - start) * 1000, counts)
+    return result, code
 end
 
 return Worker

@@ -59,6 +59,10 @@ async function main() {
     }
     lua.mountFile('/test.lua', readFileSync(join(__dirname, 'test.lua')))
     lua.doFileSync('/test.lua')
+    lua.mountFile('/export-stats.lua', readFileSync(join(__dirname, 'export-stats.lua')))
+    lua.doFileSync('/export-stats.lua')
+    lua.mountFile('/diagnostics.lua', readFileSync(join(__dirname, 'diagnostics.lua')))
+    lua.doFileSync('/diagnostics.lua')
 
     const bytes = fs.readFile('/test-output/generate.json')
     assert.equal(bytes[0], '{'.charCodeAt(0), 'Zlecenie ma zaczynać się od JSON bez BOM')

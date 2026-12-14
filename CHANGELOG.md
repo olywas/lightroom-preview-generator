@@ -1,5 +1,12 @@
 # Historia zmian
 
+## 1.5.0 · Wydanie testowe
+
+- Panel w górnej części okna Eksportuj, osobne liczniki i regulacja jakości WebP.
+- Domyślnie cały folder źródłowy, wraz z odrzuconymi i zdjęciami poza katalogiem. Opcja ograniczenia do zaznaczenia i blokada odrzuconych.
+- Jeden indeks z ocenami i znanymi flagami. Sprawdzenie powiązań oraz sum WebP przed komunikatem sukcesu.
+- Diagnostyka lokalna z czasami operacji i ręcznym dostępem do raportów.
+
 ## 0.1.4 · Wydanie testowe
 
 - Usunięto krok, który po udanym zapisie RAW mógł zatrzymać generator błędem LR_WORKER_JOB_MOVE_FAILED.

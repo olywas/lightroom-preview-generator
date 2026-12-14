@@ -1,2 +1,7 @@
 "$$$/PreviewGenerator/Menu/Generate=Preview Generator – Generuj podglądy"
 "$$$/PreviewGenerator/Menu/Check=Preview Generator – Sprawdź aktualizacje"
+"$$$/PreviewGenerator/Menu/Diagnostics=Preview Generator – Pokaż folder diagnostyki"
+"$$$/PreviewGenerator/Diagnostics/Title=Diagnostyka"
+"$$$/PreviewGenerator/Diagnostics/Hint=Logi są zapisywane lokalnie. Możesz je udostępnić ręcznie."
+"$$$/PreviewGenerator/Diagnostics/Open=Pokaż folder diagnostyki"
+"$$$/PreviewGenerator/Diagnostics/Unavailable=Nie udało się pokazać folderu diagnostyki. Sprawdź dostęp do profilu Windows i spróbuj ponownie."

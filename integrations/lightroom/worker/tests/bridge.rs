@@ -1,21 +1,28 @@
 use serde_json::{Value, json};
 use std::process::Command;
-use std::{env, fs, path::PathBuf};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+};
 
 const ID: &str = "92ad0bb9-1428-468a-8be3-8321879ad9c9";
 fn call(job: Value) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
-    let prefix = format!("preview-{ID}");
-    let input = dir.path().join(format!("{prefix}.json"));
+    call_in(dir.path(), ID, job)
+}
+
+fn call_in(profile: &Path, id: &str, job: Value) -> Vec<String> {
+    let prefix = format!("preview-{id}");
+    let input = profile.join(format!("{prefix}.json"));
     fs::write(&input, job.to_string()).unwrap();
     let _ = Command::new(env!("CARGO_BIN_EXE_PreviewGeneratorWorker"))
-        .env("TEMP", dir.path())
-        .env("TMP", dir.path())
-        .env("LOCALAPPDATA", dir.path())
-        .args(["--job", ID])
+        .env("TEMP", profile)
+        .env("TMP", profile)
+        .env("LOCALAPPDATA", profile)
+        .args(["--job", id])
         .status()
         .unwrap();
-    let path = dir.path().join(format!("{prefix}.result"));
+    let path = profile.join(format!("{prefix}.result"));
     assert!(path.exists(), "missing result");
     assert!(!input.exists(), "private job not consumed");
     fs::read_to_string(path)
@@ -24,6 +31,109 @@ fn call(job: Value) -> Vec<String> {
         .take(6)
         .map(str::to_string)
         .collect()
+}
+
+#[test]
+fn job_logs_measure_success_and_decode_errors_without_saving_private_details() {
+    const FAILED: &str = "39268601-ff1a-4984-adb2-543b967df841";
+    let profile = tempfile::tempdir().unwrap();
+    let logs = profile.path().join("PreviewGenerator/Logs");
+    let original = "Dane-prywatne.jpg";
+    for (id, name, bytes, status) in [
+        (
+            ID,
+            "sekretny-katalog-udany",
+            &include_bytes!("../../../../tests/fixtures/gradient-landscape.jpg")[..],
+            "OK",
+        ),
+        (
+            FAILED,
+            "sekretny-katalog-bledny",
+            &b"private-corrupt-data"[..],
+            "ERROR",
+        ),
+    ] {
+        let source = profile.path().join(name);
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join(original), bytes).unwrap();
+        let result = call_in(
+            profile.path(),
+            id,
+            json!({
+                "version":1,"lang":"en","mode":"export","folder":source,
+                "photos":[{"name":original,"selected":true,"rating":4}]
+            }),
+        );
+        assert_eq!(result[0], status);
+        let raw = fs::read_to_string(logs.join(format!("job-{id}.json"))).unwrap();
+        for secret in [name, original, "private-corrupt-data"] {
+            assert!(!raw.contains(secret), "leaked {secret}");
+        }
+        let log: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(log["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(log["job_id"], id);
+        assert_eq!(log["code"], result[1]);
+        assert_eq!(log["status"], status);
+        assert!(log["elapsed_ms"].is_u64());
+        assert_eq!(log["counts"]["total"], 1);
+        assert_eq!(log["phases"]["read_source"]["operations"], 1);
+        assert_eq!(log["phases"]["generate_webp"]["operations"], 1);
+        if status == "OK" {
+            assert_eq!(log["counts"]["generated"], 1);
+            assert_eq!(log["phases"]["verify_webp"]["operations"], 1);
+            assert!(result[4].is_empty());
+        } else {
+            assert_eq!(log["counts"]["failed"], 1);
+            assert_eq!(log["phases"]["generate_webp"]["failures"], 1);
+            assert_eq!(log["errors"][0]["code"], "KADR_SOURCE_DECODE");
+            assert!(
+                log["errors"][0]["cause_code"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("CODEC_")
+            );
+            assert!(Path::new(&result[4]).is_file());
+        }
+    }
+    assert_eq!(fs::read_dir(logs).unwrap().count(), 2);
+}
+
+#[test]
+fn rotation_keeps_the_latest_job_within_limits_and_ignores_foreign_files() {
+    let profile = tempfile::tempdir().unwrap();
+    let logs = profile.path().join("PreviewGenerator/Logs");
+    fs::create_dir_all(&logs).unwrap();
+    for number in 0..256 {
+        let id = format!("cdfeb56a-0933-4063-b94a-{number:012x}");
+        fs::write(
+            logs.join(format!("job-{id}.json")),
+            json!({
+                "component": "PreviewGeneratorWorker", "job_id":id,"event_id":id,
+                "unix_time":number,"stage":"export","code":"LR_JOB_DONE"
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+    let foreign = logs.join("job-00000000-0000-0000-0000-000000000000.json");
+    let other = logs.join("lightroom-1000.jsonl");
+    fs::write(&foreign, "foreign content").unwrap();
+    fs::write(&other, "belongs to Lightroom").unwrap();
+    let reply = call_in(
+        profile.path(),
+        ID,
+        json!({"version":0,"lang":"en","mode":"export"}),
+    );
+    assert_eq!(reply[1], "LR_JOB_FORMAT");
+    assert_eq!(fs::read_to_string(foreign).unwrap(), "foreign content");
+    assert_eq!(fs::read_to_string(other).unwrap(), "belongs to Lightroom");
+    assert!(logs.join(format!("job-{ID}.json")).is_file());
+    assert!(
+        !logs
+            .join("job-cdfeb56a-0933-4063-b94a-000000000000.json")
+            .exists()
+    );
+    assert_eq!(fs::read_dir(logs).unwrap().count(), 258);
 }
 #[test]
 fn rejects_duplicate_and_invalid_input() {
@@ -298,6 +408,7 @@ fn export_counts_only_rendered_files_in_the_export_folder() {
         "{reply:?}"
     );
     assert!(reply[2].contains("Podglądy: 1. Utworzono: 1. Aktualne: 0."));
+    assert!(reply[2].contains("Sprawdzono: 1."));
     let output = dest.path().join(".previews-local");
     let manifest_name = "manifest-00000000000000000001.json";
     let manifest: Value =
@@ -333,6 +444,145 @@ fn export_counts_only_rendered_files_in_the_export_folder() {
         entries,
         [manifest_name.to_owned(), preview_name.to_owned()].into()
     );
+}
+
+#[test]
+fn folder_export_includes_unselected_and_uncatalogued_photos_and_tracks_the_renamed_copy() {
+    let profile = tempfile::tempdir().unwrap();
+    let source = profile.path().join("source");
+    fs::create_dir(&source).unwrap();
+    let dest = source.join("dest");
+    fs::create_dir(&dest).unwrap();
+    let fixture = include_bytes!("../../../../tests/fixtures/gradient-landscape.jpg");
+    for name in ["chosen.jpg", "rejected.jpg", "uncatalogued.jpg"] {
+        fs::write(source.join(name), fixture).unwrap();
+    }
+    fs::write(source.join("sidecar.xmp"), b"not a photo").unwrap();
+    fs::write(dest.join("chosen (kopia).jpg"), fixture).unwrap();
+    let job = json!({
+        "version":1,"lang":"pl","mode":"folder_export","folder":source,"destination":dest,
+        "quality":73,"photos":[
+            {"name":"chosen.jpg","rating":3,"selected":true,"flag":1,"ai":true,"rendered_name":"chosen (kopia).jpg"},
+            {"name":"rejected.jpg","rating":0,"selected":false,"flag":-1,"ai":null},
+            {"name":"uncatalogued.jpg","rating":null,"selected":false,"flag":null,"ai":null}
+        ]
+    });
+    let result = call_in(profile.path(), ID, job.clone());
+    assert_eq!(
+        (&result[0][..], &result[1][..]),
+        ("OK", "LR_JOB_DONE"),
+        "{result:?}"
+    );
+    assert!(result[2].contains("Sprawdzono: 3."));
+    let output = dest.join(".previews-local");
+    let manifest = || -> Value {
+        serde_json::from_slice(
+            &fs::read(output.join("manifest-00000000000000000001.json")).unwrap(),
+        )
+        .unwrap()
+    };
+    let saved = manifest();
+    assert_eq!(saved["quality"], 73);
+    let files = saved["files"].as_object().unwrap();
+    assert_eq!(files.len(), 3);
+    for record in files.values() {
+        let body = fs::read(output.join(record["preview"].as_str().unwrap())).unwrap();
+        assert_eq!(&body[8..12], b"WEBP");
+    }
+    assert_eq!(
+        saved["lightroom"]["files"]["chosen.jpg"],
+        json!({
+            "rating":3,"selected":true,"flag":1,"ai":true,"rendered_name":"chosen (kopia).jpg"
+        })
+    );
+    let photos = &saved["lightroom"]["files"];
+    assert_eq!(photos["rejected.jpg"]["flag"], -1);
+    assert_eq!(photos["rejected.jpg"]["selected"], false);
+    assert!(photos["uncatalogued.jpg"]["flag"].is_null());
+    assert!(photos["uncatalogued.jpg"]["rating"].is_null());
+    assert!(photos["uncatalogued.jpg"]["ai"].is_null());
+    assert!(!dest.join("rejected.jpg").exists());
+    assert_eq!(fs::read_dir(&output).unwrap().count(), 4);
+    let missing = output.join(files["rejected.jpg"]["preview"].as_str().unwrap());
+    fs::remove_file(&missing).unwrap();
+    let reply = call_in(profile.path(), "39268601-ff1a-4984-adb2-543b967df841", job);
+    assert_eq!(reply[0], "OK", "{reply:?}");
+    assert!(reply[2].contains("Utworzono: 1. Aktualne: 2."));
+    assert!(missing.is_file());
+}
+
+#[test]
+fn folder_export_refuses_an_incomplete_source_list_or_missing_rendered_copy() {
+    let profile = tempfile::tempdir().unwrap();
+    let source = profile.path().join("source");
+    let dest = profile.path().join("destination");
+    for path in [&source, &dest] {
+        fs::create_dir(path).unwrap();
+    }
+    for name in ["chosen.jpg", "unlisted.jpg"] {
+        fs::write(source.join(name), b"irrelevant before validation").unwrap();
+    }
+    fs::write(dest.join("chosen.jpg"), b"unused").unwrap();
+    let mut job = json!({"version":1,"lang":"en","mode":"folder_export","folder":source,"destination":dest,
+        "photos":[{"name":"chosen.jpg","rating":0,"selected":true}]
+    });
+    let reply = call_in(profile.path(), ID, job.clone());
+    assert_eq!(reply[1], "LR_SELECTION_NAMES");
+    assert!(!dest.join(".previews-local").exists());
+    fs::remove_file(dest.join("chosen.jpg")).unwrap();
+    job["photos"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name":"unlisted.jpg","selected":false}));
+    let reply = call_in(profile.path(), "39268601-ff1a-4984-adb2-543b967df841", job);
+    assert_eq!(reply[1], "LR_EXPORT_FILE_UNAVAILABLE");
+    assert!(!dest.join(".previews-local").exists());
+}
+
+#[test]
+fn export_defaults_to_eighty_and_accepts_quality_from_one_to_one_hundred() {
+    for (quality, expected) in [
+        (None, 80),
+        (Some(1), 1),
+        (Some(100), 100),
+        (Some(0), 0),
+        (Some(101), 0),
+    ] {
+        let dest = tempfile::tempdir().unwrap();
+        fs::write(
+            dest.path().join("export.jpg"),
+            include_bytes!("../../../../tests/fixtures/gradient-landscape.jpg"),
+        )
+        .unwrap();
+        let mut job = json!({
+            "version":1,"lang":"pl","mode":"export","folder":dest.path(),
+            "photos":[{"name":"export.jpg","selected":true,"rating":0}]
+        });
+        if let Some(quality) = quality {
+            job["quality"] = json!(quality);
+        }
+        let reply = call(job);
+        let output = dest.path().join(".previews-local");
+        if expected == 0 {
+            assert_eq!(
+                (&reply[0][..], &reply[1][..]),
+                ("ERROR", "KADR_QUALITY_RANGE"),
+                "{reply:?}"
+            );
+            assert!(!output.exists());
+        } else {
+            assert_eq!(
+                (&reply[0][..], &reply[1][..]),
+                ("OK", "LR_JOB_DONE"),
+                "{reply:?}"
+            );
+            let manifest: Value = serde_json::from_slice(
+                &fs::read(output.join("manifest-00000000000000000001.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(manifest["quality"], expected);
+        }
+    }
 }
 
 #[test]

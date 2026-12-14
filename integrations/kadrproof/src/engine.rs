@@ -15,6 +15,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[path = "engine_storage.rs"]
 mod storage;
 use storage::{Directory, SourceStamp};
+#[path = "engine_metrics.rs"]
+pub mod metrics;
+use metrics::Metrics;
 
 pub const OUTPUT_DIRECTORY: &str = ".previews-local";
 const COMPAT_LOCAL_DIRECTORY: &str = ".hayfoto-previews-local";
@@ -255,7 +258,7 @@ pub fn sample_selected(path: &Path, quality: u8) -> Result<Vec<u8>, String> {
 
 fn encode_sample(path: &Path, quality: u8) -> Result<Vec<u8>, String> {
     let (guard, stamp) = open_source(path).map_err(|error| error.display())?;
-    let result = encode(path, quality).map_err(|error| error.display())?;
+    let result = encode(path, quality, None).map_err(|error| error.display())?;
     ensure_unchanged(&guard, &stamp).map_err(|error| error.display())?;
     Ok(result)
 }
@@ -414,6 +417,7 @@ fn run_batch(
         PreviewCache::Checkpoints,
         &mut summary,
         cancel,
+        None,
         &mut emit,
     )?;
     if !summary.cancelled && failures.is_empty() {
@@ -476,6 +480,7 @@ fn collect_previews(
     cache: PreviewCache<'_>,
     summary: &mut Summary,
     cancel: &AtomicBool,
+    metrics: Option<&Metrics>,
     emit: &mut impl FnMut(Progress),
 ) -> Result<BatchResult, String> {
     let quality = summary.quality;
@@ -506,14 +511,30 @@ fn collect_previews(
         sources.len(),
         worker_limit(),
         cancel,
-        |index| prepare_preview(&sources[index], quality, images, &checkpoints, active),
+        |index| {
+            prepare_preview(
+                &sources[index],
+                quality,
+                images,
+                &checkpoints,
+                active,
+                metrics,
+            )
+        },
         |index, prepared| {
             let printable = sources[index]
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            match prepared.and_then(|prepared| prepared.finish(images, state.as_ref())) {
+            match prepared.and_then(|prepared| {
+                let pending = matches!(prepared.payload, Payload::Pending { .. });
+                if let Some(metrics) = metrics.filter(|_| pending) {
+                    metrics.measure("write_webp", || prepared.finish(images, state.as_ref()))
+                } else {
+                    prepared.finish(images, state.as_ref())
+                }
+            }) {
                 Ok((preview, created)) => {
                     files.insert(printable.clone(), preview);
                     if created {
@@ -523,6 +544,9 @@ fn collect_previews(
                     }
                 }
                 Err(mut failure) => {
+                    if let Some(metrics) = metrics {
+                        metrics.failure(&failure);
+                    }
                     failure.source = Some(printable.clone().into_boxed_str());
                     summary.failed_files.push(printable.clone());
                     summary.failed += 1;
@@ -937,17 +961,17 @@ fn prepare_preview(
     profile: &Directory,
     checkpoints: &BTreeMap<String, Vec<PathBuf>>,
     active: Option<&Manifest>,
+    metrics: Option<&Metrics>,
 ) -> Result<Prepared, Diagnostic> {
     let name = path
         .file_name()
         .and_then(OsStr::to_str)
         .ok_or_else(|| source_unavailable(&io::Error::other("nazwa UTF-16")))?;
-    let (guard, stamp) = open_source(path)?;
-    let key = digest(
-        &serde_json::to_vec(&(MANIFEST_VERSION, quality, name, &stamp))
-            .map_err(io::Error::other)
-            .map_err(|error| output_problem(&error))?,
-    );
+    let (guard, stamp) = match metrics {
+        Some(metrics) => metrics.measure("read_attributes", || open_source(path)),
+        None => open_source(path),
+    }?;
+    let key = preview_key(name, quality, &stamp).map_err(|error| output_problem(&error))?;
     if let Some(preview) = active.and_then(|manifest| manifest.files.get(name))
         && preview.source == stamp
         && verified_preview(profile, preview, &key)
@@ -973,12 +997,18 @@ fn prepare_preview(
         }
     }
 
-    let bytes = encode(path, quality)?;
+    let bytes = encode(path, quality, metrics)?;
     Ok(Prepared {
         guard,
         stamp,
         payload: Payload::Pending { key, bytes },
     })
+}
+
+fn preview_key(name: &str, quality: u8, stamp: &SourceStamp) -> io::Result<String> {
+    let payload =
+        serde_json::to_vec(&(MANIFEST_VERSION, quality, name, stamp)).map_err(io::Error::other)?;
+    Ok(digest(&payload))
 }
 
 fn open_source(path: &Path) -> Result<(File, SourceStamp), Diagnostic> {
@@ -999,8 +1029,22 @@ fn ensure_unchanged(file: &File, stamp: &SourceStamp) -> Result<(), Diagnostic> 
     Ok(())
 }
 
-fn encode(path: &Path, quality: u8) -> Result<Vec<u8>, Diagnostic> {
-    let bytes = codec::encode(path, quality).map_err(|error| decode_problem(&error))?;
+fn encode(path: &Path, quality: u8, metrics: Option<&Metrics>) -> Result<Vec<u8>, Diagnostic> {
+    let bytes = match metrics {
+        Some(metrics) => codec::encode_observed(
+            path,
+            quality,
+            Some(&mut |phase, duration, failed| {
+                let stage = match phase {
+                    codec::CodecPhase::Read => "read_source",
+                    codec::CodecPhase::Generate => "generate_webp",
+                };
+                metrics.record(stage, duration, failed);
+            }),
+        ),
+        None => codec::encode(path, quality),
+    }
+    .map_err(|error| decode_problem(&error))?;
     if is_webp(&bytes) && bytes.len() as u64 <= MAX_WEBP_BYTES {
         Ok(bytes)
     } else {
@@ -1139,13 +1183,17 @@ fn verified_preview(profile: &Directory, preview: &Preview, key: &str) -> bool {
 }
 
 fn read_verified(path: &Path, size: u64, sha256: &str) -> io::Result<Option<Vec<u8>>> {
-    if !(12..=MAX_WEBP_BYTES).contains(&size) || !is_hex(sha256, 64) {
-        return Ok(None);
-    }
     let Some(file) = storage::optional(storage::read_file(path))? else {
         return Ok(None);
     };
-    if file.metadata()?.len() != size {
+    read_verified_file(&file, size, sha256)
+}
+
+fn read_verified_file(file: &File, size: u64, sha256: &str) -> io::Result<Option<Vec<u8>>> {
+    if !(12..=MAX_WEBP_BYTES).contains(&size)
+        || !is_hex(sha256, 64)
+        || file.metadata()?.len() != size
+    {
         return Ok(None);
     }
     let mut data = Vec::with_capacity(size as usize);
@@ -1190,13 +1238,17 @@ fn read_json_bytes(path: &Path) -> io::Result<Option<Vec<u8>>> {
     let Some(file) = storage::optional(storage::read_file(path))? else {
         return Ok(None);
     };
+    read_json_file(&file).map(Some)
+}
+
+fn read_json_file(file: &File) -> io::Result<Vec<u8>> {
     let size = file.metadata()?.len();
     if size > MAX_JSON_BYTES {
         return Err(io::Error::other("plik JSON przekracza limit rozmiaru"));
     }
     let mut data = Vec::with_capacity(size as usize);
     file.take(MAX_JSON_BYTES + 1).read_to_end(&mut data)?;
-    Ok(Some(data))
+    Ok(data)
 }
 
 fn publish_json(parent: &Directory, name: &str, value: &impl Serialize) -> io::Result<()> {
@@ -1347,4 +1399,4 @@ mod tests;
 #[path = "engine_lightroom.rs"]
 mod lightroom_engine;
 #[allow(unused_imports)]
-pub use lightroom_engine::lightroom;
+pub use lightroom_engine::{Annotation, LightroomRequest, folder_export, lightroom_observed};

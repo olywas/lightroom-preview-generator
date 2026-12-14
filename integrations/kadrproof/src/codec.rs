@@ -6,6 +6,7 @@ use moxcms::{ColorProfile, Layout, TransformOptions};
 use std::fs::{self, File, Metadata};
 use std::io::{Cursor, Read};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 const EDGE: u32 = 1600;
 const MAX_PIXELS: u64 = 120_000_000;
@@ -48,12 +49,39 @@ pub fn supported(path: &Path) -> bool {
 
 /// Reads one local original and returns a metadata-free, lossy WebP.
 pub fn encode(path: &Path, quality: u8) -> Result<Vec<u8>, String> {
+    encode_observed(path, quality, None)
+}
+
+pub enum CodecPhase {
+    Read,
+    Generate,
+}
+
+pub fn encode_observed(
+    path: &Path,
+    quality: u8,
+    mut observe: Option<&mut dyn FnMut(CodecPhase, Duration, bool)>,
+) -> Result<Vec<u8>, String> {
     if quality > 100 {
         return Err("CODEC_WEBP_QUALITY: Ustaw jakość w zakresie 0–100.".into());
     }
     let kind = SourceKind::from_path(path)
         .ok_or("CODEC_SOURCE_UNSUPPORTED: Wybierz obsługiwany plik RAW lub JPEG.")?;
-    let source = read_source(path, kind.max_bytes())?;
+    let read_started = observe.is_some().then(Instant::now);
+    let source = read_source(path, kind.max_bytes());
+    if let Some((observe, started)) = observe.as_mut().zip(read_started) {
+        observe(CodecPhase::Read, started.elapsed(), source.is_err());
+    }
+    let source = source?;
+    let generate_started = observe.is_some().then(Instant::now);
+    let generated = generate(kind, source, quality);
+    if let Some((observe, started)) = observe.zip(generate_started) {
+        observe(CodecPhase::Generate, started.elapsed(), generated.is_err());
+    }
+    generated
+}
+
+fn generate(kind: SourceKind, source: Vec<u8>, quality: u8) -> Result<Vec<u8>, String> {
     let pixels = match kind {
         SourceKind::Jpeg => decode_jpeg(&source, None)?,
         SourceKind::X3f => x3f::decode(&source)?,

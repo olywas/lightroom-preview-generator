@@ -668,23 +668,50 @@ fn repeat_export_refreshes_ratings_for_the_same_set() {
 }
 
 #[test]
-fn repeat_export_refuses_an_incomplete_saved_set_without_rebuilding_it() {
+fn repeat_export_repairs_missing_and_corrupt_previews_without_overwriting_files() {
     let fixture = Fixture::new();
     let source = fixture.folder("export");
     jpeg(&source, "a.jpg", 80);
-    let output = apply(&source, None, "export", &[("a.jpg", 2)])
-        .unwrap()
-        .output_dir;
-    let saved = fs::read(notes(&output)).unwrap();
+    jpeg(&source, "b.jpg", 120);
+    jpeg(&source, "c.jpg", 180);
+    let ratings = [("a.jpg", 5), ("b.jpg", 0), ("c.jpg", 2)];
+    let output = apply(&source, None, "export", &ratings).unwrap().output_dir;
     let manifest: serde_json::Value =
-        serde_json::from_slice(&fs::read(output.join(manifest_name(1))).unwrap()).unwrap();
-    let preview = output.join(manifest["files"]["a.jpg"]["preview"].as_str().unwrap());
-    fs::remove_file(&preview).unwrap();
+        serde_json::from_slice(&fs::read(notes(&output)).unwrap()).unwrap();
+    let path = |name| output.join(manifest["files"][name]["preview"].as_str().unwrap());
+    let missing = path("a.jpg");
+    let corrupt = path("b.jpg");
+    let healthy = path("c.jpg");
+    let original_healthy = fs::read(&healthy).unwrap();
+    let mut broken = fs::read(&corrupt).unwrap();
+    let last = broken.len() - 1;
+    broken[last] ^= 0x80;
+    fs::remove_file(&missing).unwrap();
+    fs::write(&corrupt, &broken).unwrap();
+    fs::write(output.join("foreign.txt"), b"keep me").unwrap();
 
-    let error = apply(&source, None, "export", &[("a.jpg", 5)]).unwrap_err();
-    assert!(error.contains("LR_OUTPUT_UNVERIFIED"), "{error}");
-    assert_eq!(fs::read(notes(&output)).unwrap(), saved);
-    assert!(!preview.exists());
+    let repaired = apply(&source, None, "export", &ratings).unwrap();
+    assert_eq!(
+        (
+            repaired.total,
+            repaired.generated,
+            repaired.skipped,
+            repaired.failed
+        ),
+        (3, 2, 1, 0)
+    );
+    assert_eq!(fs::read(&corrupt).unwrap(), broken);
+    assert_eq!(fs::read(&healthy).unwrap(), original_healthy);
+    assert_eq!(fs::read(output.join("foreign.txt")).unwrap(), b"keep me");
+    let repaired_manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(notes(&output)).unwrap()).unwrap();
+    assert_eq!(repaired_manifest["files"].as_object().unwrap().len(), 3);
+    assert_eq!(repaired_manifest["lightroom"], manifest["lightroom"]);
+    for row in repaired_manifest["files"].as_object().unwrap().values() {
+        let contents = fs::read(output.join(row["preview"].as_str().unwrap())).unwrap();
+        assert_eq!(&contents[8..12], b"WEBP");
+        assert_eq!(row["sha256"], digest(&contents));
+    }
 }
 
 #[test]
@@ -743,6 +770,41 @@ fn export_reports_full_progress_only_after_the_set_is_published() {
     .unwrap();
     assert_eq!(completed, 1);
     assert!(summary.available_output.is_some());
+}
+
+#[test]
+fn export_detects_a_changed_webp_after_publishing_the_final_folder() {
+    let fixture = Fixture::new();
+    let source = fixture.folder("export");
+    jpeg(&source, "a.jpg", 80);
+    let output = source.join(OUTPUT_DIRECTORY);
+    let mut changed = false;
+    let mut completed = false;
+    let result = lightroom(
+        &source,
+        None,
+        80,
+        &[("a.jpg".into(), (1, true))].into(),
+        "export",
+        &AtomicBool::new(false),
+        |progress| {
+            if progress.processed == progress.total {
+                completed = true;
+            } else if output.is_dir() && !changed {
+                let manifest: serde_json::Value =
+                    serde_json::from_slice(&fs::read(notes(&output)).unwrap()).unwrap();
+                let preview = output.join(manifest["files"]["a.jpg"]["preview"].as_str().unwrap());
+                fs::write(preview, b"corrupt").unwrap();
+                changed = true;
+            }
+        },
+    );
+    assert!(
+        changed,
+        "the final folder was never available for verification before success"
+    );
+    assert!(!completed);
+    assert!(result.unwrap_err().contains("LR_OUTPUT_UNVERIFIED"));
 }
 
 #[test]
