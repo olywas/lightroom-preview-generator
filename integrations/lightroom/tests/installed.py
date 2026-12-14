@@ -71,6 +71,11 @@ with tempfile.TemporaryDirectory(dir=root / 'work',prefix='lr-setup-') as scratc
     assert any(p.read_text()=='previous' for p in target.parent.glob('*/keep_this.txt'))
     config = target/'bin/updates/Release.json'
     bundled = config.read_bytes()
+    # The public build must check and download even when scripts cannot run.
+    profile['PSExecutionPolicyPreference'] = 'Restricted'
+    if json.loads(bundled).get('deliveryMode') == 'download':
+        assert (config.parent/'PreviewGeneratorUpdate.exe').is_file()
+        assert not (config.parent/'Update.ps1').exists()
     if os.getenv('PREVIEW_TEST_LIVE') == '1':
         for lang in ('pl','en'):
             reply,_=job(mode='check', lang=lang)
@@ -80,7 +85,7 @@ with tempfile.TemporaryDirectory(dir=root / 'work',prefix='lr-setup-') as scratc
         # writes the verified EXE to its normal download directory on Windows.
         old = json.loads(bundled)
         assert old.get('deliveryMode') == 'download'
-        old['installedVersion'] = '0.1.0'
+        old['installedVersion'] = '0.1.1'
         config.write_text(json.dumps(old), 'utf-8')
         update,_ = job(mode='check')
         assert update[0] == 'UPDATE' and len(update[5]) == 64, update

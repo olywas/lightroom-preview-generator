@@ -7,11 +7,17 @@ SetCompressor /SOLID lzma
 !include "x64.nsh"
 !include "LogicLib.nsh"
 !define MUI_ICON "${APP_ICON}"
+!define MUI_UNICON "${APP_ICON}"
 !define MUI_LANGDLL_ALLLANGUAGES
+!define PLUGIN_DIR "PreviewGenerator.lrplugin"
+!define DEFAULT_PLUGIN_DIR "$APPDATA\Adobe\Lightroom\Modules\${PLUGIN_DIR}"
+!define OWNER_FILE "PreviewGenerator.owner"
+!define UNINSTALL_EXE "Uninstall-PreviewGenerator.exe"
+!define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.previewgenerator.lightroom"
 Name "Preview Generator"
 OutFile "${SETUP_PATH}"
-InstallDir "$APPDATA\Adobe\Lightroom\Modules\PreviewGenerator.lrplugin"
 ShowInstDetails nevershow
+ShowUninstDetails nevershow
 VIProductVersion "${VERSION}.0"
 VIFileVersion "${VERSION}.0"
 VIAddVersionKey /LANG=1033 "ProductName" "Preview Generator"
@@ -26,6 +32,8 @@ VIAddVersionKey /LANG=1033 "LegalCopyright" "Preview Generator"
 !insertmacro MUI_PAGE_INSTFILES
 !define MUI_FINISHPAGE_TEXT "$(Finish)"
 !insertmacro MUI_PAGE_FINISH
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "Polish"
 !insertmacro MUI_LANGUAGE "English"
 Var Backup
@@ -35,17 +43,41 @@ LangString Welcome ${LANG_POLISH} "Wtyczka generuje podglądy WebP i zapisuje oz
 LangString Welcome ${LANG_ENGLISH} "This plug-in creates WebP previews and saves ratings and selections in your chosen folder. Close Lightroom Classic before installing.$\r$\n$\r$\nPreview build ${VERSION} for Windows x64. Installed for the current user only."
 LangString Finish ${LANG_POLISH} "Uruchom Lightroom Classic i zaznacz oryginały w jednym folderze. W menu Biblioteka → Dodatki do wtyczki wybierz Preview Generator – Generuj podglądy."
 LangString Finish ${LANG_ENGLISH} "Open Lightroom Classic and select originals in one folder. Choose Library → Plug-in Extras → Preview Generator – Generate previews."
-LangString Busy ${LANG_POLISH} "Zakończ generowanie podglądów i zamknij Lightroom Classic. Następnie ponów instalację. LR_SETUP_BUSY"
-LangString Busy ${LANG_ENGLISH} "Finish generating previews and close Lightroom Classic, then retry. LR_SETUP_BUSY"
+LangString LightroomBusy ${LANG_POLISH} "Lightroom Classic nadal działa. Zamknij program, a następnie wybierz Ponów. LR_SETUP_BUSY"
+LangString LightroomBusy ${LANG_ENGLISH} "Lightroom Classic is still running. Close it and choose Retry. LR_SETUP_BUSY"
+LangString WorkerBusy ${LANG_POLISH} "Preview Generator nadal generuje podglądy lub kończy pracę. Poczekaj i wybierz Ponów. LR_SETUP_WORKER_BUSY"
+LangString WorkerBusy ${LANG_ENGLISH} "Preview Generator is still generating previews or finishing its work. Wait for it to finish and choose Retry. LR_SETUP_WORKER_BUSY"
+LangString ProcessCheck ${LANG_POLISH} "Nie udało się sprawdzić, czy Lightroom Classic lub Preview Generator działa (kod $ProcessStatus). Spróbuj ponownie. LR_SETUP_PROCESS_CHECK"
+LangString ProcessCheck ${LANG_ENGLISH} "Could not check whether Lightroom Classic or Preview Generator is running (code $ProcessStatus). Retry the check. LR_SETUP_PROCESS_CHECK"
 LangString Unsafe ${LANG_POLISH} "Nie można bezpiecznie użyć folderu instalacji. Sprawdź lokalizację i wcześniejszą wtyczkę. LR_SETUP_LOCATION"
 LangString Unsafe ${LANG_ENGLISH} "Cannot safely use this directory. Check the installation path and existing plug-in. LR_SETUP_LOCATION"
 LangString Failed ${LANG_POLISH} "Instalacja nie powiodła się. Sprawdź wolne miejsce i dostęp do katalogu wtyczek. LR_SETUP_WRITE"
 LangString Failed ${LANG_ENGLISH} "Installation failed. Check free disk space and access to the plug-in directory. LR_SETUP_WRITE"
 LangString Restore ${LANG_POLISH} "Zamknij Lightroom i przywróć poprzednią wersję z folderu $Backup. LR_SETUP_RESTORE"
 LangString Restore ${LANG_ENGLISH} "Close Lightroom and restore the previous version from $Backup. LR_SETUP_RESTORE"
+LangString RegistryConflict ${LANG_POLISH} "Windows ma już wpis Preview Generator dla innego folderu. Wybierz folder zapisany przy poprzedniej instalacji albo odinstaluj ją w ustawieniach Windows. LR_SETUP_REGISTRY_LOCATION"
+LangString RegistryConflict ${LANG_ENGLISH} "Windows already has a Preview Generator entry for another folder. Select the previously registered folder or uninstall it in Windows settings. LR_SETUP_REGISTRY_LOCATION"
+LangString RegistryWrite ${LANG_POLISH} "Nie udało się zapisać wpisu Preview Generator w ustawieniach aplikacji Windows. Sprawdź dostęp do rejestru bieżącego użytkownika i ponów instalację. LR_SETUP_REGISTRY_WRITE"
+LangString RegistryWrite ${LANG_ENGLISH} "Could not register Preview Generator in Windows app settings. Check the current user's registry permissions and try again. LR_SETUP_REGISTRY_WRITE"
+LangString UninstallLocation ${LANG_POLISH} "Nie można potwierdzić, że to aktywna instalacja Preview Generator. Uruchom odinstalowanie z listy aplikacji w ustawieniach Windows. LR_UNINSTALL_LOCATION"
+LangString UninstallLocation ${LANG_ENGLISH} "Could not verify the active Preview Generator installation. Start the uninstall from the list of apps in Windows settings. LR_UNINSTALL_LOCATION"
+LangString UninstallFailed ${LANG_POLISH} "Nie udało się usunąć części plików lub wpisu Preview Generator. Zamknij programy używające folderu wtyczki i ponów odinstalowanie. LR_UNINSTALL_WRITE"
+LangString UninstallFailed ${LANG_ENGLISH} "Could not remove some Preview Generator files or its Windows entry. Close any programs using the plug-in folder and retry. LR_UNINSTALL_WRITE"
+LangString UninstallRestore ${LANG_POLISH} "Nie udało się przywrócić odinstalatora Preview Generator. Uruchom instalator i wybierz ten sam folder, aby odtworzyć odinstalator. LR_UNINSTALL_RESTORE"
+LangString UninstallRestore ${LANG_ENGLISH} "Could not restore the Preview Generator uninstaller. Run setup with the same folder to rebuild it. LR_UNINSTALL_RESTORE"
+LangString ConcurrentSetup ${LANG_POLISH} "Instalacja lub odinstalowanie Preview Generator już trwa. Zakończ je i uruchom tę operację ponownie. LR_SETUP_CONCURRENT"
+LangString ConcurrentSetup ${LANG_ENGLISH} "Preview Generator is already being installed or uninstalled. Finish that operation and try again. LR_SETUP_CONCURRENT"
 Var Stage
 Var Parent
 Var Saved
+Var Isolated
+Var RegisteredPath
+Var CleanupRoot
+Var CleanupFailed
+Var ExitCode
+Var ProcessStatus
+Var BusyMessage
+Var UninstallerHash
 
 !macro verifyFile name hash
   Push "SHA2-256"
@@ -57,29 +89,74 @@ Var Saved
 !macroend
 !include "${PAYLOAD_INCLUDE}"
 
-Function .onInit
+!macro SetSessionMode prefix
+Function ${prefix}SetSessionMode
+  SetShellVarContext current
+  SetRegView 64
   ${IfNot} ${RunningX64}
     MessageBox MB_OK|MB_ICONSTOP "Windows x64" /SD IDOK
     SetErrorLevel 1
-    Abort
+    Quit
   ${EndIf}
-  SetShellVarContext current
-  IfSilent validate
-  !insertmacro MUI_LANGDLL_DISPLAY
-  validate:
-  ; The isolated install test must never write to the real Adobe profile.
+  StrCpy $Isolated "0"
   ${GetParameters} $0
   ClearErrors
   ${GetOptions} $0 "/ISOLATED" $1
-  IfErrors done
-  StrCmp $INSTDIR "$APPDATA\Adobe\Lightroom\Modules\PreviewGenerator.lrplugin" 0 done
-  SetErrorLevel 10
-  Abort
+  IfErrors normal
+  SetSilent silent
+  StrCpy $Isolated "1"
+  System::Call 'kernel32::GetFullPathNameW(w "$INSTDIR", i ${NSIS_MAX_STRLEN}, w .r0, p 0) i.r2'
+  IntCmp $2 0 invalid
+  IntCmp $2 ${NSIS_MAX_STRLEN} invalid +1 invalid
+  StrCpy $1 "$APPDATA\Adobe\Lightroom\Modules\"
+  StrLen $2 $1
+  StrCpy $0 $0 $2
+  StrCmp $0 $1 invalid
+  Return
+  invalid:
+    SetErrorLevel 10
+    Quit
+  normal:
+  ; Keep concurrent installers and uninstallers away from the same user state.
+  System::Call 'kernel32::SetLastError(i 0)'
+  System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Local\com.previewgenerator.lightroom.setup") p.r0 ?e'
+  Pop $1
+  ${If} $0 == 0
+  ${OrIf} $1 == 183
+    MessageBox MB_OK|MB_ICONSTOP "$(ConcurrentSetup)" /SD IDOK
+    SetErrorLevel 11
+    Quit
+  ${EndIf}
+FunctionEnd
+!macroend
+
+!insertmacro SetSessionMode ""
+!insertmacro SetSessionMode "un."
+
+Function .onInit
+  ; Leave InstallDir unset so a non-empty initial $INSTDIR comes from /D.
+  Push $INSTDIR
+  ${If} $INSTDIR == ""
+    StrCpy $INSTDIR "${DEFAULT_PLUGIN_DIR}"
+  ${EndIf}
+  Call SetSessionMode
+  Pop $0
+  ${If} $Isolated == 0
+  ${AndIf} $0 == ""
+    Call SuggestRegisteredPath
+  ${EndIf}
+  IfSilent done
+  !insertmacro MUI_LANGDLL_DISPLAY
   done:
 FunctionEnd
 
+Function un.onInit
+  Call un.SetSessionMode
+FunctionEnd
+
 ; Reject any reparse point in the full path before using a directory.
-Function CheckPath
+!macro CheckPath prefix
+Function ${prefix}CheckPath
   Pop $0
   loop:
     System::Call 'kernel32::GetFileAttributesW(w r0)i.r1'
@@ -97,61 +174,211 @@ Function CheckPath
   done:
     Push "1"
 FunctionEnd
+!macroend
+!insertmacro CheckPath ""
+!insertmacro CheckPath "un."
 
-Function CheckBusy
-    nsProcessW::_FindProcess "Lightroom.exe"
-    Pop $0
-    StrCmp $0 603 +3
-    Push "1"
+!macro WaitUntilReady prefix
+Function ${prefix}WaitUntilReady
+  check:
+  StrCpy $ExitCode 0
+  nsProcessW::_FindProcess "Lightroom.exe"
+  Pop $ProcessStatus
+  ${If} $ProcessStatus == 0
+    StrCpy $ExitCode 4
+    StrCpy $BusyMessage "$(LightroomBusy)"
+    Goto prompt
+  ${ElseIf} $ProcessStatus != 603
+    Goto check_failed
+  ${EndIf}
+  nsProcessW::_FindProcess "PreviewGeneratorWorker.exe"
+  Pop $ProcessStatus
+  ${If} $ProcessStatus == 0
+    StrCpy $ExitCode 6
+    StrCpy $BusyMessage "$(WorkerBusy)"
+    Goto prompt
+  ${ElseIf} $ProcessStatus == 603
     Return
-    nsProcessW::_FindProcess "PreviewGeneratorWorker.exe"
-    Pop $0
-    StrCmp $0 603 +3
-    Push "1"
+  ${EndIf}
+  check_failed:
+  StrCpy $ExitCode 7
+  StrCpy $BusyMessage "$(ProcessCheck)"
+  prompt:
+  MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$BusyMessage" /SD IDCANCEL IDRETRY check
+FunctionEnd
+!macroend
+!insertmacro WaitUntilReady ""
+!insertmacro WaitUntilReady "un."
+
+!macro CheckTarget prefix
+Function ${prefix}CheckTarget
+  StrCpy $Saved 2
+  System::Call 'kernel32::GetFullPathNameW(w "$INSTDIR", i ${NSIS_MAX_STRLEN}, w .r0, p 0) i.r1'
+  IntCmp $1 0 done
+  IntCmp $1 ${NSIS_MAX_STRLEN} done +1 done
+  StrCpy $INSTDIR $0
+  ${GetFileName} "$INSTDIR" $0
+  StrCmp $0 "${PLUGIN_DIR}" 0 done
+  ${GetParent} "$INSTDIR" $Parent
+  StrLen $0 $Parent
+  IntCmp $0 155 +1 +1 done
+  Push "$INSTDIR"
+  Call ${prefix}CheckPath
+  Pop $0
+  StrCmp $0 1 0 done
+  System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR")i.r0 ?e'
+  Pop $1
+  ${If} $0 == -1
+    ${If} $1 == 2
+    ${OrIf} $1 == 3
+      StrCpy $Saved 0
+    ${EndIf}
     Return
-    Push "0"
+  ${EndIf}
+  Push "$INSTDIR\${OWNER_FILE}"
+  Call ${prefix}CheckPath
+  Pop $0
+  StrCmp $0 1 0 done
+  Push "SHA2-256"
+  Push "$INSTDIR\${OWNER_FILE}"
+  StdUtils::HashFile /NOUNLOAD
+  Pop $0
+  StrCmp $0 "${OWNER_HASH}" 0 done
+  StrCpy $Saved 1
+  done:
+FunctionEnd
+!macroend
+!insertmacro CheckTarget ""
+!insertmacro CheckTarget "un."
+
+Function SuggestRegisteredPath
+  ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "PreviewGeneratorOwner"
+  StrCmp $0 "${OWNER_HASH}" 0 done
+  ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "InstallLocation"
+  StrCmp $0 "" done
+  StrCpy $INSTDIR $0
+  Call CheckTarget
+  ${If} $Saved == 2
+    StrCpy $INSTDIR "${DEFAULT_PLUGIN_DIR}"
+  ${EndIf}
+  done:
+FunctionEnd
+
+; The payload inventory is generated by the build that embedded these files.
+!macro removeFile name hash
+  !if "${name}" != "${OWNER_FILE}"
+    Push "${hash}"
+    Push "$CleanupRoot\${name}"
+    Call ${REMOVE_PREFIX}RemoveOwnedFile
+  !endif
+!macroend
+
+!macro removeDirectory name
+  Push "$CleanupRoot\${name}"
+  Call ${REMOVE_PREFIX}CheckPath
+  Pop $0
+  ${If} $0 == 1
+    RMDir "$CleanupRoot\${name}"
+  ${EndIf}
+!macroend
+
+!macro RemoveOwnedFile prefix
+Function ${prefix}RemoveOwnedFile
+  Pop $R0
+  Pop $R1
+  Push $R0
+  Call ${prefix}CheckPath
+  Pop $0
+  StrCmp $0 1 0 failed
+  System::Call 'kernel32::GetFileAttributesW(w R0)i.r0 ?e'
+  Pop $1
+  ${If} $0 == -1
+    ${If} $1 != 2
+    ${AndIf} $1 != 3
+      Goto failed
+    ${EndIf}
+    Return
+  ${EndIf}
+  IntOp $0 $0 & 0x10
+  StrCmp $0 0 0 done
+  Push "SHA2-256"
+  Push $R0
+  StdUtils::HashFile /NOUNLOAD
+  Pop $0
+  StrCmp $0 "error" failed
+  StrCmp $0 "invalid" failed
+  StrCmp $0 $R1 0 done
+  ClearErrors
+  Delete "$R0"
+  IfErrors failed
+  done:
+  Return
+  failed:
+  StrCpy $CleanupFailed 1
+FunctionEnd
+!macroend
+!insertmacro RemoveOwnedFile ""
+!insertmacro RemoveOwnedFile "un."
+
+!macro WriteUninstallEntry
+  ClearErrors
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "PreviewGeneratorOwner" "${OWNER_HASH}"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "Preview Generator"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '$\"$INSTDIR\${UNINSTALL_EXE}$\"'
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" '$\"$INSTDIR\${UNINSTALL_EXE}$\",0'
+  WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
+  WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
+!macroend
+
+Function CleanStage
+  StrCmp $CleanupRoot "" done
+  Push "$CleanupRoot"
+  Call CheckPath
+  Pop $0
+  StrCmp $0 1 0 done
+  SetOutPath "$Parent"
+  !define REMOVE_PREFIX ""
+  !insertmacro RemovePayload
+  !undef REMOVE_PREFIX
+  Push "${OWNER_HASH}"
+  Push "$CleanupRoot\${OWNER_FILE}"
+  Call RemoveOwnedFile
+  Push "$CleanupRoot\${UNINSTALL_EXE}"
+  Call CheckPath
+  Pop $0
+  ${If} $0 == 1
+    Delete "$CleanupRoot\${UNINSTALL_EXE}"
+  ${EndIf}
+  RMDir "$CleanupRoot"
+  done:
 FunctionEnd
 
 Section "Preview Generator"
   SetOverwrite off
-  ${GetFileName} "$INSTDIR" $0
-  StrCmp $0 "PreviewGenerator.lrplugin" +2
-  Goto unsafe
-  ${GetParent} "$INSTDIR" $Parent
-  StrLen $0 $Parent
-  IntCmp $0 155 +2 +2 unsafe
-  Goto unsafe
-  Push "$INSTDIR"
-  Call CheckPath
-  Pop $0
-  StrCmp $0 "1" +2
-  Goto unsafe
+  Call CheckTarget
+  StrCmp $Saved 2 unsafe
+  StrCpy $RegisteredPath ""
+  ${If} $Isolated == 0
+    ClearErrors
+    EnumRegValue $0 HKCU "${UNINSTALL_KEY}" 0
+    ${IfNot} ${Errors}
+      ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "PreviewGeneratorOwner"
+      StrCmp $0 "${OWNER_HASH}" 0 registry_conflict
+      ReadRegStr $RegisteredPath HKCU "${UNINSTALL_KEY}" "InstallLocation"
+      StrCmp $RegisteredPath $INSTDIR 0 registry_conflict
+    ${EndIf}
+  ${EndIf}
+
+  Call WaitUntilReady
+  StrCmp $ExitCode 0 0 cancel
   System::Call 'kernel32::GetCurrentProcessId()i.r0'
   System::Call 'kernel32::GetTickCount()i.r1'
   StrCpy $Stage "$Parent\PreviewGenerator-$0-$1.pending"
   StrCpy $Backup "$Parent\PreviewGenerator-$0-$1.previous"
-  StrCpy $Saved "0"
   IfFileExists "$Stage\*.*" unsafe
   IfFileExists "$Backup\*.*" unsafe
-  System::Call 'kernel32::GetFileAttributesW(w "$INSTDIR")i.r0'
-  ${If} $0 != -1
-    Push "$INSTDIR\PreviewGenerator.owner"
-    Call CheckPath
-    Pop $0
-    StrCmp $0 "1" +2
-    Goto unsafe
-    Push "SHA2-256"
-    Push "$INSTDIR\PreviewGenerator.owner"
-    StdUtils::HashFile /NOUNLOAD
-    Pop $0
-    StrCmp $0 "${OWNER_HASH}" +2
-    Goto unsafe
-    StrCpy $Saved "1"
-  ${EndIf}
-  Call CheckBusy
-  Pop $0
-  StrCmp $0 "0" +2
-  Goto busy
   ClearErrors
   CreateDirectory "$Parent"
   IfErrors failed
@@ -160,16 +387,18 @@ Section "Preview Generator"
   Push "$Stage"
   Call CheckPath
   Pop $0
-  StrCmp $0 "1" +2
-  Goto unsafe
+  StrCmp $0 1 0 unsafe
+  StrCpy $CleanupRoot "$Stage"
   ClearErrors
   !insertmacro InstallPayload
   IfErrors failed
   SetOutPath "$Parent"
-  Call CheckBusy
-  Pop $0
-  StrCmp $0 "0" +2
-  Goto busy
+  WriteUninstaller "$Stage\${UNINSTALL_EXE}"
+  IfErrors failed
+  Call WaitUntilReady
+  StrCmp $ExitCode 0 0 cancel
+  Call CheckTarget
+  StrCmp $Saved 2 unsafe
   ClearErrors
   ${If} $Saved == "1"
     Rename "$INSTDIR" "$Backup"
@@ -177,30 +406,134 @@ Section "Preview Generator"
   ${EndIf}
   Rename "$Stage" "$INSTDIR"
   IfErrors rollback
+  StrCpy $CleanupRoot ""
+  ${If} $Isolated == 0
+    ${If} $RegisteredPath == ""
+      !insertmacro WriteUninstallEntry
+      IfErrors registry_new_failed
+    ${Else}
+      ClearErrors
+      WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
+      IfErrors registry_failed
+    ${EndIf}
+  ${EndIf}
   SetErrorLevel 0
   Goto done
+  registry_new_failed:
+    DeleteRegKey HKCU "${UNINSTALL_KEY}"
+  registry_failed:
+    MessageBox MB_OK|MB_ICONSTOP "$(RegistryWrite)" /SD IDOK
+    StrCpy $ExitCode 9
+    ClearErrors
+    Rename "$INSTDIR" "$Stage"
+    IfErrors stop
+    StrCpy $CleanupRoot "$Stage"
+    Goto restore_previous
   rollback:
+    MessageBox MB_OK|MB_ICONSTOP "$(Failed)" /SD IDOK
+    StrCpy $ExitCode 3
+  restore_previous:
     ${If} $Saved == "1"
       ClearErrors
       Rename "$Backup" "$INSTDIR"
       IfErrors restore
     ${EndIf}
-    Goto failed
+    Goto stop
   restore:
     MessageBox MB_OK|MB_ICONSTOP "$(Restore)" /SD IDOK
-    SetErrorLevel 5
-    Abort
-  busy:
-    MessageBox MB_OK|MB_ICONSTOP "$(Busy)" /SD IDOK
-    SetErrorLevel 4
-    Abort
+    StrCpy $ExitCode 5
+    Goto stop
+  registry_conflict:
+    MessageBox MB_OK|MB_ICONSTOP "$(RegistryConflict)" /SD IDOK
+    StrCpy $ExitCode 9
+    Goto stop
   unsafe:
     MessageBox MB_OK|MB_ICONSTOP "$(Unsafe)" /SD IDOK
-    SetErrorLevel 2
-    Abort
+    StrCpy $ExitCode 2
+    Goto stop
   failed:
     MessageBox MB_OK|MB_ICONSTOP "$(Failed)" /SD IDOK
-    SetErrorLevel 3
-    Abort
+    StrCpy $ExitCode 3
+    Goto stop
+  cancel:
+  stop:
+    Call CleanStage
+    SetErrorLevel $ExitCode
+    Quit
+  done:
+SectionEnd
+
+Section "Uninstall"
+  Call un.WaitUntilReady
+  ${If} $ExitCode != 0
+    SetErrorLevel $ExitCode
+    Quit
+  ${EndIf}
+  Call un.CheckTarget
+  StrCmp $Saved 1 0 unsafe
+  ${If} $Isolated == 0
+    ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "PreviewGeneratorOwner"
+    StrCmp $0 "${OWNER_HASH}" 0 unsafe
+    ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "InstallLocation"
+    StrCmp $0 $INSTDIR 0 unsafe
+  ${EndIf}
+  Push "$INSTDIR\${UNINSTALL_EXE}"
+  Call un.CheckPath
+  Pop $0
+  StrCmp $0 1 0 unsafe
+  Push "SHA2-256"
+  Push "$EXEPATH"
+  StdUtils::HashFile /NOUNLOAD
+  Pop $UninstallerHash
+  StrLen $0 $UninstallerHash
+  IntCmp $0 64 +1 unsafe unsafe
+  Push "SHA2-256"
+  Push "$INSTDIR\${UNINSTALL_EXE}"
+  StdUtils::HashFile /NOUNLOAD
+  Pop $0
+  StrCmp $0 $UninstallerHash 0 unsafe
+
+  StrCpy $CleanupRoot "$INSTDIR"
+  StrCpy $CleanupFailed 0
+  !define REMOVE_PREFIX "un."
+  !insertmacro RemovePayload
+  !undef REMOVE_PREFIX
+  StrCmp $CleanupFailed 0 0 failed
+
+  ; Remove the executable while its marker and registration still support retry.
+  ; NSIS runs from a temporary copy, which can restore the executable if needed.
+  System::Call 'kernel32::DeleteFileW(w "$INSTDIR\${UNINSTALL_EXE}") i.r0'
+  StrCmp $0 0 failed
+  ${If} $Isolated == 0
+    ClearErrors
+    DeleteRegKey HKCU "${UNINSTALL_KEY}"
+    IfErrors restore_entry
+  ${EndIf}
+  ClearErrors
+  Delete "$INSTDIR\${OWNER_FILE}"
+  IfErrors restore_entry
+  SetOutPath "$Parent"
+  RMDir "$INSTDIR"
+  SetAutoClose true
+  SetErrorLevel 0
+  Goto done
+  restore_entry:
+    ${If} $Isolated == 0
+      !insertmacro WriteUninstallEntry
+    ${EndIf}
+    System::Call 'kernel32::CopyFileW(w "$EXEPATH", w "$INSTDIR\${UNINSTALL_EXE}", i 1)i.r0'
+    StrCmp $0 0 restore_failed
+  failed:
+    MessageBox MB_OK|MB_ICONSTOP "$(UninstallFailed)" /SD IDOK
+    SetErrorLevel 8
+    Quit
+  restore_failed:
+    MessageBox MB_OK|MB_ICONSTOP "$(UninstallRestore)" /SD IDOK
+    SetErrorLevel 12
+    Quit
+  unsafe:
+    MessageBox MB_OK|MB_ICONSTOP "$(UninstallLocation)" /SD IDOK
+    SetErrorLevel 2
+    Quit
   done:
 SectionEnd

@@ -1,6 +1,6 @@
 # Preview Generator for Lightroom Classic
 
-[Polski](README.md) · **English** · Preview build 0.1.1 for Windows x64 and Lightroom Classic 15
+[Polski](README.md) · **English** · Preview build 0.1.2 for Windows x64 and Lightroom Classic 15
 
 Preview Generator creates WebP previews of a complete folder. It records the current selection and star ratings separately. Files stay on the drive you choose. You can work offline without a website account.
 
@@ -15,7 +15,7 @@ Use one installation method. When updating a manually added plug-in, keep the sa
 ## Install with the EXE
 
 1. Close Lightroom Classic and wait for any active generation to finish.
-2. Run `PreviewGenerator-Setup-0.1.1-x64.exe`. The installer includes the plug-in, generator and codecs. This preview build is unsigned. If Windows blocks it, leave your security settings in place.
+2. Run `PreviewGenerator-Setup-0.1.2-x64.exe`. The installer includes the plug-in, generator and codecs. This preview build is unsigned. If Windows blocks it, leave your security settings in place.
 3. Open Lightroom Classic and go to **Library → Plug-in Extras → Preview Generator – Generate previews**.
 
 Setup installs the plug-in for the current user at `%APPDATA%\Adobe\Lightroom\Modules\PreviewGenerator.lrplugin`. If the menu is missing, open **File → Plug-in Manager** and check whether Preview Generator is enabled. If it is missing, click **Add** and select the entire `PreviewGenerator.lrplugin` folder. [Adobe instructions](https://helpx.adobe.com/lightroom-classic/desktop/export-photos/export-presets-settings-plug-ins.html)
@@ -49,8 +49,18 @@ In the index, `selected` records membership in the saved selection. A `rating` o
 - If a set is damaged or belongs to another session, select a new, empty parent folder. Keep the old files.
 - When reporting a problem, include the error code and incident ID. If available, use **Show report** to locate the diagnostic file. Check its contents before sharing.
 
-## Updates and recovery
+## Upgrading from 0.1.1
 
-Choose **Check for updates** in the distributed 0.1.1 build. Daily checks while using the plug-in are optional. Confirm the download to get the installer verified against a signed manifest. Close Lightroom Classic and run the downloaded EXE. For a manually added plug-in, choose its existing folder. Local source builds default to offline mode. If PowerShell policy blocks the check, use the publisher’s download link. [Publisher configuration](updates/README.en.md)
+If you see LR_UPDATE_CLIENT, [download 0.1.2](https://github.com/olywas/lightroom-preview-generator/releases/download/v0.1.2/PreviewGenerator-Setup-0.1.2-x64.exe) manually. Close any previous installer. Check the current location in Plug-in Manager, finish generating previews and close Lightroom Classic.
 
-On reinstall, the previous version remains next to the active plug-in as `PreviewGenerator-….previous`. To restore it, close Lightroom, move the active plug-in folder outside Modules and rename the chosen backup to `PreviewGenerator.lrplugin`. To stop automatic loading, simply move the active plug-in folder outside Modules. Leave your photo folders untouched.
+Choose **the same folder** ending in `PreviewGenerator.lrplugin` in the installer. A different location can create a second copy of a manually added plug-in. If the installer reports an active process, wait for it to close and click **Retry**. **Cancel** exits setup. Reopen Lightroom and check the version in Plug-in Manager.
+
+## Future updates
+
+Choose **Check for updates**. Daily checks while using the plug-in are optional. The public 0.1.2 build checks for updates without running PowerShell scripts. Confirm to download the installer verified against a signed manifest. Close Lightroom and run the downloaded EXE manually. Local source builds default to offline mode. [Publisher configuration](updates/README.en.md)
+
+## Removal and recovery
+
+- **Installed via EXE from version 0.1.2**. Close Lightroom, then choose **Preview Generator → Uninstall** in Windows Installed apps. Modified files, personal files and older backups stay on disk.
+- **Manually added folder**. Remove the entry in Plug-in Manager and move the folder outside Modules after closing Lightroom. Adding a folder manually creates no Windows uninstall entry.
+- **Restoring 0.1.1**. Verify that the previous `PreviewGenerator-….previous` backup is available next to the plug-in. Uninstall the current 0.1.2 through Windows to clear its registration first. Place a copy of the previous version in a separate empty directory as `PreviewGenerator.lrplugin` and add it manually. Preserve any remaining files.

@@ -17,7 +17,7 @@ cargo clippy --locked --release --manifest-path $manifest --bin PreviewGenerator
 & "$env:SystemRoot/System32/WindowsPowerShell/v1.0/powershell.exe" -NoProfile -NonInteractive -File integrations/lightroom/updates/tests/Test-Update.ps1 -FixturePowerShell (Get-Command pwsh).Source
 ```
 
-Testy Lua korzystają z symulatora SDK. Testy Rust używają syntetycznych zdjęć w `tests/fixtures`. Próby wymagające zewnętrznych RAW-ów lub udziału sieciowego są domyślnie pomijane. Do odbioru wydania w Lightroomie użyj katalogu próbnego i kopii zdjęć.
+Testy Lua korzystają z symulatora SDK. Testy Rust używają syntetycznych zdjęć w `tests/fixtures`. Próby wymagające zewnętrznych RAW-ów lub udziału sieciowego są domyślnie pomijane. Klient publicznego wydania wymaga systemowego .NET Framework 4.8 x64. Kompilator C# jest wywoływany tylko podczas budowy paczki. Do odbioru wydania w Lightroomie użyj katalogu próbnego i kopii zdjęć.
 
 ## Budowanie
 
@@ -33,13 +33,15 @@ Wynik znajdziesz w `output/lightroom-preview-generator-<wersja>`. Wiersz **Stage
 
 ```powershell
 $env:PREVIEW_TEST_CR3 = 'C:\Test\sample.CR3'
-python integrations/lightroom/tests/installed.py output/lightroom-preview-generator-0.1.1/PreviewGenerator-Setup-0.1.1-x64.exe
+python integrations/lightroom/tests/installed.py output/lightroom-preview-generator-0.1.2/PreviewGenerator-Setup-0.1.2-x64.exe
 ```
 
 Test tworzy izolowany katalog roboczy. Sprawdza ponowną instalację, ochronę obcych folderów, obsługę błędu i wznowienie. Aby zweryfikować aktualne wydanie po opublikowaniu podpisanego manifestu, ustaw także `$env:PREVIEW_TEST_LIVE = '1'`. Test oczekuje wówczas odpowiedzi `CURRENT` po polsku i angielsku.
 
 Dodatkowa próba z ustawieniem `$env:PREVIEW_TEST_DOWNLOAD = '1'` symuluje starszą wersję w kopii testowej. Pobiera instalator do folderu aktualizacji bieżącego użytkownika i sprawdza jego skrót oraz oznaczenie źródła internetowego Windows. Przed próbą sprawdź, czy w folderze pobrań aktualizatora nie ma już tego pliku. Plik pozostaje na dysku.
 
+Test instalacji i usuwania uruchom w PowerShell 7 z katalogu repozytorium poleceniem `./tests/setup.ps1 -Package ./output/lightroom-preview-generator-0.1.2/PreviewGenerator-Setup-0.1.2-x64.exe`. Test z przełącznikiem /ISOLATED pomija wpisy rejestru. Weryfikuje zachowanie po zamknięciu próbnych procesów, kopie poprzednich wersji i ochronę obcych plików.
+
 ## Kolejne wydanie
 
-Zmień wersję w Cargo.toml, Cargo.lock, Info.lua, konfiguracji aktualizacji i instrukcjach. Zbuduj pakiet i przetestuj go lokalnie. Podpisz manifest za pomocą certyfikatu zgodnego z odciskiem zaszytym w poprzednim wydaniu. Wydanie 0.1.1 pobiera aktualizacje przez HTTPS z GitHub Gist. Wydawca znajdzie adres w pliku `bin/updates/Release.json` gotowej wtyczki. Najpierw udostępnij EXE o unikatowej nazwie dla tej wersji, następnie manifest. Sprawdź anonimowe pobranie obu plików oraz ich SHA-256. Dołącz dokładnie te same pliki do wydania GitHub. Odnów manifest przed upływem jego ważności, także jeśli wersja programu pozostaje bez zmian.
+Zmień wersję w Cargo.toml, Cargo.lock, Info.lua, konfiguracji aktualizacji i instrukcjach. Zbuduj pakiet i przetestuj go lokalnie. Podpisz manifest za pomocą certyfikatu zgodnego z odciskiem zaszytym w poprzednim wydaniu. Wydanie 0.1.2 pobiera aktualizacje przez HTTPS z GitHub Gist. Wydawca znajdzie adres w pliku `bin/updates/Release.json` gotowej wtyczki. Najpierw udostępnij EXE o unikatowej nazwie dla tej wersji, następnie manifest. Sprawdź anonimowe pobranie obu plików oraz ich SHA-256. Dołącz dokładnie te same pliki do wydania GitHub. Odnów manifest przed upływem jego ważności, także jeśli wersja programu pozostaje bez zmian.

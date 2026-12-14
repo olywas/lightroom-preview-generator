@@ -2,6 +2,12 @@
 
 [English](README.en.md)
 
+## Publiczne wydanie od 0.1.2
+
+W trybie `deliveryMode=download` z pustą listą `installerSignerSha256` skrypt budowania umieszcza w `bin/updates` pliki `Release.json` i `PreviewGeneratorUpdate.exe`. [Klient dla Windows](Native/PreviewGeneratorUpdate.cs) działa w .NET Framework 4.8 x64. Sprawdza podpis manifestu oraz zgodność instalatora i pobiera go po potwierdzeniu. Użytkownik zamyka Lightroom Classic i sam uruchamia pobrany plik. Do sprawdzania i pobierania nie potrzeba PowerShella.
+
+## Alternatywny wariant skryptowy
+
 Instalator dostarcza trzy pliki z [Client](Client) w katalogu `bin/updates`. Przy pustym kanale i pustych listach odcisków certyfikatów w `Release.json` obie akcje zwracają `UNCONFIGURED` bez połączenia i bez tworzenia katalogu aktualizacji.
 
 ## Wywołanie z workera

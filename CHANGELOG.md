@@ -1,5 +1,12 @@
 # Historia zmian
 
+## 0.1.2 · Wydanie testowe
+
+- Aktualizacje w publicznej wersji działają bez uruchamiania skryptów PowerShell. Moduł nadal sprawdza podpis wykazu, wersję, rozmiar i skrót instalatora.
+- Instalator odróżnia Lightroom Classic od pracującego generatora. Po zamknięciu programu można ponowić sprawdzenie lub anulować instalację.
+- Instalacja przez EXE dodaje wpis w aplikacjach Windows. Odinstalowanie zachowuje zmienione pliki i kopie poprzednich wersji.
+- Raport rozróżnia m.in. brak plików, błąd startu i przekroczenie czasu. Jeśli moduł nie nadał identyfikatora zdarzenia, raport używa identyfikatora zlecenia.
+
 ## 0.1.1 · Wydanie testowe
 
 - Wtyczka i instalator noszą nazwę Preview Generator.

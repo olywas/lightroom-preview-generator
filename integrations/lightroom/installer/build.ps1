@@ -38,8 +38,16 @@ $setupName = "PreviewGenerator-Setup-$version-x64.exe"
 New-Item -ItemType Directory -Force -Path "$bin/updates",$release | Out-Null
 Get-ChildItem -LiteralPath $plugin -File | Where-Object Extension -In '.lua','.txt' | Copy-Item -Destination $stage
 Copy-Item -LiteralPath $ChannelConfig -Destination "$bin/updates/Release.json"
-foreach ($client in 'Update.ps1','UpdateCore.psm1') {
-    Copy-Item -LiteralPath "$app/updates/Client/$client" -Destination "$bin/updates"
+# Public HTTPS builds do not need a script host on the photographer's PC.
+if ($update.deliveryMode -ceq 'download' -and !$update.installerSignerSha256.Count) {
+    $source = Join-Path $app 'updates\Native\PreviewGeneratorUpdate.cs'
+    $target = Join-Path $bin 'updates\PreviewGeneratorUpdate.exe'
+    & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:exe /platform:x64 /optimize+ /warnaserror+ /codepage:65001 /reference:System.Security.dll /reference:System.Web.Extensions.dll "/out:$target" $source
+    if ($LASTEXITCODE -or !(Test-Path -LiteralPath $target)) { throw 'Updater compilation failed' }
+} else {
+    foreach ($client in 'Update.ps1','UpdateCore.psm1') {
+        Copy-Item -LiteralPath "$app/updates/Client/$client" -Destination "$bin/updates"
+    }
 }
 [IO.File]::WriteAllText("$stage/PreviewGenerator.owner",'com.previewgenerator.lightroom/1',[Text.UTF8Encoding]::new($false))
 $ownerHash=(Get-FileHash -LiteralPath "$stage/PreviewGenerator.owner").Hash
@@ -71,28 +79,32 @@ foreach ($pkg in ($metadata.packages | Sort-Object name,version)) {
     foreach ($file in (Get-ChildItem -LiteralPath $dir -File | Where-Object Name -Match '^(LICEN[CS]E|COPYING|NOTICE)')) {
         [void]$licenses.AppendLine([IO.File]::ReadAllText($file.FullName))
     }
-    if ($pkg.name -eq 'libwebp-sys') {
-        foreach ($file in (Get-ChildItem -LiteralPath $dir -Recurse -File | Where-Object Name -In 'COPYING','PATENTS')) {
-            [void]$licenses.AppendLine([IO.File]::ReadAllText($file.FullName))
-        }
-    }
 }
 [IO.File]::WriteAllText("$stage/LICENSES.txt",$licenses.ToString())
 $inc = Join-Path $work 'payload.nsh'
 $include = [Collections.Generic.List[string]]::new()
 $include.Add('!macro InstallPayload')
+$removal = [Collections.Generic.List[string]]::new()
+$removal.Add('!macro RemovePayload')
 foreach ($f in (Get-ChildItem -LiteralPath $stage -Recurse -File | Sort-Object FullName)) {
     $sub = $f.DirectoryName.Substring($stage.Length)
     $name = $f.FullName.Substring($stage.Length+1)
     if ($f.FullName.Contains('$')) {throw 'Build path contains a dollar character'}
     $include.Add(('SetOutPath "$Stage{0}"' -f $sub))
     $include.Add(('File "{0}"' -f $f.FullName))
-    $include.Add(('!insertmacro verifyFile "{0}" "{1}"' -f $name,(Get-FileHash -LiteralPath $f.FullName).Hash))
+    $sha = (Get-FileHash -LiteralPath $f.FullName).Hash
+    $include.Add(('!insertmacro verifyFile "{0}" "{1}"' -f $name,$sha))
+    $removal.Add(('!insertmacro removeFile "{0}" "{1}"' -f $name,$sha))
 }
 $include.Add('!macroend')
+foreach ($dir in (Get-ChildItem -LiteralPath $stage -Recurse -Directory | Sort-Object FullName -Descending)) {
+    $removal.Add(('!insertmacro removeDirectory "{0}"' -f $dir.FullName.Substring($stage.Length+1)))
+}
+$removal.Add('!macroend')
+$include.AddRange($removal)
 [IO.File]::WriteAllLines($inc,$include,[Text.UTF8Encoding]::new($true))
 $out=Join-Path $work $setupName
-& "$env:NSISDIR/makensis.exe" /V2 /INPUTCHARSET UTF8 "/DSETUP_PATH=$out" "/DPAYLOAD_INCLUDE=$inc" "/DAPP_ICON=$generator/assets/generator.ico" "/DVERSION=$version" "/DOWNER_HASH=$ownerHash" "$PSScriptRoot/PreviewGenerator.nsi"
+& "$env:NSISDIR/makensis.exe" /V2 /WX /INPUTCHARSET UTF8 "/DSETUP_PATH=$out" "/DPAYLOAD_INCLUDE=$inc" "/DAPP_ICON=$generator/assets/generator.ico" "/DVERSION=$version" "/DOWNER_HASH=$ownerHash" "$PSScriptRoot/PreviewGenerator.nsi"
 if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $out)) {throw 'NSIS failed'}
 $info=[Diagnostics.FileVersionInfo]::GetVersionInfo($out)
 if ($info.ProductName -cne 'Preview Generator' -or $info.ProductVersion -cne $version -or $info.FileVersion -cne "$version.0") {throw 'Invalid Windows release information'}

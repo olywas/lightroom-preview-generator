@@ -90,3 +90,49 @@ fn round_trip_including_separate_destination() {
     assert!(result[2].contains("Zastąpiono selekcję"));
     assert!(result[2].contains("Utworzono: 1"));
 }
+
+#[test]
+fn missing_update_program_reports_component_without_exposing_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("PreviewGeneratorWorker.exe");
+    fs::copy(env!("CARGO_BIN_EXE_PreviewGeneratorWorker"), &exe).unwrap();
+    let updates = dir.path().join("updates");
+    fs::create_dir(&updates).unwrap();
+    fs::write(
+        updates.join("Release.json"),
+        json!({
+            "installedVersion": "0.1.2",
+            "feedUrl": "https://example.invalid/latest.p7m",
+            "deliveryMode": "download",
+            "manifestSignerSha256": ["b".repeat(64)],
+            "installerSignerSha256": []
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let prefix = dir.path().join(format!("preview-{ID}"));
+    fs::write(
+        prefix.with_extension("json"),
+        r#"{"mode":"check","version":1,"lang":"en"}"#,
+    )
+    .unwrap();
+    let status = Command::new(exe)
+        .env("TEMP", dir.path())
+        .env("TMP", dir.path())
+        .env("LOCALAPPDATA", dir.path())
+        .env("PSExecutionPolicyPreference", "Restricted")
+        .args(["--job", ID])
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(1));
+    let reply = fs::read_to_string(prefix.with_extension("result")).unwrap();
+    let lines: Vec<_> = reply.lines().collect();
+    assert_eq!(lines[1], "LR_UPDATE_COMPONENT_MISSING");
+    assert!(lines[2].contains(ID));
+    let report = fs::read_to_string(lines[4]).unwrap();
+    let details: Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(details["event_id"], ID);
+    assert_eq!(details["code"], lines[1]);
+    assert!(!report.contains("example.invalid"));
+    assert!(!report.contains("Users"));
+}

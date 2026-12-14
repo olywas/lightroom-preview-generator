@@ -6,15 +6,14 @@ mod codec;
 #[allow(dead_code)]
 #[path = "../../../kadrproof/src/engine.rs"]
 mod engine;
+mod updater;
 
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::os::windows::process::CommandExt;
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::process::Command;
 use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -105,9 +104,29 @@ fn error(code: &str, en: bool) -> Reply {
             "Spis zestawu jest uszkodzony. Zachowaj poprzedni folder i wygeneruj podglądy w nowym, pustym miejscu.",
             "The manifest is damaged. Keep the existing folder and generate previews in a new empty destination.",
         ),
-        "LR_UPDATE_CLIENT" => (
-            "Nie można uruchomić modułu aktualizacji. Sprawdź instalację i dostępność Windows PowerShell.",
-            "Cannot run the updater. Check your installation and Windows PowerShell availability.",
+        "LR_UPDATE_CONFIG" => (
+            "Brakuje ustawień aktualizacji lub są uszkodzone. Zainstaluj ponownie wtyczkę z wydania na GitHubie.",
+            "Update settings are missing or damaged. Reinstall the plug-in from its GitHub release.",
+        ),
+        "LR_UPDATE_COMPONENT_MISSING" => (
+            "Brakuje plików aktualizatora. Zamknij Lightroom i zainstaluj pełną wersję z GitHuba.",
+            "Update files are missing. Close Lightroom and reinstall the full release from GitHub.",
+        ),
+        "LR_UPDATE_START" => (
+            "Windows nie uruchomił aktualizatora. Pobierz instalator z GitHuba. Pozostaw zabezpieczenia włączone.",
+            "Windows could not start the updater. Download the installer from GitHub and leave security settings enabled.",
+        ),
+        "LR_UPDATE_TIMEOUT" => (
+            "Aktualizator nie odpowiedział na czas. Sprawdź połączenie z internetem i ponów próbę.",
+            "The updater timed out. Check your internet connection and try again.",
+        ),
+        "LR_UPDATE_EXIT" => (
+            "Moduł aktualizacji zakończył pracę z błędem. Pobierz pełny pakiet z GitHuba i ponów instalację.",
+            "The updater exited with an error. Download the full package from GitHub and reinstall.",
+        ),
+        "LR_UPDATE_RESPONSE" => (
+            "Nie można odczytać odpowiedzi aktualizatora. Sprawdź instalację i pobierz wydanie z GitHuba.",
+            "The updater returned an unreadable response. Check your installation and download the release from GitHub.",
         ),
         "LR_WORKER_PANIC" => (
             "Przetwarzanie przerwane. Sprawdź spójność plików i ponów.",
@@ -165,57 +184,6 @@ fn channel_disabled(config: &serde_json::Value) -> bool {
             })
 }
 
-fn update(j: &Job) -> Option<Reply> {
-    let script = std::env::current_exe()
-        .ok()?
-        .parent()?
-        .join("updates/Update.ps1");
-    let config: serde_json::Value =
-        serde_json::from_slice(&fs::read(script.with_file_name("Release.json")).ok()?).ok()?;
-    if channel_disabled(&config) {
-        return Some(Reply{status:"UNCONFIGURED".into(),code:"LR_UPDATE_UNCONFIGURED".into(),
-            message:if j.lang=="en"{"This build has no update channel. Use the latest installer from the publisher."}else{"Ta wersja nie ma podłączonego kanału aktualizacji. Użyj nowszego instalatora od wydawcy."}.into(),
-            id:None,release:None,output:None,report:None});
-    }
-    // Use the system directory rather than the working directory or a PATH entry.
-    let mut system = [0u16; 512];
-    let len = unsafe {
-        windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(system.as_mut_ptr(), 512)
-    } as usize;
-    if len == 0 || len >= system.len() {
-        return None;
-    }
-    let shell = PathBuf::from(String::from_utf16(&system[..len]).ok()?)
-        .join("WindowsPowerShell/v1.0/powershell.exe");
-    let mut cmd = Command::new(shell);
-    cmd.creation_flags(0x08000000)
-        .args(["-NoProfile", "-NonInteractive", "-File"])
-        .arg(&script)
-        .args(["-Mode", &j.mode, "-Lang", &j.lang])
-        .current_dir(script.parent()?);
-    if let Some(release) = &j.release {
-        cmd.args(["-Release", release]);
-    }
-    let out = cmd.output().ok()?;
-    if !out.status.success() || out.stdout.len() > 16384 {
-        return None;
-    }
-    let reply: Reply = serde_json::from_slice(&out.stdout).ok()?;
-    if !reply.code.starts_with("LR_UPDATE_")
-        || !reply
-            .code
-            .bytes()
-            .all(|c| c.is_ascii_uppercase() || c == b'_' || c.is_ascii_digit())
-        || !matches!(
-            reply.status.as_str(),
-            "OK" | "CURRENT" | "UNCONFIGURED" | "UPDATE" | "ERROR"
-        )
-        || (reply.status == "UPDATE" && !reply.release.as_deref().is_some_and(valid_hash))
-    {
-        return None;
-    }
-    Some(reply)
-}
 fn run(j: &Job, progress: &Path) -> Reply {
     let en = j.lang == "en";
     if j.version != 1 || !matches!(j.lang.as_str(), "en" | "pl") {
@@ -229,7 +197,7 @@ fn run(j: &Job, progress: &Path) -> Reply {
             if j.mode == "check" && j.release.is_some() {
                 return error("LR_JOB_FORMAT", en);
             }
-            return update(j).unwrap_or_else(|| error("LR_UPDATE_CLIENT", en));
+            return updater::run(j);
         }
         "generate" | "ratings" | "replace" => {}
         _ => return error("LR_JOB_FORMAT", en),
@@ -392,7 +360,7 @@ fn report(id: &str, reply: &Reply, mode: &str) -> Option<PathBuf> {
         return None;
     }
     let path = dir.join(format!("job-{id}.json"));
-    let data = serde_json::json!({"component":"PreviewGeneratorWorker","version":env!("CARGO_PKG_VERSION"),"stage":mode,"job_id":id,"code":reply.code,"event_id":reply.id,"unix_time":SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs()});
+    let data = serde_json::json!({"component":"PreviewGeneratorWorker","version":env!("CARGO_PKG_VERSION"),"stage":mode,"job_id":id,"code":reply.code,"event_id":reply.id.as_deref().unwrap_or(id),"unix_time":SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs()});
     let mut file = File::create_new(&path).ok()?;
     file.write_all(data.to_string().as_bytes()).ok()?;
     // Only rotate generated job records. Never touch photos, reports in a session or unknown files.

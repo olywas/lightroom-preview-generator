@@ -2,6 +2,12 @@
 
 [Polski](README.md)
 
+## Public builds starting with 0.1.2
+
+For `deliveryMode=download` with an empty `installerSignerSha256` list, the build packages `Release.json` and `PreviewGeneratorUpdate.exe` under `bin/updates`. The [Windows client](Native/PreviewGeneratorUpdate.cs) runs on .NET Framework 4.8 x64. It verifies the signed manifest and checks the installer downloaded after confirmation. The user closes Lightroom Classic and runs the installer manually. Checking and downloading updates requires no PowerShell scripts.
+
+## Alternative script client
+
 Install the three files from [Client](Client) under `bin/updates`. With an empty channel and empty certificate pin lists in `Release.json`, both commands return `UNCONFIGURED` offline and create no update directory.
 
 ## Worker integration
