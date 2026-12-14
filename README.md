@@ -6,10 +6,11 @@
 Windows x64 &nbsp;·&nbsp; Lightroom Classic 15 &nbsp;·&nbsp; Polski / English</p>
 
 <p align="center">
+  <a href="https://github.com/olywas/lightroom-preview-generator/releases/download/v0.1.1/PreviewGenerator-Setup-0.1.1-x64.exe"><strong>Pobierz 0.1.1 dla Windows</strong></a> &nbsp;·&nbsp;
   <a href="integrations/lightroom/README.md">Instalacja i obsługa</a> &nbsp;·&nbsp;
   <a href="integrations/lightroom/README.en.md">English guide</a> &nbsp;·&nbsp;
   <a href="CHANGELOG.md">Co nowego</a> &nbsp;·&nbsp;
-  <a href="https://github.com/olywas/lightroom-preview-generator/releases">Pobierz wydanie dla Windows</a>
+  <a href="https://github.com/olywas/lightroom-preview-generator/releases">Wszystkie wydania</a>
 </p>
 
 ---
@@ -18,9 +19,9 @@ Zaznacz najlepsze kadry w Lightroomie. Wtyczka odczyta folder sesji i przygotuje
 
 ## Pierwsze uruchomienie
 
-1. W Lightroom Classic wybierz **File → Plug-in Manager → Add** i wskaż kompletny folder `PreviewGenerator.lrplugin` z wydania dla Windows. Możesz też użyć instalatora EXE.
+1. Zamknij Lightroom Classic i uruchom **instalator EXE**. Jeśli masz już zbudowany folder `PreviewGenerator.lrplugin`, możesz go zamiast tego dodać w **Plik → Menedżer wtyczek → Dodaj**.
 2. W Bibliotece zaznacz oryginały z jednego folderu. Po selekcji AI zaznacz wszystkie zaakceptowane kadry.
-3. Uruchom **Library → Plug-in Extras → Preview Generator – Generate previews**. Sprawdź liczbę zdjęć i kliknij **Wykonaj**.
+3. Uruchom **Biblioteka → Dodatki do wtyczki → Preview Generator – Generuj podglądy**. Sprawdź liczbę zdjęć i kliknij **Wykonaj**.
 
 > **Wersja próbna 0.1.1** · Zacznij od kopii kilku zdjęć. Weryfikacja w aplikacji Lightroom Classic pozostaje otwarta. Archiwum źródeł GitHuba nie zawiera skompilowanego generatora.
 
@@ -41,6 +42,15 @@ Nowe zestawy powstają w ukrytym podfolderze `.previews-local`. Możesz wskazać
 - **Manifest** · przypisuje oryginały do podglądów i pozwala sprawdzić, które pliki można wykorzystać ponownie.
 
 Generowanie działa lokalnie i nie wymaga logowania. Wtyczka nie publikuje galerii ani zdjęć. W wydaniu 0.1.1 polecenie **Sprawdź aktualizacje** po potwierdzeniu pobiera instalator. Wtyczka sprawdza podpis manifestu i skrót pliku. Zamknij Lightroom i uruchom EXE samodzielnie. Instalator testowy nie ma podpisu Authenticode.
+
+## Sprawdzone w wersji 0.1.1
+
+| Próba | Wynik |
+| --- | --- |
+| Generowanie podglądów z próbek RAW, w tym CR3 | Odczytano osadzony JPEG i dane matrycy. |
+| Uszkodzony plik w sesji | Po naprawie powstał tylko brakujący podgląd. |
+| Oryginały na dysku sieciowym | Podglądy i oceny zapisano w osobnym folderze lokalnym. |
+| Aktualizacja z GitHuba | Symulacja starszej wersji pobrała zgodny instalator z podpisanego wykazu. |
 
 ## Dla programistów
 

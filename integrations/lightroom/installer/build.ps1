@@ -16,8 +16,20 @@ $lua = Get-Content -LiteralPath "$plugin/Info.lua" -Encoding utf8 -Raw
 if (!$ChannelConfig) { $ChannelConfig = "$app/updates/Client/Release.json" }
 $update = Get-Content -LiteralPath $ChannelConfig -Raw | ConvertFrom-Json
 if (!$lua.Contains("major = $($ver[0]), minor = $($ver[1]), revision = $($ver[2]),") -or $update.installedVersion -ne $version) {throw 'Version mismatch between Lua, Rust and updater'}
-& cargo build --manifest-path $manifest --release --locked
-if ($LASTEXITCODE) {throw 'Rust build failed'}
+# Keep local workspace and Cargo registry paths out of panic messages.
+$previousFlags = $env:CARGO_ENCODED_RUSTFLAGS
+try {
+    $flags = @()
+    if ($previousFlags) { $flags += $previousFlags.Split([char]31) }
+    elseif ($env:RUSTFLAGS) { $flags += $env:RUSTFLAGS -split '\s+' }
+    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $HOME '.cargo' }
+    $flags += "--remap-path-prefix=$projectRoot=project", "--remap-path-prefix=$cargoHome=cargo"
+    $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]31
+    & cargo build --manifest-path $manifest --release --locked
+    if ($LASTEXITCODE) {throw 'Rust build failed'}
+} finally {
+    $env:CARGO_ENCODED_RUSTFLAGS = $previousFlags
+}
 $work = Join-Path $projectRoot ('work/lr-dist-' + [guid]::NewGuid().ToString('N'))
 $stage = Join-Path $work 'PreviewGenerator.lrplugin'
 $bin = Join-Path $stage 'bin'
@@ -51,6 +63,11 @@ foreach ($pkg in ($metadata.packages | Sort-Object name,version)) {
     if (!$pkg.source) {continue}
     [void]$licenses.AppendLine("--- $($pkg.name) $($pkg.version) | $($pkg.license) ---")
     $dir=Split-Path $pkg.manifest_path
+    if ($pkg.name -eq 'libwebp-sys') {
+        foreach ($notice in 'COPYING','PATENTS','AUTHORS') {
+            [void]$licenses.AppendLine([IO.File]::ReadAllText("$dir/vendor/$notice"))
+        }
+    }
     foreach ($file in (Get-ChildItem -LiteralPath $dir -File | Where-Object Name -Match '^(LICEN[CS]E|COPYING|NOTICE)')) {
         [void]$licenses.AppendLine([IO.File]::ReadAllText($file.FullName))
     }

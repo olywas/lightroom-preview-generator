@@ -14,7 +14,7 @@ npm test
 $manifest = 'integrations/lightroom/worker/Cargo.toml'
 cargo test --locked --release --manifest-path $manifest
 cargo clippy --locked --release --manifest-path $manifest --bin PreviewGeneratorWorker -- -D warnings
-powershell.exe -NoProfile -NonInteractive -File integrations/lightroom/updates/tests/Test-Update.ps1 -FixturePowerShell (Get-Command pwsh).Source
+& "$env:SystemRoot/System32/WindowsPowerShell/v1.0/powershell.exe" -NoProfile -NonInteractive -File integrations/lightroom/updates/tests/Test-Update.ps1 -FixturePowerShell (Get-Command pwsh).Source
 ```
 
 Testy Lua korzystają z symulatora SDK. Testy Rust używają syntetycznych zdjęć w `tests/fixtures`. Próby wymagające zewnętrznych RAW-ów lub udziału sieciowego są domyślnie pomijane. Do odbioru wydania w Lightroomie użyj katalogu próbnego i kopii zdjęć.
@@ -37,6 +37,8 @@ python integrations/lightroom/tests/installed.py output/lightroom-preview-genera
 ```
 
 Test tworzy izolowany katalog roboczy. Sprawdza ponowną instalację, ochronę obcych folderów, obsługę błędu i wznowienie. Aby zweryfikować aktualne wydanie po opublikowaniu podpisanego manifestu, ustaw także `$env:PREVIEW_TEST_LIVE = '1'`. Test oczekuje wówczas odpowiedzi `CURRENT` po polsku i angielsku.
+
+Dodatkowa próba z ustawieniem `$env:PREVIEW_TEST_DOWNLOAD = '1'` symuluje starszą wersję w kopii testowej. Pobiera instalator do folderu aktualizacji bieżącego użytkownika i sprawdza jego skrót oraz oznaczenie źródła internetowego Windows. Przed próbą sprawdź, czy w folderze pobrań aktualizatora nie ma już tego pliku. Plik pozostaje na dysku.
 
 ## Kolejne wydanie
 

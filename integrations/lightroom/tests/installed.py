@@ -38,7 +38,7 @@ def job(**data):
     assert not path.with_suffix('.progress').exists()
     reply = path.with_suffix('.result').read_text('utf-8').split('\n')
     assert result.returncode == (1 if reply[0] == 'ERROR' else 0), reply
-    assert len(reply) == 6 and reply[-1] == '', reply
+    assert len(reply) == (7 if reply[0]=='UPDATE' else 6) and reply[-1] == '', reply
     print(data['mode'], *reply[:3])
     return reply, path
 
@@ -75,6 +75,22 @@ with tempfile.TemporaryDirectory(dir=root / 'work',prefix='lr-setup-') as scratc
         for lang in ('pl','en'):
             reply,_=job(mode='check', lang=lang)
             assert reply[0]=='CURRENT', reply
+    if os.getenv('PREVIEW_TEST_DOWNLOAD') == '1':
+        # Only simulate an old version in the isolated copy. The real updater
+        # writes the verified EXE to its normal download directory on Windows.
+        old = json.loads(bundled)
+        assert old.get('deliveryMode') == 'download'
+        old['installedVersion'] = '0.1.0'
+        config.write_text(json.dumps(old), 'utf-8')
+        update,_ = job(mode='check')
+        assert update[0] == 'UPDATE' and len(update[5]) == 64, update
+        downloaded,_ = job(mode='install', release=update[5])
+        assert downloaded[:2] == ['OK','LR_UPDATE_DOWNLOADED'], downloaded
+        path = Path(downloaded[3])/package.name
+        assert path.is_absolute() and checksum(path) == checksum(package)
+        with open(str(path) + ':Zone.Identifier', encoding='ascii') as mark:
+            assert 'ZoneId=3' in mark.read().splitlines()
+        print('PASS: live signed update, matching EXE and Windows ZoneId=3')
     shutil.copyfile(root/'integrations/lightroom/updates/Client/Release.json',config)
     for lang in ('pl','en'):
         reply,_=job(mode='check', lang=lang)
