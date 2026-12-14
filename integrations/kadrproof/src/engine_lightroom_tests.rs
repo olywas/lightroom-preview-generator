@@ -1,0 +1,561 @@
+use super::*;
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        let project = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .find(|path| path.join("tests/fixtures/gradient-landscape.jpg").is_file())
+            .unwrap();
+        let work = project.join("work");
+        fs::create_dir_all(&work).unwrap();
+        let fixture = work.join(format!("lightroom-engine-test-{}", incident_id()));
+        fs::create_dir(&fixture).unwrap();
+        Self(fixture)
+    }
+
+    fn folder(&self, name: &str) -> PathBuf {
+        let path = self.0.join(name);
+        fs::create_dir(&path).unwrap();
+        path
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn jpeg(folder: &Path, name: &str, red: u8) -> PathBuf {
+    let path = folder.join(name);
+    let pixels = image::RgbImage::from_pixel(32, 24, image::Rgb([red, 120, 85]));
+    image::codecs::jpeg::JpegEncoder::new(File::create(&path).unwrap())
+        .encode(pixels.as_raw(), 32, 24, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    path
+}
+
+fn apply(
+    source: &Path,
+    output: Option<&Path>,
+    mode: &str,
+    ratings: &[(&str, u8)],
+) -> Result<Summary, String> {
+    let ratings: Vec<_> = ratings
+        .iter()
+        .map(|&(name, rating)| (name, rating, true))
+        .collect();
+    apply_with_ratings(source, output, mode, &ratings)
+}
+
+fn apply_with_ratings(
+    source: &Path,
+    output: Option<&Path>,
+    mode: &str,
+    ratings: &[(&str, u8, bool)],
+) -> Result<Summary, String> {
+    let ratings = ratings
+        .iter()
+        .map(|&(name, rating, selected)| (name.into(), (rating, selected)))
+        .collect();
+    lightroom(
+        source,
+        output,
+        80,
+        &ratings,
+        mode,
+        &AtomicBool::new(false),
+        |_| {},
+    )
+}
+
+fn notes(output: &Path) -> PathBuf {
+    output.join("lightroom-selection.json")
+}
+
+fn contents(output: &Path) -> serde_json::Value {
+    serde_json::from_slice(&fs::read(notes(output)).unwrap()).unwrap()
+}
+
+#[test]
+fn generates_external_webp_for_every_source_without_writing_to_source() {
+    let fixture = Fixture::new();
+    let source = fixture.folder("oryginały");
+    let target = fixture.folder("wynik");
+    let chosen = jpeg(&source, "Łąka.JPG", 251);
+    jpeg(&source, "poza katalogiem.jpg", 125);
+    fs::write(source.join("Łąka.xmp"), b"existing xmp").unwrap();
+    let old_data = fs::read(&chosen).unwrap();
+
+    let icacls = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/icacls.exe");
+    let source_acl = |option, rule| {
+        let result = std::process::Command::new(&icacls)
+            .arg(&source)
+            .args([option, rule])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+    };
+    source_acl("/deny", "*S-1-1-0:(WD,AD,DC)");
+    let denied_on_source = fs::create_dir(source.join("probe")).is_err();
+    let summary = apply(&source, Some(&target), "generate", &[("Łąka.JPG", 0)]);
+    source_acl("/remove:d", "*S-1-1-0");
+    assert!(denied_on_source);
+    let summary = summary.unwrap();
+    assert_eq!(
+        (summary.total, summary.generated, summary.failed),
+        (2, 2, 0)
+    );
+    assert_eq!(
+        summary.output_dir,
+        storage::absolute(&target).unwrap().join(OUTPUT_DIRECTORY)
+    );
+    assert_eq!(fs::read(chosen).unwrap(), old_data);
+    assert_eq!(fs::read(source.join("Łąka.xmp")).unwrap(), b"existing xmp");
+    assert_eq!(fs::read_dir(source).unwrap().count(), 3);
+
+    let selection = contents(&summary.output_dir);
+    assert_eq!(selection["schema"], "lightroom-preview-generator-selection");
+    assert_eq!(selection["version"], 1);
+    assert_eq!(
+        selection["files"],
+        serde_json::json!({
+            "Łąka.JPG": {"selected": true, "rating": 0},
+            "poza katalogiem.jpg": {"selected": false, "rating": null},
+        })
+    );
+    let manifest = fs::read(
+        summary
+            .output_dir
+            .join(selection["manifest"].as_str().unwrap()),
+    )
+    .unwrap();
+    assert_eq!(selection["manifest_sha256"], digest(&manifest));
+    let manifest: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+    assert_eq!(manifest["files"].as_object().unwrap().len(), 2);
+    for file in manifest["files"].as_object().unwrap().values() {
+        let webp = fs::read(summary.output_dir.join(file["preview"].as_str().unwrap())).unwrap();
+        assert_eq!(file["sha256"], digest(&webp));
+    }
+}
+
+#[test]
+fn ratings_preserve_partial_data_even_when_original_data_cannot_be_opened() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+
+    let fixture = Fixture::new();
+    let source = fixture.folder("source");
+    let photo = jpeg(&source, "old.jpg", 120);
+    jpeg(&source, "recent.jpg", 50);
+    jpeg(&source, "other.jpg", 135);
+    let output = apply(
+        &source,
+        None,
+        "generate",
+        &[("old.jpg", 3), ("other.jpg", 1)],
+    )
+    .unwrap()
+    .output_dir;
+    let selection = contents(&output);
+    let manifest = output.join(selection["manifest"].as_str().unwrap());
+    let mut before = BTreeMap::new();
+    for entry in fs::read_dir(&output).unwrap().flatten() {
+        let path = entry.path();
+        if path.extension().is_some_and(|ext| ext == "webp") || path == manifest {
+            let modified = fs::metadata(&path).unwrap().modified().unwrap();
+            before.insert(path.clone(), (modified, fs::read(path).unwrap()));
+        }
+    }
+    let _metadata_only = File::options()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(0)
+        .open(photo)
+        .unwrap();
+
+    let result = apply(
+        &source,
+        None,
+        "ratings",
+        &[("recent.jpg", 5), ("other.jpg", 0)],
+    )
+    .unwrap();
+    assert_eq!((result.generated, result.skipped, result.failed), (0, 3, 0));
+    assert_eq!(
+        contents(&output)["files"],
+        serde_json::json!({
+            "old.jpg": {"selected": true, "rating": 3},
+            "recent.jpg": {"selected": false, "rating": 5},
+            "other.jpg": {"selected": true, "rating": 0},
+        })
+    );
+    for (path, (modified, bytes)) in before {
+        assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn generating_preserves_selection_until_explicit_replacement() {
+    let fixture = Fixture::new();
+    let source = fixture.folder("source");
+    jpeg(&source, "old.jpg", 120);
+    let output = apply(&source, None, "generate", &[("old.jpg", 3)])
+        .unwrap()
+        .output_dir;
+    jpeg(&source, "new.jpg", 135);
+
+    let result = apply(&source, None, "generate", &[("new.jpg", 5)]).unwrap();
+    assert_eq!((result.generated, result.skipped), (1, 1));
+    assert_eq!(
+        contents(&output)["files"],
+        serde_json::json!({
+            "old.jpg": {"selected": true, "rating": 3},
+            "new.jpg": {"selected": false, "rating": 5},
+        })
+    );
+    apply(&source, None, "replace", &[("new.jpg", 0)]).unwrap();
+    assert_eq!(
+        contents(&output)["files"],
+        serde_json::json!({
+            "old.jpg": {"selected": false, "rating": 3},
+            "new.jpg": {"selected": true, "rating": 0},
+        })
+    );
+}
+
+#[test]
+fn a_replacement_original_does_not_inherit_the_previous_photos_annotations() {
+    let fixture = Fixture::new();
+    let source = fixture.folder("source");
+    let displaced = fixture.folder("displaced");
+    let first = jpeg(&source, "a.jpg", 65);
+    jpeg(&source, "b.jpg", 125);
+    let output = apply(&source, None, "generate", &[("a.jpg", 5)])
+        .unwrap()
+        .output_dir;
+
+    fs::rename(first, displaced.join("a.jpg")).unwrap();
+    jpeg(&source, "a.jpg", 250);
+    let result = apply(&source, None, "generate", &[("b.jpg", 3)]).unwrap();
+    assert_eq!((result.generated, result.skipped), (1, 1));
+    assert_eq!(
+        contents(&output)["files"],
+        serde_json::json!({
+            "a.jpg": {"selected": false, "rating": null},
+            "b.jpg": {"selected": false, "rating": 3},
+        })
+    );
+}
+
+#[test]
+fn a_damaged_bound_manifest_requires_a_new_destination() {
+    let fixture = Fixture::new();
+    let source = fixture.folder("source");
+    jpeg(&source, "photo.jpg", 100);
+    let output = apply(&source, None, "generate", &[("photo.jpg", 4)])
+        .unwrap()
+        .output_dir;
+    let manifest = output.join(contents(&output)["manifest"].as_str().unwrap());
+    let previous = fs::read(notes(&output)).unwrap();
+
+    fs::write(&manifest, b"{").unwrap();
+    let error = apply(&source, None, "generate", &[("photo.jpg", 1)]).unwrap_err();
+    assert!(error.contains("LR_SELECTION_DAMAGED"), "{error}");
+    assert_eq!(fs::read(notes(&output)).unwrap(), previous);
+    assert_eq!(fs::read(&manifest).unwrap(), b"{");
+    assert!(!output.join(manifest_name(2)).exists());
+}
+
+#[test]
+fn catalog_ratings_do_not_mark_photos_as_selected() {
+    let fixture = Fixture::new();
+    let source = fixture.folder("source");
+    jpeg(&source, "selected.jpg", 190);
+    jpeg(&source, "unselected.jpg", 78);
+    let output = apply_with_ratings(
+        &source,
+        None,
+        "generate",
+        &[("selected.jpg", 0, true), ("unselected.jpg", 4, false)],
+    )
+    .unwrap()
+    .output_dir;
+    assert_eq!(
+        contents(&output)["files"],
+        serde_json::json!({
+            "selected.jpg": {"selected": true, "rating": 0},
+            "unselected.jpg": {"selected": false, "rating": 4},
+        })
+    );
+
+    apply_with_ratings(
+        &source,
+        None,
+        "replace",
+        &[("selected.jpg", 3, false), ("unselected.jpg", 5, true)],
+    )
+    .unwrap();
+    assert_eq!(
+        contents(&output)["files"],
+        serde_json::json!({
+            "selected.jpg": {"selected": false, "rating": 3},
+            "unselected.jpg": {"selected": true, "rating": 5},
+        })
+    );
+}
+
+#[test]
+fn a_catalog_with_ratings_still_requires_an_explicit_selection() {
+    let fixture = Fixture::new();
+    let source = fixture.folder("source");
+    jpeg(&source, "photo.jpg", 180);
+
+    let error =
+        apply_with_ratings(&source, None, "generate", &[("photo.jpg", 5, false)]).unwrap_err();
+    assert!(error.contains("LR_SELECTION_EMPTY"), "{error}");
+    assert!(!source.join(OUTPUT_DIRECTORY).exists());
+}
+
+#[test]
+fn invalid_selection_cannot_create_output_or_erase_existing_notes() {
+    let fixture = Fixture::new();
+    let source = fixture.folder("source");
+    jpeg(&source, "real.jpg", 210);
+    let invalid: &[&[(&str, u8)]] = &[
+        &[],
+        &[("not-here.jpg", 3)],
+        &[("real.jpg", 6)],
+        &[("REAL.JPG", 1)],
+        &[("../real.jpg", 1)],
+    ];
+    for ratings in invalid {
+        assert!(apply(&source, None, "generate", ratings).is_err());
+        assert!(!source.join(OUTPUT_DIRECTORY).exists());
+    }
+    let output = apply(&source, None, "generate", &[("real.jpg", 0)])
+        .unwrap()
+        .output_dir;
+    let previous = fs::read(notes(&output)).unwrap();
+    for ratings in invalid {
+        assert!(apply(&source, None, "ratings", ratings).is_err());
+        assert!(apply(&source, None, "replace", ratings).is_err());
+        assert_eq!(fs::read(notes(&output)).unwrap(), previous);
+    }
+}
+
+#[test]
+fn rejects_stale_manifest_and_corrupt_webp_during_ratings_refresh() {
+    let fixture = Fixture::new();
+    let source = fixture.folder("source");
+    jpeg(&source, "old.jpg", 120);
+    let output = apply(&source, None, "generate", &[("old.jpg", 3)])
+        .unwrap()
+        .output_dir;
+    let previous = fs::read(notes(&output)).unwrap();
+    let new = jpeg(&source, "new.jpg", 90);
+    assert!(apply(&source, None, "ratings", &[("old.jpg", 1)]).is_err());
+    fs::remove_file(new).unwrap();
+    let manifest_path = output.join(contents(&output)["manifest"].as_str().unwrap());
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+    let webp = output.join(manifest["files"]["old.jpg"]["preview"].as_str().unwrap());
+    fs::write(webp, b"corrupt").unwrap();
+    assert!(apply(&source, None, "ratings", &[("old.jpg", 1)]).is_err());
+    assert_eq!(fs::read(notes(&output)).unwrap(), previous);
+}
+
+#[test]
+fn manifest_changed_during_ratings_refresh_keeps_the_old_notes() {
+    let fixture = Fixture::new();
+    let source = fixture.folder("source");
+    jpeg(&source, "photo.jpg", 120);
+    let output = apply(&source, None, "generate", &[("photo.jpg", 3)])
+        .unwrap()
+        .output_dir;
+    let previous = fs::read(notes(&output)).unwrap();
+    let path = output.join(manifest_name(1));
+    let mut bytes = fs::read(&path).unwrap();
+    bytes.push(b'\n');
+
+    let result = lightroom(
+        &source,
+        None,
+        80,
+        &[("photo.jpg".into(), (5, true))].into(),
+        "ratings",
+        &AtomicBool::new(false),
+        |_| fs::write(&path, &bytes).unwrap(),
+    );
+    assert!(result.unwrap_err().contains("LR_SELECTION_STALE"));
+    assert_eq!(fs::read(notes(&output)).unwrap(), previous);
+}
+
+#[test]
+fn failed_generation_does_not_replace_a_complete_set_or_change_selection() {
+    let fixture = Fixture::new();
+    let source = fixture.folder("source");
+    jpeg(&source, "old.jpg", 120);
+    let output = apply(&source, None, "generate", &[("old.jpg", 3)])
+        .unwrap()
+        .output_dir;
+    let previous = fs::read(notes(&output)).unwrap();
+    fs::write(source.join("broken.jpg"), b"corrupt").unwrap();
+    let result = apply(&source, None, "replace", &[("broken.jpg", 5)]).unwrap();
+    assert_eq!(result.failed_files, ["broken.jpg"]);
+    assert!(result.report_path.unwrap().is_file());
+    assert_eq!(fs::read(notes(&output)).unwrap(), previous);
+    assert!(!output.join("manifest-00000000000000000002.json").exists());
+}
+
+#[test]
+fn refuses_to_mix_different_sources_or_adopt_a_foreign_destination() {
+    let fixture = Fixture::new();
+    let first = fixture.folder("first");
+    let second = fixture.folder("second");
+    let target = fixture.folder("target");
+    for source in [&first, &second] {
+        jpeg(source, "photo.jpg", 120);
+    }
+    let output = target.join(OUTPUT_DIRECTORY);
+    fs::create_dir(&output).unwrap();
+    let foreign = output.join("existing.webp");
+    fs::write(&foreign, b"foreign").unwrap();
+    assert!(apply(&first, Some(&target), "generate", &[("photo.jpg", 0)]).is_err());
+    assert_eq!(fs::read(&foreign).unwrap(), b"foreign");
+    fs::remove_file(foreign).unwrap();
+
+    apply(&first, Some(&target), "generate", &[("photo.jpg", 0)]).unwrap();
+    let previous = fs::read(notes(&output)).unwrap();
+    assert!(apply(&second, Some(&target), "replace", &[("photo.jpg", 1)]).is_err());
+    assert_eq!(fs::read(notes(&output)).unwrap(), previous);
+    jpeg(&target, "original.jpg", 90);
+    assert!(run(&target, 80, &AtomicBool::new(false), |_| {}).is_err());
+}
+
+#[test]
+fn refuses_to_write_to_a_nested_or_nonexistent_destination_parent() {
+    let fixture = Fixture::new();
+    let source = fixture.folder("source");
+    jpeg(&source, "photo.jpg", 200);
+    let target = source.join("nested");
+    fs::create_dir(&target).unwrap();
+    for path in [&target, &fixture.0.join("absent")] {
+        assert!(apply(&source, Some(path), "generate", &[("photo.jpg", 0)]).is_err());
+        assert!(!path.join(OUTPUT_DIRECTORY).exists());
+    }
+}
+
+#[test]
+fn refuses_junctions_in_external_path_and_keeps_target_untouched() {
+    let fixture = Fixture::new();
+    let source = fixture.folder("source");
+    let target = fixture.folder("target");
+    let redirect = fixture.0.join("junction");
+    let link = std::process::Command::new("cmd.exe")
+        .args(["/C", "mklink", "/J"])
+        .arg(&redirect)
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(link.status.success(), "{link:?}");
+    jpeg(&source, "photo.jpg", 210);
+    assert!(apply(&source, Some(&redirect), "generate", &[("photo.jpg", 3)]).is_err());
+    assert_eq!(fs::read_dir(target).unwrap().count(), 0);
+}
+
+#[test]
+fn failed_replacement_of_notes_rolls_back_the_new_manifest_and_can_resume() {
+    let fixture = Fixture::new();
+    let source = fixture.folder("source");
+    jpeg(&source, "old.jpg", 120);
+    let output = apply(&source, None, "generate", &[("old.jpg", 3)])
+        .unwrap()
+        .output_dir;
+    let old_notes = fs::read(notes(&output)).unwrap();
+    jpeg(&source, "new.jpg", 135);
+    let mut read_handle = None;
+    let result = lightroom(
+        &source,
+        None,
+        80,
+        &[("new.jpg".into(), (5, true))].into(),
+        "replace",
+        &AtomicBool::new(false),
+        |progress| {
+            if progress.processed == progress.total {
+                read_handle = Some(storage::read_file(&notes(&output)).unwrap());
+            }
+        },
+    );
+    assert!(result.unwrap_err().contains("LR_SELECTION_WRITE"));
+    assert!(!output.join(manifest_name(2)).exists());
+    assert_eq!(fs::read(notes(&output)).unwrap(), old_notes);
+    drop(read_handle);
+    let resumed = apply(&source, None, "replace", &[("new.jpg", 5)]).unwrap();
+    assert_eq!((resumed.generated, resumed.skipped), (0, 2));
+    assert_eq!(contents(&output)["files"]["new.jpg"]["selected"], true);
+}
+
+#[test]
+fn a_second_process_cannot_change_annotations_while_the_session_is_locked() {
+    let fixture = Fixture::new();
+    let source = fixture.folder("source");
+    jpeg(&source, "photo.jpg", 120);
+    let output = apply(&source, None, "generate", &[("photo.jpg", 3)])
+        .unwrap()
+        .output_dir;
+    let previous = fs::read(notes(&output)).unwrap();
+    let directory = Directory::open(&output).unwrap();
+    let _lock = session_lock(&directory).unwrap();
+    let result = apply(&source, None, "ratings", &[("photo.jpg", 5)]);
+    assert!(result.unwrap_err().contains("KADR_SESSION_BUSY"));
+    assert_eq!(fs::read(notes(&output)).unwrap(), previous);
+}
+
+#[test]
+fn adds_annotations_to_an_existing_legacy_session_beside_its_manifest() {
+    let fixture = Fixture::new();
+    let source = fixture.folder("source");
+    jpeg(&source, "photo.jpg", 120);
+    let old = Directory::make(&source.join(PREVIOUS_OUTPUT_DIRECTORY)).unwrap();
+    {
+        let _lock = session_lock(&old).unwrap();
+        publish_json(
+            &old,
+            SESSION_FILENAME,
+            &Session {
+                schema: SESSION_SCHEMA.into(),
+                version: SESSION_VERSION,
+                initial_quality: 73,
+            },
+        )
+        .unwrap();
+    }
+    let original = run(&source, 80, &AtomicBool::new(false), |_| {}).unwrap();
+    let result = apply(&source, None, "generate", &[("photo.jpg", 3)]).unwrap();
+    assert_eq!(
+        (result.quality, result.generated, result.skipped),
+        (73, 0, 1)
+    );
+    assert_eq!(result.output_dir, original.output_dir);
+    assert_eq!(contents(&old.path)["files"]["photo.jpg"]["rating"], 3);
+    assert!(!source.join(OUTPUT_DIRECTORY).exists());
+}
+
+#[test]
+fn neutral_folder_for_fresh_sets_and_reuse_previous_sets() {
+    let fixture = Fixture::new();
+    let source = fixture.folder("originals");
+    jpeg(&source, "a.jpg", 5);
+    let initial = apply(&source, None, "generate", &[("a.jpg", 4)]).unwrap();
+    assert_eq!(initial.output_dir, source.join(".previews-local"));
+    let old = source.join(".hayfoto-previews-local");
+    fs::rename(&initial.output_dir, &old).unwrap();
+    let repeated = apply(&source, None, "generate", &[("a.jpg", 5)]).unwrap();
+    assert_eq!(repeated.output_dir, old);
+    assert_eq!(repeated.generated, 0);
+    assert!(!source.join(".previews-local").exists());
+}

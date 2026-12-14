@@ -1,0 +1,17 @@
+Preview Generator – składniki kodeka dostarczane z aplikacją
+
+LibRaw 0.22.3, Copyright (C) 2008-2025 LibRaw LLC.
+Oficjalny plik libraw.dll dla Windows x64 jest używany na warunkach CDDL 1.0.
+Treść licencji i informacje o prawach autorskich są w tym katalogu.
+Pełne źródła tej wersji, wraz z plikami budowania, są w LibRaw-0.22.3.zip.
+https://www.libraw.org/download
+https://www.libraw.org/data/LibRaw-0.22.3.zip
+https://github.com/LibRaw/LibRaw/tree/0.22.3
+Ten wariant LibRaw dla Windows nie dekoduje danych matrycy Sigma Foveon.
+Program odczytuje podglądy JPEG i RGB osadzone w X3F zgodnie z publiczną specyfikacją formatu.
+https://libopenraw.freedesktop.org/formats/x3f/x3f-raw-format.pdf
+
+Składniki Microsoft Visual C++ Redistributable x64.
+msvcp140.dll, vcruntime140.dll i vcruntime140_1.dll pochodzą z katalogu
+VC/Redist/MSVC Visual Studio 2022 i podlegają warunkom jego redystrybucji.
+https://learn.microsoft.com/visualstudio/releases/2022/redistribution

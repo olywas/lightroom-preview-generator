@@ -1,0 +1,2 @@
+"$$$/PreviewGenerator/Menu/Generate=Preview Generator – Generuj podglądy"
+"$$$/PreviewGenerator/Menu/Check=Preview Generator – Sprawdź aktualizacje"

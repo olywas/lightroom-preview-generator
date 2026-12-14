@@ -1,0 +1,14 @@
+.superpowers/
+work/
+tools/
+output/
+target/
+node_modules/
+*.log
+.env*
+*.pfx
+*.pem
+*.key
+*.CR3
+*.cr3
+*.xmp

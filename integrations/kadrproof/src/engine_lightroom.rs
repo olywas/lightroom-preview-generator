@@ -1,0 +1,693 @@
+use super::*;
+use std::collections::BTreeSet;
+
+const SELECTION_NAME: &str = "lightroom-selection.json";
+const SELECTION_SCHEMA: &str = "lightroom-preview-generator-selection";
+const OWNER_NAME: &str = ".lightroom-source.json";
+const OWNER_SCHEMA: &str = "lightroom-preview-generator-source";
+const VERSION: u8 = 1;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Mode {
+    Generate,
+    Ratings,
+    Replace,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Owner {
+    schema: String,
+    version: u8,
+    source_sha256: String,
+}
+
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Selection {
+    schema: String,
+    version: u8,
+    manifest: String,
+    manifest_sha256: String,
+    files: BTreeMap<String, Annotation>,
+}
+
+#[derive(Deserialize, Eq, PartialEq, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Annotation {
+    selected: bool,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    rating: Option<u8>,
+}
+
+struct SelectionSnapshot {
+    selection: Selection,
+    manifest: Manifest,
+}
+
+pub fn lightroom(
+    folder: &Path,
+    destination: Option<&Path>,
+    quality: u8,
+    ratings: &BTreeMap<String, (u8, bool)>,
+    mode: &str,
+    cancel: &AtomicBool,
+    mut emit: impl FnMut(Progress),
+) -> Result<Summary, String> {
+    let mode = match mode {
+        "generate" => Mode::Generate,
+        "ratings" => Mode::Ratings,
+        "replace" => Mode::Replace,
+        _ => {
+            return Err(lr_error(
+                "LR_SELECTION_MODE",
+                "Wybierz prawidłową operację w Lightroomie.",
+            ));
+        }
+    };
+    validate_quality(quality)?;
+    let (source, _source_guards) = source_folder(folder)?;
+    let canonical_source = canonical_path(&source)?;
+    let source_comparison = path_comparison(&canonical_source);
+    if managed_folder(&source_comparison) {
+        return Err(overlapping_output());
+    }
+    let destination_guard = destination.map(source_folder).transpose()?;
+    let parent = destination_guard
+        .as_ref()
+        .map_or(source.as_path(), |(path, _)| path);
+    let canonical_parent = if destination.is_some() {
+        canonical_path(parent)?
+    } else {
+        canonical_source.clone()
+    };
+    let separate = canonical_source != canonical_parent;
+    let parent_comparison = path_comparison(&canonical_parent);
+    if separate
+        && (managed_folder(&parent_comparison)
+            || parent_comparison.starts_with(&source_comparison)
+            || source_comparison.starts_with(parent_comparison.join(OUTPUT_DIRECTORY))
+            || source_comparison.starts_with(parent_comparison.join(COMPAT_LOCAL_DIRECTORY)))
+    {
+        return Err(overlapping_output());
+    }
+
+    let sources = discover(&source, cancel)?;
+    let mut summary = Summary {
+        total: sources.len(),
+        generated: 0,
+        skipped: 0,
+        failed: 0,
+        quality,
+        cancelled: cancel.load(Ordering::Relaxed),
+        output_dir: parent.join(OUTPUT_DIRECTORY),
+        available_output: None,
+        errors: Vec::new(),
+        failed_files: Vec::new(),
+        report_path: None,
+    };
+    if summary.cancelled {
+        emit(summary.progress(None));
+        return Ok(summary);
+    }
+    let names = source_names(&sources)?;
+    check_ratings(ratings, &names)?;
+
+    let existing = if separate {
+        match Directory::open_optional(&summary.output_dir)
+            .map_err(|error| output_problem(&error).display())?
+        {
+            Some(found) => Some(found),
+            None => Directory::open_optional(&parent.join(COMPAT_LOCAL_DIRECTORY))
+                .map_err(|error| output_problem(&error).display())?,
+        }
+    } else {
+        existing_session(&source)?.map(|(output, _)| output)
+    };
+    let output = match existing {
+        Some(output) => output,
+        None if mode == Mode::Ratings => return Err(no_selection()),
+        None => Directory::make(&summary.output_dir)
+            .map_err(|error| output_problem(&error).display())?,
+    };
+    if mode == Mode::Ratings && load_session(&output)?.is_none() {
+        return Err(no_selection());
+    }
+    if output
+        .path
+        .join(LOCK_FILENAME)
+        .symlink_metadata()
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    {
+        ensure_pristine(&output)?;
+    }
+    let _lock = session_lock(&output)?;
+    let owner = read_owner(&output)?;
+    let session = load_session(&output)?;
+    if let Some(owner) = &owner {
+        check_owner(&source, &canonical_source, owner)?;
+    } else if separate || session.is_none() {
+        ensure_pristine(&output)?;
+    }
+
+    let previous = read_selection(&output)?;
+    let (sequence, active) = active_manifest(&output)?;
+    let current = active.as_ref().map(|(_, manifest)| manifest);
+    summary.quality = current
+        .map(|manifest| manifest.quality)
+        .or_else(|| session.as_ref().map(|session| session.initial_quality))
+        .unwrap_or(quality);
+    summary.output_dir = images_path(&output.path);
+
+    if mode == Mode::Ratings {
+        let previous = previous.as_ref().ok_or_else(no_selection)?;
+        let notes = &previous.selection;
+        let Some((active_sequence, manifest)) = active.as_ref() else {
+            return Err(stale_output());
+        };
+        if *active_sequence != sequence || notes.manifest != manifest_name(sequence) {
+            return Err(stale_output());
+        }
+        let images = Directory::open(&summary.output_dir)
+            .map_err(|error| output_problem(&error).display())?;
+        emit(summary.progress(None));
+        let verified = verify_set(&source, &names, &images, manifest, cancel)?;
+        summary.cancelled = !verified;
+        if verified {
+            let (hash, on_disk) =
+                load_manifest(&output, &notes.manifest).map_err(|_| stale_output())?;
+            if hash != notes.manifest_sha256 || &on_disk != manifest {
+                return Err(stale_output());
+            }
+            if cancel.load(Ordering::Relaxed) {
+                summary.cancelled = true;
+                emit(summary.progress(None));
+                return Ok(summary);
+            }
+            let next = updated_selection(
+                notes.manifest.clone(),
+                notes.manifest_sha256.clone(),
+                &manifest.files,
+                ratings,
+                Some(previous),
+                mode,
+            );
+            publish_selection(&output, &next, Some(notes))
+                .map_err(|error| selection_write_error(&error))?;
+            summary.skipped = summary.total;
+            summary.available_output = Some((summary.quality, images.path.clone()));
+        }
+        emit(summary.progress(None));
+        return Ok(summary);
+    }
+
+    if owner.is_none() {
+        let identity = Owner {
+            schema: OWNER_SCHEMA.into(),
+            version: VERSION,
+            source_sha256: source_key(&source, &canonical_source)?,
+        };
+        publish_json(&output, OWNER_NAME, &identity)
+            .map_err(|error| output_problem(&error).display())?;
+    }
+    if session.is_none() {
+        let initial_quality = if separate {
+            quality
+        } else {
+            load_legacy_quality(&source)?.unwrap_or(quality)
+        };
+        let session = Session {
+            schema: SESSION_SCHEMA.into(),
+            version: SESSION_VERSION,
+            initial_quality,
+        };
+        publish_json(&output, SESSION_FILENAME, &session)
+            .map_err(|error| output_problem(&error).display())?;
+        summary.quality = initial_quality;
+    }
+    let _ = output.ensure_hidden();
+    let image_directory;
+    let images = if summary.output_dir == output.path {
+        &output
+    } else {
+        image_directory = Directory::make(&summary.output_dir)
+            .map_err(|error| output_problem(&error).display())?;
+        &image_directory
+    };
+
+    let (files, failures) = collect_previews(&sources, images, &mut summary, cancel, &mut emit)?;
+    if summary.cancelled {
+        return Ok(summary);
+    }
+    if !failures.is_empty() {
+        if let Some(current) = current.filter(|manifest| {
+            !manifest.files.is_empty()
+                && manifest
+                    .files
+                    .values()
+                    .all(|preview| verified_manifest_preview(images, preview))
+        }) {
+            summary.available_output = Some((current.quality, images.path.clone()));
+        }
+        record_failures(&output, &mut summary, &failures);
+        return Ok(summary);
+    }
+
+    let manifest = Manifest {
+        schema: MANIFEST_SCHEMA.into(),
+        version: MANIFEST_VERSION,
+        source_format_version: 1,
+        max_edge: MAX_EDGE,
+        quality: summary.quality,
+        files,
+    };
+    summary.cancelled = !verify_set(&source, &names, images, &manifest, cancel)?;
+    if !summary.cancelled {
+        let session = SelectionSession {
+            output: &output,
+            active: active.as_ref(),
+            sequence,
+            previous: previous.as_ref(),
+        };
+        commit_selection(session, &manifest, ratings, mode)?;
+        summary.available_output = Some((summary.quality, images.path.clone()));
+    }
+    Ok(summary)
+}
+
+fn canonical_path(path: &Path) -> Result<PathBuf, String> {
+    fs::canonicalize(path).map_err(|error| output_problem(&error).display())
+}
+
+fn path_comparison(path: &Path) -> PathBuf {
+    PathBuf::from(path.to_string_lossy().to_lowercase())
+}
+
+fn managed_folder(path: &Path) -> bool {
+    path.components().any(|component| {
+        component.as_os_str().to_str().is_some_and(|name| {
+            [
+                OUTPUT_DIRECTORY,
+                COMPAT_LOCAL_DIRECTORY,
+                PREVIOUS_OUTPUT_DIRECTORY,
+                LEGACY_DIRECTORY,
+            ]
+            .iter()
+            .any(|entry| name.eq_ignore_ascii_case(entry))
+        })
+    })
+}
+
+fn source_names(sources: &[PathBuf]) -> Result<BTreeSet<&str>, String> {
+    if sources.is_empty() {
+        return Err(lr_error(
+            "LR_SOURCE_EMPTY",
+            "Wybierz folder zawierający obsługiwane oryginały JPEG lub RAW.",
+        ));
+    }
+    let mut names = BTreeSet::new();
+    let mut folded = BTreeSet::new();
+    for path in sources {
+        let name = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or_else(unmatched_names)?;
+        if !names.insert(name) || !folded.insert(name.to_lowercase()) {
+            return Err(unmatched_names());
+        }
+    }
+    Ok(names)
+}
+
+fn check_ratings(
+    ratings: &BTreeMap<String, (u8, bool)>,
+    names: &BTreeSet<&str>,
+) -> Result<(), String> {
+    if !ratings.values().any(|&(_, selected)| selected) {
+        return Err(lr_error(
+            "LR_SELECTION_EMPTY",
+            "Zaznacz co najmniej jedno zdjęcie w Lightroomie.",
+        ));
+    }
+    if ratings.values().any(|&(rating, _)| rating > 5) {
+        return Err(lr_error(
+            "LR_SELECTION_RATING",
+            "Lightroom zwrócił ocenę spoza zakresu 0–5. Odczytaj zaznaczenie ponownie.",
+        ));
+    }
+    if ratings.keys().any(|name| !names.contains(name.as_str())) {
+        return Err(unmatched_names());
+    }
+    Ok(())
+}
+
+fn source_key(source: &Path, canonical: &Path) -> Result<String, String> {
+    let identity = Directory::open(source)
+        .and_then(|directory| directory.identity())
+        .map_err(|error| output_problem(&error).display())?;
+    let key = json_bytes(&(canonical.to_string_lossy(), identity))
+        .map_err(|error| output_problem(&error).display())?;
+    Ok(digest(&key))
+}
+
+fn read_owner(output: &Directory) -> Result<Option<Owner>, String> {
+    let owner = read_json::<Owner>(&output.path.join(OWNER_NAME)).map_err(|_| foreign_output())?;
+    if owner.as_ref().is_some_and(|owner| {
+        (owner.schema != OWNER_SCHEMA && owner.schema != "hayfoto-lightroom-source")
+            || owner.version != VERSION
+            || !is_hex(&owner.source_sha256, 64)
+    }) {
+        return Err(foreign_output());
+    }
+    Ok(owner)
+}
+
+fn check_owner(source: &Path, canonical: &Path, owner: &Owner) -> Result<(), String> {
+    if owner.source_sha256 != source_key(source, canonical)? {
+        return Err(foreign_output());
+    }
+    Ok(())
+}
+
+pub(super) fn validate_standalone_source(source: &Path, output: &Directory) -> Result<(), String> {
+    if let Some(owner) = read_owner(output)? {
+        check_owner(source, &canonical_path(source)?, &owner)?;
+    }
+    Ok(())
+}
+
+fn ensure_pristine(output: &Directory) -> Result<(), String> {
+    let entries = fs::read_dir(&output.path).map_err(|error| output_problem(&error).display())?;
+    for entry in entries {
+        let name = entry
+            .map_err(|error| output_problem(&error).display())?
+            .file_name();
+        let label = name.to_string_lossy();
+        let staging = label
+            .strip_prefix(".kadrproof-")
+            .and_then(|label| label.strip_suffix(".part"));
+        if label != LOCK_FILENAME
+            && !staging.is_some_and(|id| {
+                let parts: Vec<_> = id.split('-').collect();
+                parts.len() == 3
+                    && parts
+                        .iter()
+                        .all(|part| !part.is_empty() && part.bytes().all(hex))
+            })
+        {
+            return Err(foreign_output());
+        }
+    }
+    Ok(())
+}
+
+fn manifest_name(sequence: u64) -> String {
+    format!("manifest-{sequence:020}.json")
+}
+
+fn read_selection(output: &Directory) -> Result<Option<SelectionSnapshot>, String> {
+    let selection = read_json::<Selection>(&output.path.join(SELECTION_NAME))
+        .map_err(|error| selection_read_error(&error))?;
+    let Some(selection) = selection else {
+        return Ok(None);
+    };
+    let sequence = selection
+        .manifest
+        .strip_prefix("manifest-")
+        .and_then(|name| name.strip_suffix(".json"))
+        .filter(|value| value.len() == 20 && value.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|digits| digits.parse::<u64>().ok());
+    if (selection.schema != SELECTION_SCHEMA && selection.schema != "hayfoto-lightroom-selection")
+        || selection.version != VERSION
+        || sequence.is_none()
+    {
+        return Err(damaged_selection());
+    }
+    let (hash, manifest) =
+        load_manifest(output, &selection.manifest).map_err(|error| selection_read_error(&error))?;
+    if selection.manifest_sha256 != hash
+        || selection.files.is_empty()
+        || !selection.files.keys().eq(manifest.files.keys())
+        || selection
+            .files
+            .values()
+            .any(|entry| entry.rating.is_some_and(|rating| rating > 5))
+    {
+        return Err(damaged_selection());
+    }
+    Ok(Some(SelectionSnapshot {
+        selection,
+        manifest,
+    }))
+}
+
+fn load_manifest(output: &Directory, name: &str) -> io::Result<(String, Manifest)> {
+    let bytes = read_json_bytes(&output.path.join(name))?.ok_or(io::ErrorKind::NotFound)?;
+    let manifest: Manifest = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    if manifest.schema != MANIFEST_SCHEMA
+        || manifest.version != MANIFEST_VERSION
+        || manifest.max_edge != MAX_EDGE
+        || manifest.source_format_version != 1
+        || manifest.quality > 100
+    {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let hash = digest(&bytes);
+    Ok((hash, manifest))
+}
+
+fn verify_set(
+    source: &Path,
+    names: &BTreeSet<&str>,
+    images: &Directory,
+    manifest: &Manifest,
+    cancel: &AtomicBool,
+) -> Result<bool, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
+    if manifest.source_format_version != 1
+        || !names
+            .iter()
+            .copied()
+            .eq(manifest.files.keys().map(String::as_str))
+    {
+        return Err(stale_output());
+    }
+    let mut previews = BTreeSet::new();
+    for preview in manifest.files.values() {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        if !previews.insert(&preview.preview) || !verified_manifest_preview(images, preview) {
+            return Err(lr_error(
+                "LR_OUTPUT_UNVERIFIED",
+                "Nie można potwierdzić podglądów WebP. Ponownie wygeneruj komplet podglądów.",
+            ));
+        }
+    }
+    let current = discover(source, cancel)?;
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
+    if names != &source_names(&current)? {
+        return Err(stale_output());
+    }
+    for (name, preview) in &manifest.files {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        // Request attribute access only. Refreshing ratings never opens a RAW for data access.
+        let stamp = storage::source_attributes(&source.join(name))
+            .map_err(|error| source_unavailable(&error).display())?;
+        if stamp != preview.source {
+            return Err(stale_output());
+        }
+    }
+    Ok(!cancel.load(Ordering::Relaxed))
+}
+
+fn updated_selection(
+    manifest: String,
+    manifest_sha256: String,
+    files: &BTreeMap<String, Preview>,
+    ratings: &BTreeMap<String, (u8, bool)>,
+    previous: Option<&SelectionSnapshot>,
+    mode: Mode,
+) -> Selection {
+    let files = files
+        .iter()
+        .map(|(name, preview)| {
+            let existing = previous
+                .filter(|previous| {
+                    previous
+                        .manifest
+                        .files
+                        .get(name)
+                        .is_some_and(|previous_preview| previous_preview.source == preview.source)
+                })
+                .and_then(|previous| previous.selection.files.get(name));
+            let (catalog_rating, catalog_selected) = ratings.get(name).copied().unzip();
+            let annotation = Annotation {
+                selected: if previous.is_none() || mode == Mode::Replace {
+                    catalog_selected.unwrap_or(false)
+                } else {
+                    existing.is_some_and(|annotation| annotation.selected)
+                },
+                rating: catalog_rating
+                    .or_else(|| existing.and_then(|annotation| annotation.rating)),
+            };
+            (name.clone(), annotation)
+        })
+        .collect();
+    Selection {
+        schema: SELECTION_SCHEMA.into(),
+        version: VERSION,
+        manifest,
+        manifest_sha256,
+        files,
+    }
+}
+
+struct SelectionSession<'a> {
+    output: &'a Directory,
+    active: Option<&'a (u64, Manifest)>,
+    sequence: u64,
+    previous: Option<&'a SelectionSnapshot>,
+}
+
+fn commit_selection(
+    session: SelectionSession<'_>,
+    manifest: &Manifest,
+    ratings: &BTreeMap<String, (u8, bool)>,
+    mode: Mode,
+) -> Result<(), String> {
+    let previous_notes = session.previous.map(|previous| &previous.selection);
+    if let Some((sequence, _)) = session
+        .active
+        .filter(|(sequence, active)| *sequence == session.sequence && active == manifest)
+    {
+        let name = manifest_name(*sequence);
+        let (hash, from_disk) = load_manifest(session.output, &name).map_err(|_| stale_output())?;
+        if from_disk != *manifest {
+            return Err(stale_output());
+        }
+        let data = updated_selection(name, hash, &manifest.files, ratings, session.previous, mode);
+        return publish_selection(session.output, &data, previous_notes)
+            .map_err(|error| selection_write_error(&error));
+    }
+    let sequence = session.sequence.checked_add(1).ok_or_else(stale_output)?;
+    let name = manifest_name(sequence);
+    let bytes = json_bytes(manifest).map_err(|error| output_problem(&error).display())?;
+    let data = updated_selection(
+        name.clone(),
+        digest(&bytes),
+        &manifest.files,
+        ratings,
+        session.previous,
+        mode,
+    );
+    let mut writing_selection = false;
+    storage::publish_with(session.output, OsStr::new(&name), &bytes, false, || {
+        writing_selection = true;
+        publish_selection(session.output, &data, previous_notes)
+    })
+    .map_err(|error| {
+        if writing_selection {
+            selection_write_error(&error)
+        } else {
+            output_problem(&error).display()
+        }
+    })
+}
+
+fn publish_selection(
+    output: &Directory,
+    selection: &Selection,
+    previous: Option<&Selection>,
+) -> io::Result<()> {
+    let stored = read_json::<Selection>(&output.path.join(SELECTION_NAME))?;
+    if stored.as_ref() != previous {
+        return Err(io::Error::other("oznaczenia zmieniły się podczas zapisu"));
+    }
+    if Some(selection) == previous {
+        return Ok(());
+    }
+    storage::publish_with(
+        output,
+        OsStr::new(SELECTION_NAME),
+        &json_bytes(selection)?,
+        previous.is_some(),
+        || Ok(()),
+    )
+}
+
+fn lr_error(code: &'static str, message: &'static str) -> String {
+    Diagnostic::new(code, "lightroom", message).display()
+}
+
+fn no_selection() -> String {
+    lr_error(
+        "LR_SELECTION_MISSING",
+        "Brakuje zapisanej selekcji. Najpierw wygeneruj komplet podglądów w Lightroomie.",
+    )
+}
+
+fn unmatched_names() -> String {
+    lr_error(
+        "LR_SELECTION_NAMES",
+        "Nazwy zdjęć z Lightrooma nie pasują dokładnie do jednego folderu. Sprawdź zaznaczenie i ponów.",
+    )
+}
+
+fn stale_output() -> String {
+    lr_error(
+        "LR_SELECTION_STALE",
+        "Spis oznaczeń, manifest lub lista oryginałów się nie zgadzają. Sprawdź folder i ponów generowanie podglądów.",
+    )
+}
+
+fn damaged_selection() -> String {
+    lr_error(
+        "LR_SELECTION_DAMAGED",
+        "Nie można potwierdzić zapisanych oznaczeń. Wybierz nowy, pusty katalog docelowy i wygeneruj zestaw.",
+    )
+}
+
+fn selection_read_error(error: &io::Error) -> String {
+    match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::InvalidData | io::ErrorKind::Other
+            if error.raw_os_error().is_none() =>
+        {
+            damaged_selection()
+        }
+        _ => output_problem(error).display(),
+    }
+}
+
+fn overlapping_output() -> String {
+    lr_error(
+        "LR_OUTPUT_OVERLAP",
+        "Folder wyniku pokrywa się z folderem źródłowym lub innym zestawem. Wybierz inny katalog docelowy.",
+    )
+}
+
+fn foreign_output() -> String {
+    lr_error(
+        "LR_OUTPUT_FOREIGN",
+        "Folder wyniku zawiera obce dane lub należy do innej sesji. Wybierz nowy katalog docelowy.",
+    )
+}
+
+fn selection_write_error(error: &io::Error) -> String {
+    Diagnostic::new(
+        "LR_SELECTION_WRITE",
+        "lightroom",
+        "Nie udało się zapisać selekcji i ocen. Sprawdź dostęp do wyniku i ponów.",
+    )
+    .io(error)
+    .display()
+}
+
+#[cfg(test)]
+#[path = "engine_lightroom_tests.rs"]
+mod tests;

@@ -1,0 +1,71 @@
+const assert = require('node:assert/strict')
+const { existsSync, readFileSync, readdirSync, writeFileSync } = require('node:fs')
+const { join, basename, dirname } = require('node:path')
+const { execFileSync } = require('node:child_process')
+const { Lua } = require('wasmoon-lua5.1')
+
+const root = join(__dirname, '..', '..', '..', '..')
+const installed = process.argv[2] === '--installed'
+const plugin = installed ? join(process.cwd(), 'Modules', 'PreviewGenerator.lrplugin') : join(root, 'integrations', 'lightroom', 'PreviewGenerator.lrplugin')
+
+async function main() {
+  const lua = await Lua.create()
+  const fs = lua.luaApi.module.FS
+
+  try {
+    if (installed) {
+      const cwd = process.cwd()
+      assert.equal(dirname(cwd), join(root, 'work'))
+      assert.match(basename(cwd), /^lr-setup-[a-z0-9_]+$/)
+      assert.equal(process.env.TEMP, join(cwd, 'temp Żółć'))
+      const folder = join(cwd, 'Oryginały & sesja')
+      lua.global.set('installedFolder', folder)
+      lua.global.set('installedPlugin', plugin)
+      lua.global.set('runInstalledWorker', (id, body) => {
+        assert.match(id, /^[a-f0-9-]{36}$/)
+        const job = JSON.parse(body)
+        assert.equal(job.mode, 'generate')
+        assert.equal(job.folder, folder)
+        assert.equal(job.destination, null)
+        const base = join(process.env.TEMP, 'preview-' + id)
+        writeFileSync(base + '.json', body, { flag: 'wx' })
+        execFileSync(join(plugin, 'bin', 'PreviewGeneratorWorker.exe'), ['--job', id], { windowsHide: true, timeout: 90000 })
+        assert(!existsSync(base + '.json'))
+        return readFileSync(base + '.result', 'utf8')
+      })
+    }
+    fs.mkdir('/PreviewGenerator.lrplugin')
+    fs.mkdir('/test-output')
+    for (const file of readdirSync(plugin).filter(file => file.endsWith('.lua') || file.endsWith('.txt'))) {
+      lua.mountFile(`/PreviewGenerator.lrplugin/${file}`, readFileSync(join(plugin, file)))
+    }
+    lua.mountFile('/test.lua', readFileSync(join(__dirname, 'test.lua')))
+    lua.doFileSync('/test.lua')
+
+    const bytes = fs.readFile('/test-output/generate.json')
+    assert.equal(bytes[0], '{'.charCodeAt(0), 'Zlecenie ma zaczynać się od JSON bez BOM')
+    const json = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+    assert.deepEqual(JSON.parse(json), {
+      version: 1, lang: 'pl', mode: 'generate', folder: '\\\\NAS\\Sesja & Żuraw', destination: null, quality: 80,
+      photos: [
+        { name: 'żuraw.CR3', rating: 5, selected: true },
+        { name: 'A.jpg', rating: 0, selected: true },
+        { name: 'w-katalogu.ARW', rating: 3, selected: false },
+      ],
+    })
+
+    const manifest = join(plugin, 'TranslatedStrings_pl.txt')
+    assert.ok(existsSync(manifest), 'Brakuje tłumaczenia menu PL')
+    const polish = readFileSync(manifest, 'utf8')
+    assert.match(polish, /Generuj podglądy/)
+    assert.match(polish, /Sprawdź aktualizacje/)
+    console.log('OK: rzeczywisty UTF-8 bez BOM, kontrakt JSON i słownik menu PL')
+  } finally {
+    lua.global.close()
+  }
+}
+
+main().catch(error => {
+  console.error(error.message)
+  process.exitCode = 1
+})

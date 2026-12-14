@@ -1,0 +1,43 @@
+# Budowanie i testy na Windows x64
+
+[Strona projektu](../README.md) · [Wydawanie po polsku](../integrations/lightroom/updates/README.md) · [Publisher guide in English](../integrations/lightroom/updates/README.en.md)
+
+## Przygotowanie
+
+Użyj PowerShell 7 z katalogu głównego repozytorium. Potrzebne są Git, Node.js z npm, Rust stable dla x86_64-pc-windows-msvc, narzędzia C++ Visual Studio z Windows SDK i plikami redystrybucyjnymi VC143. Test klienta aktualizacji wymaga również Windows PowerShell 5.1. Test instalacji wymaga Pythona 3.11 lub nowszego i własnej kopii próbnego pliku CR3.
+
+## Sprawdzenie kodu
+
+```powershell
+npm ci --ignore-scripts
+npm test
+$manifest = 'integrations/lightroom/worker/Cargo.toml'
+cargo test --locked --release --manifest-path $manifest
+cargo clippy --locked --release --manifest-path $manifest --bin PreviewGeneratorWorker -- -D warnings
+powershell.exe -NoProfile -NonInteractive -File integrations/lightroom/updates/tests/Test-Update.ps1 -FixturePowerShell (Get-Command pwsh).Source
+```
+
+Testy Lua korzystają z symulatora SDK. Testy Rust używają syntetycznych zdjęć w `tests/fixtures`. Próby wymagające zewnętrznych RAW-ów lub udziału sieciowego są domyślnie pomijane. Do odbioru wydania w Lightroomie użyj katalogu próbnego i kopii zdjęć.
+
+## Budowanie
+
+Wskaż katalog NSIS zawierający `makensis.exe`, MUI2 i wtyczki StdUtils oraz NsProcess w wersji Unicode. Obok tego katalogu przygotuj `LICENSES/StdUtils` i `LICENSES/NsProcess` z dołączonymi do nich plikami licencji. Skrypt pobiera archiwa LibRaw i weryfikuje ich skróty. Opcjonalny argument `-CodecCache` wskazuje lokalną pamięć podręczną.
+
+```powershell
+./integrations/lightroom/installer/build.ps1 -NsisDirectory 'C:\Build\nsis-bundle\windows'
+```
+
+Wynik znajdziesz w `output/lightroom-preview-generator-<wersja>`. Wiersz **Staged** wskazuje gotowy folder do ręcznego dodania. Domyślna kompilacja ma wyłączone aktualizacje. Wydawca podaje przygotowany poza repozytorium plik przez `-ChannelConfig`. Tylko gotowe wydanie zawiera aktywny adres i odcisk certyfikatu. Klucz podpisujący pozostaje u wydawcy.
+
+## Próba instalatora
+
+```powershell
+$env:PREVIEW_TEST_CR3 = 'C:\Test\sample.CR3'
+python integrations/lightroom/tests/installed.py output/lightroom-preview-generator-0.1.1/PreviewGenerator-Setup-0.1.1-x64.exe
+```
+
+Test tworzy izolowany katalog roboczy. Sprawdza ponowną instalację, ochronę obcych folderów, obsługę błędu i wznowienie. Aby zweryfikować aktualne wydanie po opublikowaniu podpisanego manifestu, ustaw także `$env:PREVIEW_TEST_LIVE = '1'`. Test oczekuje wówczas odpowiedzi `CURRENT` po polsku i angielsku.
+
+## Kolejne wydanie
+
+Zmień wersję w Cargo.toml, Cargo.lock, Info.lua, konfiguracji aktualizacji i instrukcjach. Zbuduj pakiet i przetestuj go lokalnie. Podpisz manifest za pomocą certyfikatu zgodnego z odciskiem zaszytym w poprzednim wydaniu. Najpierw udostępnij EXE o unikatowej nazwie dla tej wersji, następnie manifest. Sprawdź anonimowe pobranie obu plików oraz ich SHA-256. Dołącz dokładnie te same pliki do wydania GitHub. Odnów manifest przed upływem jego ważności, także jeśli wersja programu pozostaje bez zmian.

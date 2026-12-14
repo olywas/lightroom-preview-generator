@@ -1,0 +1,1 @@
+require('PreviewGeneratorDialog').start(false)

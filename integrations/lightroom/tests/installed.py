@@ -1,0 +1,143 @@
+"""Use a fresh scratch directory only. Never install to the real Adobe profile."""
+from pathlib import Path
+import tempfile
+import json
+import hashlib
+import shutil
+import sys
+import os
+import subprocess
+import uuid
+
+root = Path(__file__).resolve().parents[3]
+package = Path(sys.argv[1]).resolve(strict=True)
+assert package.is_file() and package.parent.is_relative_to(root)
+fixture = Path(os.environ['PREVIEW_TEST_CR3']).resolve(strict=True)
+assert fixture.suffix.lower() == '.cr3'
+proofs = []
+
+
+def checksum(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def run_setup(target, want_success=True):
+    assert target.is_relative_to(test) and target.name == "PreviewGenerator.lrplugin"
+    cmd = f'"{package}" /S /ISOLATED /D={target}'
+    result = subprocess.run(cmd, cwd=test, timeout=100, env=profile, creationflags=subprocess.CREATE_NO_WINDOW)
+    assert (result.returncode == 0) == want_success, result.returncode
+
+
+def job(**data):
+    name = 'preview-' + str(uuid.uuid4())
+    path = temp / (name + '.json')
+    path.write_text(json.dumps({'version': 1, 'lang': 'pl', **data}, ensure_ascii=False), 'utf-8')
+    result = subprocess.run([worker, '--job', name.removeprefix('preview-')], cwd=test, env=profile,
+                            creationflags=subprocess.CREATE_NO_WINDOW, timeout=120)
+    assert not path.exists()
+    assert not path.with_suffix('.progress').exists()
+    reply = path.with_suffix('.result').read_text('utf-8').split('\n')
+    assert result.returncode == (1 if reply[0] == 'ERROR' else 0), reply
+    assert len(reply) == 6 and reply[-1] == '', reply
+    print(data['mode'], *reply[:3])
+    return reply, path
+
+
+def record(name, score, chosen):
+    return dict(name=name, rating=score, selected=chosen)
+
+
+with tempfile.TemporaryDirectory(dir=root / 'work',prefix='lr-setup-') as scratch:
+    test = Path(scratch)
+    temp = test/'temp Żółć'
+    temp.mkdir()
+    profile = dict(os.environ, TEMP=str(temp), TMP=str(temp), LOCALAPPDATA=str(test), APPDATA=str(test))
+    assert not any('Adobe' in s for s in test.parts)
+    target = test/'Modules'/'PreviewGenerator.lrplugin'
+    occupied = test/'other'/'PreviewGenerator.lrplugin'
+    occupied.mkdir(parents=True)
+    (occupied/'keep.txt').write_text('KEEP')
+    run_setup(occupied, False)
+    assert (occupied/'keep.txt').read_text() == 'KEEP'
+    run_setup(target)
+    assert (target/'Info.lua').exists()
+    worker = target/'bin/PreviewGeneratorWorker.exe'
+    assert worker.is_file()
+    # Reinstall, preserving the previous bundle next to the active one.
+    marker = target / 'keep_this.txt'
+    marker.write_text('previous')
+    run_setup(target)
+    assert not marker.exists() and len(list(target.parent.glob('*.lrplugin'))) == 1
+    assert any(p.read_text()=='previous' for p in target.parent.glob('*/keep_this.txt'))
+    config = target/'bin/updates/Release.json'
+    bundled = config.read_bytes()
+    if os.getenv('PREVIEW_TEST_LIVE') == '1':
+        for lang in ('pl','en'):
+            reply,_=job(mode='check', lang=lang)
+            assert reply[0]=='CURRENT', reply
+    shutil.copyfile(root/'integrations/lightroom/updates/Client/Release.json',config)
+    for lang in ('pl','en'):
+        reply,_=job(mode='check', lang=lang)
+        assert reply[0]=='UNCONFIGURED'
+    config.write_bytes(bundled)
+    sources=test/'Oryginały & sesja'
+    sources.mkdir()
+    names=['Łąka.CR3','KADR2.CR3','KADR3.CR3']
+    for name in names:
+        shutil.copyfile(fixture,sources/name)
+    (sources/'Łąka.xmp').write_text('original')
+    originals={p:checksum(p) for p in sources.iterdir()}
+    batch=dict(folder=str(sources),quality=80,photos=[record(names[0],5,False),record(names[1],0,True)])
+    test_script=root/'integrations/lightroom/tests/lua/run-tests.cjs'
+    lua=subprocess.run(['node', test_script, '--installed'], cwd=test, env=profile,
+                       capture_output=True, encoding='utf-8', creationflags=subprocess.CREATE_NO_WINDOW,
+                       timeout=120)
+    assert lua.returncode==0 and 'PASS: installed Lua' in lua.stdout, (lua.stdout[-500:],lua.stderr)
+    print(lua.stdout.splitlines()[-3:])
+    out=sources/'.previews-local'
+    assert out.is_dir()
+    def selection():
+        return json.loads((out/'lightroom-selection.json').read_bytes())['files']
+    files=selection()
+    assert files[names[0]]==dict(selected=False,rating=5)
+    assert files[names[1]]==dict(selected=True,rating=0)
+    assert files[names[2]]==dict(selected=False,rating=None)
+    previews={p:(checksum(p),p.stat().st_mtime_ns) for p in out.glob('*.webp')}
+    assert len(previews)==3
+    batch.update(photos=[record(names[0],3,True)])
+    assert job(mode='ratings',**batch)[0][0]=='OK'
+    assert selection()[names[0]]==dict(selected=False,rating=3)
+    assert selection()[names[1]]['selected']
+    assert job(mode='replace',**batch)[0][0]=='OK'
+    assert selection()[names[0]]['selected'] and not selection()[names[1]]['selected']
+    reply,_=job(mode='generate',**batch)
+    assert reply[0]=='OK' and Path(reply[3]).samefile(out)
+    for p,stamp in previews.items():
+        assert (checksum(p),p.stat().st_mtime_ns)==stamp
+    bad=sources/'Błąd.CR3'
+    bad.write_bytes(b'broken sample')
+    reply,req=job(mode='generate',**batch)
+    assert reply[1]=='LR_JOB_INCOMPLETE' and Path(reply[4]).is_file()
+    assert req.with_suffix('.failed').read_text('utf-8').strip()==bad.name
+    assert len(selection()) == 3
+    shutil.copyfile(fixture,bad)
+    assert job(mode='generate',**batch)[0][0]=='OK'
+    assert len(selection())==4
+    for p,stamp in previews.items():
+        assert (checksum(p),p.stat().st_mtime_ns)==stamp
+    assert all(checksum(p)==sha for p,sha in originals.items())
+    print('PASS: setup, reinstall, unowned destination, updates PL+EN, UTF-8 CR3, XMP, selection, ratings, retry')
+    if len(sys.argv)>2:
+        # Optional small synthetic source on SMB. All output stays inside the scratch directory.
+        network=Path(sys.argv[2])
+        assert str(network).startswith('\\\\') and 'testerraw' in network.parts
+        candidates=list(network.glob('*.CR3'))
+        assert 1<=len(candidates)<=5
+        dest=test/'Network result'
+        dest.mkdir()
+        state={p.name:(p.stat().st_mtime_ns,p.stat().st_size) for p in network.iterdir()}
+        args=dict(lang='en',folder=str(network),destination=str(dest),quality=80,photos=[record(candidates[0].name,5,True)])
+        assert job(mode='generate',**args)[0][0]=='OK'
+        assert job(mode='ratings',**args)[0][0]=='OK'
+        assert state=={p.name:(p.stat().st_mtime_ns,p.stat().st_size) for p in network.iterdir()}
+        print('PASS: read-only SMB input, separate destination, metadata refresh')

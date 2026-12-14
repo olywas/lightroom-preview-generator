@@ -1,0 +1,10 @@
+{
+  "name": "lightroom-preview-generator-tests",
+  "private": true,
+  "scripts": {
+    "test": "node integrations/lightroom/tests/lua/run-tests.cjs"
+  },
+  "devDependencies": {
+    "wasmoon-lua5.1": "1.18.13"
+  }
+}
