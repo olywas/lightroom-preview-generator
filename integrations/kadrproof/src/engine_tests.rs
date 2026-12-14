@@ -118,9 +118,9 @@ fn local_layout_resumes_the_existing_kadrproof_checkpoint_in_place() {
     let output = Directory::make(&root.path.join("webp")).unwrap();
     let state_parent = Directory::make(&output.path.join(".state")).unwrap();
     let state = Directory::make(&state_parent.path.join("q072")).unwrap();
-    let (preview, created) = prepare_preview(&first, 72, &output, &BTreeMap::new())
+    let (preview, created) = prepare_preview(&first, 72, &output, &BTreeMap::new(), None)
         .unwrap()
-        .finish(&output, &state)
+        .finish(&output, Some(&state))
         .unwrap();
     assert!(created);
     let first_webp = output.path.join(&preview.preview);
@@ -594,7 +594,7 @@ fn v2_manifest_still_opens_its_folder_and_a_new_run_publishes_to_webp() {
     let (_, stamp) = open_source(&source).unwrap();
     let bytes = sample_selected(&source, 80).unwrap();
     let key = digest(&serde_json::to_vec(&("01.jpg", &stamp)).unwrap());
-    let old = store_preview(&old_output, &old_state, &key, stamp, &bytes).unwrap();
+    let old = store_preview(&old_output, Some(&old_state), &key, stamp, &bytes).unwrap();
     let old_webp = old_output.path.join(&old.preview);
     let first = "manifest-00000000000000000001.json";
     publish_json(
@@ -908,7 +908,7 @@ fn previously_migrated_profile_is_rebuilt_and_can_resume_after_update() {
     let old_state = Directory::make(&old_output.path.join(".state")).unwrap();
     let (_, stamp) = open_source(&original).unwrap();
     let key = digest(&serde_json::to_vec(&("01.jpg", &stamp)).unwrap());
-    let old = store_preview(&old_output, &old_state, &key, stamp, &stale).unwrap();
+    let old = store_preview(&old_output, Some(&old_state), &key, stamp, &stale).unwrap();
     let old_webp = old_output.path.join(&old.preview);
     let foreign = old_output.path.join("dodatkowy.webp");
     fs::write(&foreign, b"obcy plik").unwrap();

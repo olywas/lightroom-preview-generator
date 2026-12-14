@@ -72,11 +72,27 @@ fn apply_with_ratings(
 }
 
 fn notes(output: &Path) -> PathBuf {
-    output.join("lightroom-selection.json")
+    let legacy = output.join("lightroom-selection.json");
+    if legacy.exists() {
+        legacy
+    } else {
+        output.join(manifest_name(1))
+    }
 }
 
 fn contents(output: &Path) -> serde_json::Value {
-    serde_json::from_slice(&fs::read(notes(output)).unwrap()).unwrap()
+    let data: serde_json::Value =
+        serde_json::from_slice(&fs::read(notes(output)).unwrap()).unwrap();
+    if data.get("lightroom").is_some() {
+        serde_json::json!({"manifest": manifest_name(1), "files": data["lightroom"]["files"]})
+    } else {
+        data
+    }
+}
+
+fn legacy_generate(source: &Path, ratings: &[(&str, u8)]) -> Summary {
+    run(source, 80, &AtomicBool::new(false), |_| {}).unwrap();
+    apply(source, None, "generate", ratings).unwrap()
 }
 
 #[test]
@@ -117,8 +133,6 @@ fn generates_external_webp_for_every_source_without_writing_to_source() {
     assert_eq!(fs::read_dir(source).unwrap().count(), 3);
 
     let selection = contents(&summary.output_dir);
-    assert_eq!(selection["schema"], "lightroom-preview-generator-selection");
-    assert_eq!(selection["version"], 1);
     assert_eq!(
         selection["files"],
         serde_json::json!({
@@ -132,8 +146,9 @@ fn generates_external_webp_for_every_source_without_writing_to_source() {
             .join(selection["manifest"].as_str().unwrap()),
     )
     .unwrap();
-    assert_eq!(selection["manifest_sha256"], digest(&manifest));
     let manifest: serde_json::Value = serde_json::from_slice(&manifest).unwrap();
+    assert_eq!(manifest["schema"], "kadrproof-manifest");
+    assert_eq!(manifest["lightroom"]["version"], 1);
     assert_eq!(manifest["files"].as_object().unwrap().len(), 2);
     for file in manifest["files"].as_object().unwrap().values() {
         let webp = fs::read(summary.output_dir.join(file["preview"].as_str().unwrap())).unwrap();
@@ -159,12 +174,12 @@ fn ratings_preserve_partial_data_even_when_original_data_cannot_be_opened() {
     )
     .unwrap()
     .output_dir;
-    let selection = contents(&output);
-    let manifest = output.join(selection["manifest"].as_str().unwrap());
+    let manifest_before: serde_json::Value =
+        serde_json::from_slice(&fs::read(notes(&output)).unwrap()).unwrap();
     let mut before = BTreeMap::new();
     for entry in fs::read_dir(&output).unwrap().flatten() {
         let path = entry.path();
-        if path.extension().is_some_and(|ext| ext == "webp") || path == manifest {
+        if path.extension().is_some_and(|ext| ext == "webp") {
             let modified = fs::metadata(&path).unwrap().modified().unwrap();
             before.insert(path.clone(), (modified, fs::read(path).unwrap()));
         }
@@ -191,6 +206,9 @@ fn ratings_preserve_partial_data_even_when_original_data_cannot_be_opened() {
             "other.jpg": {"selected": true, "rating": 0},
         })
     );
+    let manifest_after: serde_json::Value =
+        serde_json::from_slice(&fs::read(notes(&output)).unwrap()).unwrap();
+    assert_eq!(manifest_before["files"], manifest_after["files"]);
     for (path, (modified, bytes)) in before {
         assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), modified);
         assert_eq!(fs::read(path).unwrap(), bytes);
@@ -255,9 +273,7 @@ fn a_damaged_bound_manifest_requires_a_new_destination() {
     let fixture = Fixture::new();
     let source = fixture.folder("source");
     jpeg(&source, "photo.jpg", 100);
-    let output = apply(&source, None, "generate", &[("photo.jpg", 4)])
-        .unwrap()
-        .output_dir;
+    let output = legacy_generate(&source, &[("photo.jpg", 4)]).output_dir;
     let manifest = output.join(contents(&output)["manifest"].as_str().unwrap());
     let previous = fs::read(notes(&output)).unwrap();
 
@@ -372,9 +388,7 @@ fn manifest_changed_during_ratings_refresh_keeps_the_old_notes() {
     let fixture = Fixture::new();
     let source = fixture.folder("source");
     jpeg(&source, "photo.jpg", 120);
-    let output = apply(&source, None, "generate", &[("photo.jpg", 3)])
-        .unwrap()
-        .output_dir;
+    let output = legacy_generate(&source, &[("photo.jpg", 3)]).output_dir;
     let previous = fs::read(notes(&output)).unwrap();
     let path = output.join(manifest_name(1));
     let mut bytes = fs::read(&path).unwrap();
@@ -408,6 +422,48 @@ fn failed_generation_does_not_replace_a_complete_set_or_change_selection() {
     assert!(result.report_path.unwrap().is_file());
     assert_eq!(fs::read(notes(&output)).unwrap(), previous);
     assert!(!output.join("manifest-00000000000000000002.json").exists());
+}
+
+#[test]
+fn failed_first_export_leaves_only_the_originals_and_reports_the_error() {
+    let fixture = Fixture::new();
+    let source = fixture.folder("export");
+    let valid = jpeg(&source, "a.jpg", 120);
+    let original = fs::read(&valid).unwrap();
+    let broken = source.join("broken.jpg");
+    fs::write(&broken, b"corrupt").unwrap();
+
+    let failed = apply(&source, None, "export", &[("a.jpg", 3), ("broken.jpg", 0)]).unwrap();
+    assert_eq!(failed.failed_files, ["broken.jpg"]);
+    assert!(failed.report_path.unwrap().is_file());
+    assert!(failed.available_output.is_none());
+    assert!(!failed.output_dir.exists());
+    assert_eq!(fs::read_dir(&source).unwrap().count(), 2);
+    assert_eq!(fs::read(valid).unwrap(), original);
+    assert_eq!(fs::read(broken).unwrap(), b"corrupt");
+}
+
+#[test]
+fn blocked_compact_manifest_replacement_preserves_the_published_set() {
+    let fixture = Fixture::new();
+    let source = fixture.folder("source");
+    jpeg(&source, "a.jpg", 120);
+    let output = apply(&source, None, "generate", &[("a.jpg", 3)])
+        .unwrap()
+        .output_dir;
+    let path = notes(&output);
+    let initial = fs::read(&path).unwrap();
+    let note_guard = storage::read_file(&path).unwrap();
+
+    let failure = apply(&source, None, "ratings", &[("a.jpg", 5)]).unwrap_err();
+    assert!(failure.contains("LR_SELECTION_WRITE"), "{failure}");
+    assert_eq!(fs::read(&path).unwrap(), initial);
+    assert_eq!(fs::read_dir(&output).unwrap().count(), 2);
+
+    drop(note_guard);
+    apply(&source, None, "ratings", &[("a.jpg", 5)]).unwrap();
+    assert_eq!(contents(&output)["files"]["a.jpg"]["rating"], 5);
+    assert_eq!(fs::read_dir(&output).unwrap().count(), 2);
 }
 
 #[test]
@@ -471,9 +527,7 @@ fn failed_replacement_of_notes_rolls_back_the_new_manifest_and_can_resume() {
     let fixture = Fixture::new();
     let source = fixture.folder("source");
     jpeg(&source, "old.jpg", 120);
-    let output = apply(&source, None, "generate", &[("old.jpg", 3)])
-        .unwrap()
-        .output_dir;
+    let output = legacy_generate(&source, &[("old.jpg", 3)]).output_dir;
     let old_notes = fs::read(notes(&output)).unwrap();
     jpeg(&source, "new.jpg", 135);
     let mut read_handle = None;
@@ -508,8 +562,7 @@ fn a_second_process_cannot_change_annotations_while_the_session_is_locked() {
         .unwrap()
         .output_dir;
     let previous = fs::read(notes(&output)).unwrap();
-    let directory = Directory::open(&output).unwrap();
-    let _lock = session_lock(&directory).unwrap();
+    let _lock = storage::transient_lock(&output.join(".lightroom-write.lock")).unwrap();
     let result = apply(&source, None, "ratings", &[("photo.jpg", 5)]);
     assert!(result.unwrap_err().contains("KADR_SESSION_BUSY"));
     assert_eq!(fs::read(notes(&output)).unwrap(), previous);
@@ -550,7 +603,7 @@ fn neutral_folder_for_fresh_sets_and_reuse_previous_sets() {
     let fixture = Fixture::new();
     let source = fixture.folder("originals");
     jpeg(&source, "a.jpg", 5);
-    let initial = apply(&source, None, "generate", &[("a.jpg", 4)]).unwrap();
+    let initial = legacy_generate(&source, &[("a.jpg", 4)]);
     assert_eq!(initial.output_dir, source.join(".previews-local"));
     let old = source.join(".hayfoto-previews-local");
     fs::rename(&initial.output_dir, &old).unwrap();
@@ -583,7 +636,12 @@ fn repeat_export_refreshes_ratings_for_the_same_set() {
         .unwrap()
         .output_dir;
     let selection = contents(&output);
-    let manifest = fs::read(output.join(selection["manifest"].as_str().unwrap())).unwrap();
+    let manifest: serde_json::Value = serde_json::from_slice(
+        &fs::read(output.join(selection["manifest"].as_str().unwrap())).unwrap(),
+    )
+    .unwrap();
+    let preview = output.join(manifest["files"]["a.jpg"]["preview"].as_str().unwrap());
+    let webp = fs::read(&preview).unwrap();
     fs::write(source.join("unrelated.jpg"), b"broken JPEG").unwrap();
 
     let summary = apply(&source, None, "export", &[("a.jpg", 5)]).unwrap();
@@ -602,10 +660,11 @@ fn repeat_export_refreshes_ratings_for_the_same_set() {
         updated["files"],
         serde_json::json!({"a.jpg": {"selected": true, "rating": 5}})
     );
-    assert_eq!(
-        fs::read(output.join(updated["manifest"].as_str().unwrap())).unwrap(),
-        manifest
-    );
+    let current: serde_json::Value =
+        serde_json::from_slice(&fs::read(notes(&output)).unwrap()).unwrap();
+    assert_eq!(current["files"], manifest["files"]);
+    assert_eq!(fs::read(preview).unwrap(), webp);
+    assert_eq!(fs::read_dir(output).unwrap().count(), 2);
 }
 
 #[test]
@@ -735,7 +794,7 @@ fn export_cannot_inherit_the_quality_of_a_saved_set() {
 }
 
 #[test]
-fn export_cannot_inherit_the_quality_of_an_interrupted_session() {
+fn cancelled_generation_does_not_publish_a_set_or_lock_its_quality() {
     let fixture = Fixture::new();
     let source = fixture.folder("export");
     jpeg(&source, "a.jpg", 80);
@@ -753,8 +812,9 @@ fn export_cannot_inherit_the_quality_of_an_interrupted_session() {
     assert!(old.cancelled);
     assert_eq!(old.quality, 73);
 
-    let error = apply(&source, None, "export", &[("a.jpg", 5)]).unwrap_err();
-    assert!(error.contains("LR_EXPORT_SET_CONFLICT"), "{error}");
-    assert!(!old.output_dir.join(manifest_name(1)).exists());
-    assert!(!notes(&old.output_dir).exists());
+    assert!(!old.output_dir.exists());
+    assert_eq!(fs::read_dir(&source).unwrap().count(), 1);
+    let retry = apply(&source, None, "export", &[("a.jpg", 5)]).unwrap();
+    assert_eq!(retry.quality, 80);
+    assert!(notes(&retry.output_dir).is_file());
 }

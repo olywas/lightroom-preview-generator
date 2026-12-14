@@ -43,6 +43,15 @@ def job(**data):
     return reply, path
 
 
+def selection_index(folder):
+    indices = list(folder.glob('manifest-*.json'))
+    assert len(indices) == 1 and {p for p in folder.iterdir()} == set(indices + list(folder.glob('*.webp')))
+    index = json.loads(indices[0].read_bytes())
+    assert index['lightroom']['version'] == 1
+    assert index['lightroom']['files'].keys() == index['files'].keys()
+    return index['lightroom']['files']
+
+
 def record(name, score, chosen):
     return dict(name=name, rating=score, selected=chosen)
 
@@ -118,16 +127,28 @@ with tempfile.TemporaryDirectory(dir=root / 'work',prefix='lr-setup-') as scratc
     (sources/'Łąka.xmp').write_text('original')
     originals={p:checksum(p) for p in sources.iterdir()}
     batch=dict(folder=str(sources),quality=80,photos=[record(names[0],5,False),record(names[1],0,True)])
+    single = test/'Eksport jednego RAW'
+    single.mkdir()
+    raw = single/'Łąka (kopia).cr3'
+    sidecar = raw.with_suffix('.xmp')
+    shutil.copyfile(fixture, raw)
+    sidecar.write_text('<xmp>preserve</xmp>', 'utf-8')
+    untouched = {p: checksum(p) for p in (raw, sidecar)}
     test_script=root/'integrations/lightroom/tests/lua/run-tests.cjs'
     lua=subprocess.run(['node', test_script, '--installed'], cwd=test, env=profile,
                        capture_output=True, encoding='utf-8', creationflags=subprocess.CREATE_NO_WINDOW,
                        timeout=120)
     assert lua.returncode==0 and 'PASS: installed Lua' in lua.stdout, (lua.stdout[-500:],lua.stderr)
-    print(lua.stdout.splitlines()[-3:])
+    print(lua.stdout.splitlines()[-5:])
+    index = selection_index(single/'.previews-local')
+    assert index == {raw.name: dict(rating=4, selected=True)}
+    assert all(checksum(p) == digest for p, digest in untouched.items())
+    webp, = (single/'.previews-local').glob('*.webp')
+    assert webp.read_bytes()[8:12] == b'WEBP'
     out=sources/'.previews-local'
     assert out.is_dir()
     def selection():
-        return json.loads((out/'lightroom-selection.json').read_bytes())['files']
+        return selection_index(out)
     files=selection()
     assert files[names[0]]==dict(selected=False,rating=5)
     assert files[names[1]]==dict(selected=True,rating=0)
@@ -167,7 +188,7 @@ with tempfile.TemporaryDirectory(dir=root / 'work',prefix='lr-setup-') as scratc
     result,_ = job(mode='export', folder=str(exported), quality=80, photos=items)
     assert result[0] == 'OK'
     previews = exported/'.previews-local'
-    saved = json.loads((previews/'lightroom-selection.json').read_bytes())['files']
+    saved = selection_index(previews)
     assert len(list(previews.glob('*.webp'))) == 707
     assert saved == {item['name']:dict(rating=item['rating'], selected=True) for item in items}
     print('PASS: native export of 707/990, names, selection and ratings')

@@ -19,6 +19,8 @@ async function main() {
       assert.match(basename(cwd), /^lr-setup-[a-z0-9_]+$/)
       assert.equal(process.env.TEMP, join(cwd, 'temp Żółć'))
       const folder = join(cwd, 'Oryginały & sesja')
+      const exportFolder = join(cwd, 'Eksport jednego RAW')
+      lua.global.set('installedExportFolder', exportFolder)
       lua.global.set('installedFolder', folder)
       lua.global.set('installedPlugin', plugin)
       if (process.env.PREVIEW_TEST_LIVE === '1') {
@@ -37,8 +39,8 @@ async function main() {
       lua.global.set('runInstalledWorker', (id, body) => {
         assert.match(id, /^[a-f0-9-]{36}$/)
         const job = JSON.parse(body)
-        assert.equal(job.mode, 'generate')
-        assert.equal(job.folder, folder)
+        assert.ok(job.mode === 'generate' || job.mode === 'export')
+        assert.equal(job.folder, job.mode === 'export' ? exportFolder : folder)
         assert.equal(job.destination, null)
         const base = join(process.env.TEMP, 'preview-' + id)
         writeFileSync(base + '.json', body, { flag: 'wx' })

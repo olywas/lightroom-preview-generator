@@ -6,7 +6,7 @@ assert(manifestChunk, 'Brakuje manifestu Preview Generator, więc nie da się ur
 function LOC(string) return string:match('=(.*)$') end
 local manifest = manifestChunk()
 local provider = manifest.LrExportServiceProvider
-local preset = assert(loadfile(plugin .. provider.builtInPresetsDir .. '/Oryginały RAW + WebP.lrtemplate'))
+local preset = assert(loadfile(plugin .. 'ExportPresets/Oryginały RAW + WebP.lrtemplate'))
 local presetEnv = {}
 setfenv(preset, presetEnv)()
 local exportPreset = assert(presetEnv.s)
@@ -31,7 +31,7 @@ local temp = 'C:\\Users\\Żółć\\Temp'
 local defaultPluginPath = 'C:\\Program Files\\PreviewGenerator\\PreviewGenerator.lrplugin'
 local destination = 'E:\\Katalog podglądów & !100%'
 local output = source .. '\\.previews-local'
-local selectionFile = output .. '\\lightroom-selection.json'
+local selectionFile = output .. '\\manifest-00000000000000000001.json'
 local legacy = source .. '\\.kadrproof-previews'
 local legacyImages = legacy .. '\\webp'
 local legacySelection = legacy .. '\\lightroom-selection.json'
@@ -190,6 +190,10 @@ local function simulate(options)
             return options.cancel and 'cancel' or 'ok'
         end
         result.summary = args
+        if args.otherVerb and options.retryPreviews and not result.retried then
+            result.retried = true
+            return 'other'
+        end
         for _, target in ipairs(options.open or {}) do
             local button = find(args.contents, function(view) return view.kind == 'push_button' and view.title == target end)
             assert(button, 'Brakuje przycisku ' .. target)
@@ -209,6 +213,7 @@ local function simulate(options)
         if action == 'job' then
             assert(fields == '', 'Polecenie --job ma przekazywać wyłącznie UUID')
             bytes = assert(read(base .. '.json'), 'Worker nie otrzymał zlecenia')
+            assert(not result.jobFileOpen, 'Worker wystartował przed zamknięciem pliku zlecenia')
             mode = bytes:match('"mode":"([^"]+)"')
         else
             assert(action == 'check' or action == 'install', 'Nieznany tryb workera')
@@ -226,9 +231,14 @@ local function simulate(options)
             reenterExport = nil
             secondExport()
         end
+        if options.failFirstExport and #result.jobs == 1 and mode == 'export' then return 9009 end
         if options.launchFailure then
             if options.launchFailure == 'changed' then put(base .. '.json', 'cudza zawartość') end
             return 9009
+        end
+        if options.jobTransportCollision then
+            put(base .. '.result', 'cudza zawartość')
+            return 2
         end
         if action == 'job' then assert(os.remove(base .. '.json'), 'To worker usuwa otrzymane zlecenie') end
         if options.nativeCheck then
@@ -352,11 +362,8 @@ local function simulate(options)
         LrFileUtils = {
             exists = fileType,
             readFile = function(path)
-                if path:match('%.tmp$') then
-                    if options.ioFailure == 'readback' then error('D:\\prywatny-katalog: odczyt') end
-                    if options.collisionBeforeMove then
-                        put(sandbox((path:gsub('%.tmp$', '.json'))), 'cudza zawartość')
-                    end
+                if options.ioFailure == 'readback' and path:match('%.json$') then
+                    error('D:\\prywatny-katalog: odczyt')
                 end
                 return read(sandbox(path))
             end,
@@ -372,16 +379,7 @@ local function simulate(options)
             end,
             delete = function(path) return os.remove(sandbox(path)) end,
             move = function(from, to)
-                if options.collision or options.ioFailure == 'move' then
-                    if options.collision then put(sandbox(to), 'cudza zawartość') end
-                    return false, 'D:\\prywatny-katalog: przeniesienie'
-                end
-                if options.ioFailure == 'moveNoEffect' then return nil end
-                if options.ioReturnNil == 'move' or options.ioFailure == 'publishedMismatch' then
-                    assert(os.rename(sandbox(from), sandbox(to)))
-                    if options.ioFailure == 'publishedMismatch' then put(sandbox(to), 'cudza zawartość') end
-                    return nil
-                end
+                if options.rejectMove then return false, 'D:\\prywatny-katalog: przeniesienie' end
                 return os.rename(sandbox(from), sandbox(to))
             end,
         },
@@ -395,8 +393,12 @@ local function simulate(options)
     io.open = function(path, mode)
         if options.ioOpenError then return nil, 'symulowany błąd otwarcia pliku przez io.open' end
         if options.ioFailure == 'open' then error('D:\\prywatny-katalog: otwarcie') end
-        local file = assert(nativeOpen(sandbox(path), mode))
-        if not options.ioReturnNil and not options.ioFailure then return file end
+        local localPath = sandbox(path)
+        if options.collisionOnOpen and path:match('%.json$') then put(localPath, 'cudza zawartość') end
+        local file, err, errno = nativeOpen(localPath, mode)
+        if not file then return nil, err, errno end
+        result.jobFileOpen = true
+        result.jobFilePath = localPath
         return {
             write = function(_, body)
                 if options.ioFailure == 'write' then return nil, 'D:\\prywatny-katalog: zapis', 13 end
@@ -406,6 +408,8 @@ local function simulate(options)
             end,
             close = function()
                 local closed = assert(file:close())
+                result.jobFileOpen = false
+                if options.ioFailure == 'replaced' then put(localPath, 'cudza zawartość') end
                 if options.ioFailure == 'close' then error('D:\\prywatny-katalog: zamknięcie') end
                 if options.ioReturnNil ~= 'close' then return closed end
             end,
@@ -420,7 +424,7 @@ local function simulate(options)
     end
     if options.exportRenditions then
         local service = assert(manifest.LrExportServiceProvider, 'Brakuje dostawcy eksportu w oknie Eksport Lightrooma')
-        assert(service.title == 'Preview Generator' and service.builtInPresetsDir == 'ExportPresets')
+        assert(service.title == 'Preview Generator' and not service.builtInPresetsDir)
         assert(manifest.LrToolkitIdentifier == 'com.previewgenerator.lightroom')
         local provider = dofile(plugin .. service.file)
         local settings = {
@@ -755,8 +759,15 @@ test('brak pliku wykonywalnego blokuje uruchomienie', function()
     rejected(simulate { missingExe = true }, 'LR_WORKER_MISSING')
 end)
 
-test('zlecenie dociera do workera, gdy zapis, zamknięcie lub przeniesienie zwróci nil po sukcesie', function()
-    for _, step in ipairs({ 'write', 'close', 'move' }) do
+test('worker otrzymuje zamknięte zlecenie zapisane bezpośrednio bez przenoszenia', function()
+    local result = simulate { rejectMove = true }
+    assert(#result.jobs == 1, 'Nie uruchomiono workera bez przenoszenia zlecenia')
+    assert(result.jobFilePath == result.jobs[1].base .. '.json', 'Zapis utworzył plik pośredni')
+    assert(not read(result.jobs[1].base .. '.tmp'))
+end)
+
+test('zlecenie dociera do workera, gdy zapis lub zamknięcie zwróci nil po sukcesie', function()
+    for _, step in ipairs({ 'write', 'close' }) do
         local result = simulate { temp = 'C:\\Temp', ioReturnNil = step }
         assert(#result.jobs == 1, step .. ' odrzuciło w pełni zapisane zlecenie')
         contains(result.jobs[1].body, '"name":"żuraw.CR3"')
@@ -771,9 +782,7 @@ test('błędy zapisu mają kody etapów, bez prywatnych danych i uruchamiania wo
         { 'close', 'LR_WORKER_JOB_CLOSE_FAILED' },
         { 'truncated', 'LR_WORKER_JOB_READBACK_FAILED' },
         { 'readback', 'LR_WORKER_JOB_READBACK_FAILED' },
-        { 'move', 'LR_WORKER_JOB_MOVE_FAILED' },
-        { 'moveNoEffect', 'LR_WORKER_JOB_MOVE_FAILED' },
-        { 'publishedMismatch', 'LR_WORKER_JOB_PUBLISH_VERIFY_FAILED' },
+        { 'replaced', 'LR_WORKER_JOB_READBACK_FAILED' },
     }
     for _, case in ipairs(cases) do
         local result = simulate { temp = 'C:\\Temp', ioFailure = case[1] }
@@ -783,8 +792,10 @@ test('błędy zapisu mają kody etapów, bez prywatnych danych i uruchamiania wo
         assert(not summary:find('prywatny-katalog', 1, true) and not summary:find('C:\\Temp', 1, true))
         local base = string.format('/test-output/preview-01234567-abcd-4567-89ab-%012x', serial)
         assert(not read(base .. '.tmp'))
-        if case[1] == 'publishedMismatch' then
+        if case[1] == 'replaced' then
             assert(read(base .. '.json') == 'cudza zawartość')
+        elseif case[1] == 'readback' then
+            assert(read(base .. '.json'), 'Plik o niepotwierdzonej zawartości musi pozostać')
         else
             assert(not read(base .. '.json'))
         end
@@ -797,13 +808,15 @@ test('błąd otwarcia pliku w katalogu TEMP z Unicode daje bezpieczną wskazówk
     contains(viewText(result.summary), 'TEMP i TMP')
 end)
 
-test('konflikt publikacji nie nadpisuje ani nie usuwa cudzego pliku', function()
-    for _, options in ipairs({ { collision = true }, { collisionBeforeMove = true } }) do
-        local result = simulate(options)
-        rejected(result, 'LR_WORKER_TEMP_COLLISION')
-        local base = string.format('/test-output/preview-01234567-abcd-4567-89ab-%012x', serial)
-        assert(read(base .. '.json') == 'cudza zawartość' and not read(base .. '.tmp'))
-    end
+test('kolizja przed sprawdzeniem i przy otwieraniu nie nadpisuje ani nie usuwa cudzego pliku', function()
+    local id = '01234567-abcd-4567-89ab-00000000c011'
+    local base = '/test-output/preview-' .. id
+    put(base .. '.json', 'wcześniejsze zlecenie')
+    rejected(simulate { id = id }, 'LR_WORKER_TEMP_COLLISION')
+    assert(not read(base .. '.tmp') and read(base .. '.json') == 'wcześniejsze zlecenie')
+    assert(os.remove(base .. '.json'))
+    rejected(simulate { id = id, collisionOnOpen = true }, 'LR_WORKER_TEMP_COLLISION')
+    assert(not read(base .. '.tmp') and read(base .. '.json') == 'cudza zawartość')
 end)
 
 test('nieuruchomiony worker oddaje własne zlecenie do posprzątania, zachowuje cudze dane', function()
@@ -813,6 +826,13 @@ test('nieuruchomiony worker oddaje własne zlecenie do posprzątania, zachowuje 
     local collision = simulate { launchFailure = 'changed' }
     contains(viewText(collision.summary), 'LR_WORKER_PROCESS_FAILED')
     assert(read(collision.jobs[1].base .. '.json') == 'cudza zawartość')
+end)
+
+test('worker bez dostępu do pliku wyniku pozostawia cudzy wynik i sprząta własne zlecenie', function()
+    local result = simulate { jobTransportCollision = true }
+    contains(viewText(result.summary), 'LR_WORKER_PROCESS_FAILED')
+    local base = result.jobs[1].base
+    assert(read(base .. '.result') == 'cudza zawartość' and not read(base .. '.json'))
 end)
 
 test('pokazuje liczbowy postęp i pomija błędne lub cofnięte wartości', function()
@@ -1232,6 +1252,29 @@ test('nieprawidłowa ocena oraz folder tymczasowy blokują tryb pełnego eksport
         'LR_EXPORT_INVALID_DESTINATION')
 end)
 
+test('po zapisaniu RAW ponowienie dotyczy tylko WebP, ma nowe ID i czytelny opis', function()
+    local result = simulate {
+        exportRenditions = { exportRow('IMG_0001(kopia).cr3', 4) },
+        failFirstExport = true, retryPreviews = true,
+    }
+    assert(result.summary.otherVerb == 'Ponów tylko WebP')
+    assert(find(result.summary.contents, function(view)
+        return view.kind == 'static_text' and view.height_in_lines == -1 and view.title:find('Oryginały: 1 z 1', 1, true)
+    end), 'Opis po błędzie nadal jest ucięty')
+    assert(result.waited == 1 and result.renderCalls == 1 and #result.jobs == 2)
+    assert(result.jobs[1].id ~= result.jobs[2].id and result.jobs[1].body == result.jobs[2].body)
+    assert(#result.bezels == 1 and #result.dialogs == 1 and result.progressDone == 2)
+end)
+
+test('zamknięcie błędu nie powtarza operacji, niepełny eksport nie proponuje ponowienia', function()
+    local fail = simulate { exportRenditions = { exportRow('A.CR3') }, failFirstExport = true }
+    assert(#fail.jobs == 1 and #fail.bezels == 0 and fail.summary.otherVerb == 'Ponów tylko WebP')
+    local skipped = exportRow('B.CR3')
+    skipped.skipped = true
+    local partial = simulate { exportRenditions = { exportRow('A.CR3'), skipped }, retryPreviews = true }
+    assert(not partial.summary.otherVerb and #partial.jobs == 0)
+end)
+
 test('błąd workera zachowuje jego identyfikator, opis i ścieżkę raportu', function()
     local result = simulate {
         exportRenditions = { exportRow('A.CR3', 2) },
@@ -1259,6 +1302,16 @@ if runInstalledWorker then
     assert(#sample.jobs == 1, 'Nie uruchomiono silnika')
     contains(viewText(sample.summary), 'Podglądy: 3. Utworzono: 3.')
     print('PASS: installed Lua plug-in to native Rust worker and back')
+    local sampleName = 'Łąka (kopia).cr3'
+    local export = simulate {
+        native = true, pluginPath = installedPlugin,
+        exportRenditions = { { photo = { source .. '\\' .. sampleName, 4 },
+            path = installedExportFolder .. '\\' .. sampleName } },
+    }
+    assert(export.renderCalls == 1 and export.waited == 1 and #export.jobs == 1)
+    assert(#export.bezels == 1 and #export.dialogs == 0, export.summary and viewText(export.summary))
+    contains(export.bezels[1], 'Podglądy: 1. Utworzono: 1.')
+    print('PASS: installed Export provider to native Rust worker and back')
     if runInstalledCheck then
         for _, lang in ipairs { 'pl', 'en' } do
             local check = simulate { check = true, nativeCheck = true, lang = lang,

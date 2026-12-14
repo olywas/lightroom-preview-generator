@@ -1,5 +1,13 @@
 # Historia zmian
 
+## 0.1.4 · Wydanie testowe
+
+- Usunięto krok, który po udanym zapisie RAW mógł zatrzymać generator błędem LR_WORKER_JOB_MOVE_FAILED.
+- Po zapisaniu wszystkich oryginałów można ponowić samo generowanie WebP. Komunikat błędu mieści dłuższy opis.
+- Nowy zestaw zawiera WebP i jeden indeks JSON z ocenami i zaznaczeniem. Zachowano odczyt starszych zestawów i pliki XMP Adobe.
+- Instalator dodaje preset eksportu w profilu użytkownika i zachowuje własne presety fotografów.
+- Testy izolowane obejmują oryginał CR3, obsługę błędu i 707 podglądów z 990 plików. Próba w interfejsie Adobe pozostaje otwarta.
+
 ## 0.1.3 · Wydanie testowe
 
 - W menu widać numer wczytanej wersji. Sprawdzanie aktualizacji z GitHuba omija zapis zlecenia przez Lua i pokazuje obie wersje po weryfikacji podpisu.

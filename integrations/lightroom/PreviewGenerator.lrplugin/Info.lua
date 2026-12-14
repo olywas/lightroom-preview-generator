@@ -1,4 +1,4 @@
-local version = { major = 0, minor = 1, revision = 3, build = 0 }
+local version = { major = 0, minor = 1, revision = 4, build = 0 }
 local label = string.format(' (%d.%d.%d)', version.major, version.minor, version.revision)
 
 return {
@@ -9,7 +9,6 @@ return {
     LrExportServiceProvider = {
         title = 'Preview Generator',
         file = 'PreviewGeneratorExport.lua',
-        builtInPresetsDir = 'ExportPresets',
     },
     VERSION = version,
     LrLibraryMenuItems = {

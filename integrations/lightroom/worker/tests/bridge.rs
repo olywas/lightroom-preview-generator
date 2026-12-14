@@ -245,8 +245,15 @@ fn round_trip_including_separate_destination() {
     let result = call(job.clone());
     assert_eq!(result[0], "OK", "{result:?}");
     assert!(!source.join(".previews-local").exists());
-    let json = fs::read(dest.join(".previews-local/lightroom-selection.json")).unwrap();
-    let val: Value = serde_json::from_slice(&json).unwrap();
+    let output = dest.join(".previews-local");
+    let manifest = || -> Value {
+        serde_json::from_slice(
+            &fs::read(output.join("manifest-00000000000000000001.json")).unwrap(),
+        )
+        .unwrap()
+    };
+    assert_eq!(fs::read_dir(&output).unwrap().count(), 4);
+    let val = &manifest()["lightroom"];
     assert_eq!(val["files"]["Łąka.jpg"]["rating"], 4);
     assert_eq!(val["files"]["kadr3.jpg"]["rating"], 5);
     assert_eq!(val["files"]["kadr3.jpg"]["selected"], false);
@@ -254,15 +261,22 @@ fn round_trip_including_separate_destination() {
     assert!(val["files"]["kadr2.jpg"]["rating"].is_null());
     let mut refresh = job;
     refresh["mode"] = json!("ratings");
+    refresh["photos"][0]["rating"] = json!(2);
     let result = call(refresh.clone());
     assert_eq!(result[0], "OK", "{result:?}");
     assert!(result[2].contains("Liczba odświeżonych ocen: 2"));
+    assert_eq!(manifest()["lightroom"]["files"]["Łąka.jpg"]["rating"], 2);
     fs::copy(source.join("Łąka.jpg"), source.join("nowy.jpg")).unwrap();
     refresh["mode"] = json!("replace");
     let result = call(refresh);
     assert_eq!(result[0], "OK", "{result:?}");
     assert!(result[2].contains("Zastąpiono selekcję"));
     assert!(result[2].contains("Utworzono: 1"));
+    assert_eq!(
+        manifest()["lightroom"]["files"]["nowy.jpg"]["selected"],
+        false
+    );
+    assert_eq!(fs::read_dir(&output).unwrap().count(), 5);
 }
 
 #[test]
@@ -285,26 +299,39 @@ fn export_counts_only_rendered_files_in_the_export_folder() {
     );
     assert!(reply[2].contains("Podglądy: 1. Utworzono: 1. Aktualne: 0."));
     let output = dest.path().join(".previews-local");
-    let notes: Value =
-        serde_json::from_slice(&fs::read(output.join("lightroom-selection.json")).unwrap())
-            .unwrap();
+    let manifest_name = "manifest-00000000000000000001.json";
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(output.join(manifest_name)).unwrap()).unwrap();
+    assert_eq!(manifest["schema"], "kadrproof-manifest");
+    assert_eq!(manifest["version"], 3);
+    assert_eq!(manifest["source_format_version"], 1);
+    assert_eq!(manifest["max_edge"], 1600);
+    assert_eq!(manifest["quality"], 80);
+    assert_eq!(manifest["lightroom"]["version"], 1);
     assert_eq!(
-        notes["files"],
+        manifest["lightroom"]["source_sha256"]
+            .as_str()
+            .unwrap()
+            .len(),
+        64
+    );
+    assert_eq!(
+        manifest["lightroom"]["files"],
         json!({"Łąka-wynik.jpg":{"rating":4,"selected":true}})
     );
-    let manifest: Value = serde_json::from_slice(
-        &fs::read(output.join(notes["manifest"].as_str().unwrap())).unwrap(),
-    )
-    .unwrap();
     assert_eq!(manifest["files"].as_object().unwrap().len(), 1);
-    assert!(
-        output
-            .join(
-                manifest["files"]["Łąka-wynik.jpg"]["preview"]
-                    .as_str()
-                    .unwrap()
-            )
-            .is_file()
+    let preview = &manifest["files"]["Łąka-wynik.jpg"];
+    let preview_name = preview["preview"].as_str().unwrap();
+    let webp = fs::read(output.join(preview_name)).unwrap();
+    assert_eq!(&webp[8..12], b"WEBP");
+    assert_eq!(preview["size"].as_u64().unwrap(), webp.len() as u64);
+    let entries: std::collections::BTreeSet<_> = fs::read_dir(output)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(
+        entries,
+        [manifest_name.to_owned(), preview_name.to_owned()].into()
     );
 }
 

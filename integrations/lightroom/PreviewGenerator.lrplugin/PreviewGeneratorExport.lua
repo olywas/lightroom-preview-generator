@@ -198,7 +198,8 @@ local function runExport(functionContext, context, progress, id, lang, strings, 
     progress:setCancelable(false)
     if progress:isCanceled() then return nil, nil, nil, true end
     progress:setCaption(strings.exportGenerating)
-    state.workerStarted = true
+    state.selection = selection
+    state.counts = counts
     local result, workerError = Worker.run(id, lang, 'export', selection, nil, nil, function(done, total)
         progress:setPortionComplete(renderPortion + (1 - renderPortion) * done / total, 1)
         progress:setCaption(strings.countProgress:format(done, total))
@@ -223,20 +224,35 @@ function Export.processRenderedPhotos(functionContext, context)
     progress:done()
     if canceled then return end
     if not ok then result, code = nil, 'LR_EXPORT_UNEXPECTED' end
-    if result and result.status == 'OK' then
-        Dialog.afterExport(lang, strings)
-        return LrDialogs.showBezel(strings.exportSuccess:format(counts.exported, result.message), 5)
-    end
+    counts = counts or state.counts
+    while true do
+        if result and result.status == 'OK' then
+            Dialog.afterExport(lang, strings)
+            return LrDialogs.showBezel(strings.exportSuccess:format(counts.exported, result.message), 5)
+        end
 
-    result = result or { status = 'ERROR', code = code, id = id }
-    if state.renderStarted then result.retryHint = strings.exportRetry end
-    local message = result.message or strings[result.code] or strings.LR_EXPORT_UNEXPECTED
-    if counts then
-        local summary = strings.exportCounts:format(counts.exported, counts.total, counts.skipped, counts.failed)
-        if not state.workerStarted then summary = summary .. '\n' .. strings.exportNoPreviews end
-        result.message = summary .. '\n\n' .. message
+        result = result or { status = 'ERROR', code = code, id = id }
+        -- Only a fully rendered, verified selection can be retried. Keep the folder
+        -- reserved until the dialog closes. Never enter Lightroom's render loop again.
+        if state.selection then
+            result.allowPreviewRetry = true
+            result.retryHint = strings.retryPreviewsHint
+        elseif state.renderStarted then
+            result.retryHint = strings.exportRetry
+        end
+        local message = result.message or strings[result.code] or strings.LR_EXPORT_UNEXPECTED
+        if counts then
+            local summary = strings.exportCounts:format(counts.exported, counts.total, counts.skipped, counts.failed)
+            if not state.selection then summary = summary .. '\n' .. strings.exportNoPreviews end
+            result.message = summary .. '\n\n' .. message
+        end
+        if Dialog.showResult(strings, result) ~= 'other' or not state.selection then return end
+        id = Worker.newId()
+        if not id then
+            return Dialog.showResult(strings, { status = 'ERROR', code = 'LR_WORKER_INVALID_ID' })
+        end
+        result = Dialog.retryPreviews(functionContext, strings, lang, id, state.selection)
     end
-    Dialog.showResult(strings, result)
 end
 
 return Export

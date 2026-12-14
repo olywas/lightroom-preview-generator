@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([string]$NsisDirectory, [string]$CodecCache, [string]$ChannelConfig)
+param([string]$NsisDirectory, [string]$CodecCache, [string]$ChannelConfig, [string]$OutputDirectory)
 $ErrorActionPreference = 'Stop'
 $app = Split-Path -Parent $PSScriptRoot
 $generator = (Resolve-Path "$app/../kadrproof").Path
@@ -34,12 +34,14 @@ try {
 $work = Join-Path $projectRoot ('work/lr-dist-' + [guid]::NewGuid().ToString('N'))
 $stage = Join-Path $work 'PreviewGenerator.lrplugin'
 $bin = Join-Path $stage 'bin'
-$release = Join-Path $projectRoot "output/lightroom-preview-generator-$version"
+$release = if ($OutputDirectory) { $OutputDirectory } else { Join-Path $projectRoot "output/lightroom-preview-generator-$version" }
 $setupName = "PreviewGenerator-Setup-$version-x64.exe"
 New-Item -ItemType Directory -Force -Path "$bin/updates",$release | Out-Null
 Get-ChildItem -LiteralPath $plugin -File | Where-Object Extension -In '.lua','.txt' | Copy-Item -Destination $stage
 New-Item -ItemType Directory -Path "$stage/ExportPresets" | Out-Null
-Copy-Item -LiteralPath "$plugin/ExportPresets/Oryginały RAW + WebP.lrtemplate" -Destination "$stage/ExportPresets"
+$preset = 'ExportPresets/Oryginały RAW + WebP.lrtemplate'
+Copy-Item -LiteralPath "$plugin/$preset" -Destination "$stage/ExportPresets"
+$presetHash = (Get-FileHash -LiteralPath "$stage/$preset").Hash
 Copy-Item -LiteralPath $ChannelConfig -Destination "$bin/updates/Release.json"
 # Public HTTPS builds do not need a script host on the photographer's PC.
 if ($update.deliveryMode -ceq 'download' -and !$update.installerSignerSha256.Count) {
@@ -107,7 +109,7 @@ $removal.Add('!macroend')
 $include.AddRange($removal)
 [IO.File]::WriteAllLines($inc,$include,[Text.UTF8Encoding]::new($true))
 $out=Join-Path $work $setupName
-& "$env:NSISDIR/makensis.exe" /V2 /WX /INPUTCHARSET UTF8 "/DSETUP_PATH=$out" "/DPAYLOAD_INCLUDE=$inc" "/DAPP_ICON=$generator/assets/generator.ico" "/DVERSION=$version" "/DOWNER_HASH=$ownerHash" "$PSScriptRoot/PreviewGenerator.nsi"
+& "$env:NSISDIR/makensis.exe" /V2 /WX /INPUTCHARSET UTF8 "/DSETUP_PATH=$out" "/DPAYLOAD_INCLUDE=$inc" "/DAPP_ICON=$generator/assets/generator.ico" "/DVERSION=$version" "/DOWNER_HASH=$ownerHash" "/DPRESET_HASH=$presetHash" "$PSScriptRoot/PreviewGenerator.nsi"
 if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $out)) {throw 'NSIS failed'}
 $info=[Diagnostics.FileVersionInfo]::GetVersionInfo($out)
 if ($info.ProductName -cne 'Preview Generator' -or $info.ProductVersion -cne $version -or $info.FileVersion -cne "$version.0") {throw 'Invalid Windows release information'}

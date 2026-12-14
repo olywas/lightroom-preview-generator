@@ -13,10 +13,10 @@ use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE,
     FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_INFO,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_READ_ATTRIBUTES,
-    FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
-    FileDispositionInfo, FileIdInfo, FileRenameInfo, GetFileInformationByHandleEx,
-    SetFileInformationByHandle,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_WRITE_ATTRIBUTES, FileBasicInfo, FileDispositionInfo, FileIdInfo, FileRenameInfo,
+    GetFileInformationByHandleEx, SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
@@ -78,6 +78,10 @@ pub(super) fn guard_ancestors(path: &Path) -> io::Result<Vec<Directory>> {
 
 impl Directory {
     pub fn open(path: &Path) -> io::Result<Self> {
+        Self::open_with_access(path, FILE_READ_ATTRIBUTES)
+    }
+
+    fn open_with_access(path: &Path, access: u32) -> io::Result<Self> {
         // Check before opening and on the resulting handle. Keep every ancestor pinned while
         // publishing. Omit delete sharing to prevent moving or replacing any directory in
         // the pinned chain. Check list permission separately when enumerating the target.
@@ -85,7 +89,7 @@ impl Directory {
             return Err(unavailable());
         }
         let guard = File::options()
-            .access_mode(FILE_READ_ATTRIBUTES)
+            .access_mode(access)
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
             .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
             .open(path)?;
@@ -96,6 +100,24 @@ impl Directory {
             path: path.to_owned(),
             guard,
         })
+    }
+
+    pub fn stage(parent: &Directory) -> io::Result<Self> {
+        let path = parent
+            .path
+            .join(format!(".kadrproof-export-{}", incident_id()));
+        fs::create_dir(&path)?;
+        match Self::open_with_access(&path, FILE_READ_ATTRIBUTES | DELETE) {
+            Ok(directory) => Ok(directory),
+            Err(error) => {
+                let _ = fs::remove_dir(path);
+                Err(error)
+            }
+        }
+    }
+
+    pub fn publish_directory(&self, destination: &Path) -> io::Result<()> {
+        rename(&self.guard, destination, false)
     }
 
     pub fn open_optional(path: &Path) -> io::Result<Option<Self>> {
@@ -166,6 +188,15 @@ pub(super) fn source_attributes(path: &Path) -> io::Result<SourceStamp> {
 
 pub(super) fn lock_file(path: &Path) -> io::Result<File> {
     open_regular(path, 0, None)
+}
+
+pub(super) fn transient_lock(path: &Path) -> io::Result<File> {
+    File::options()
+        .write(true)
+        .create_new(true)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT)
+        .share_mode(0)
+        .open(path)
 }
 
 fn open_regular(path: &Path, share: u32, access: Option<u32>) -> io::Result<File> {

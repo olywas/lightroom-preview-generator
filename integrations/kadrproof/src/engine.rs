@@ -408,8 +408,14 @@ fn run_batch(
         &image_directory
     };
     summary.quality = quality;
-    let (files, mut failures) =
-        collect_previews(&sources, images, &mut summary, cancel, &mut emit)?;
+    let (files, mut failures) = collect_previews(
+        &sources,
+        images,
+        PreviewCache::Checkpoints,
+        &mut summary,
+        cancel,
+        &mut emit,
+    )?;
     if !summary.cancelled && failures.is_empty() {
         let manifest = Manifest {
             schema: MANIFEST_SCHEMA.into(),
@@ -458,19 +464,40 @@ fn run_batch(
 
 type BatchResult = (BTreeMap<String, Preview>, Vec<Diagnostic>);
 
+#[derive(Clone, Copy)]
+enum PreviewCache<'a> {
+    Checkpoints,
+    Manifest(Option<&'a Manifest>),
+}
+
 fn collect_previews(
     sources: &[PathBuf],
     images: &Directory,
+    cache: PreviewCache<'_>,
     summary: &mut Summary,
     cancel: &AtomicBool,
     emit: &mut impl FnMut(Progress),
 ) -> Result<BatchResult, String> {
     let quality = summary.quality;
-    let state_root = Directory::make(&images.path.join(".state"))
+    let active = match cache {
+        PreviewCache::Manifest(manifest) => manifest,
+        PreviewCache::Checkpoints => None,
+    };
+    let checkpoint_root = matches!(cache, PreviewCache::Checkpoints)
+        .then(|| Directory::make(&images.path.join(".state")))
+        .transpose()
         .map_err(|error| output_problem(&error).display())?;
-    let state = Directory::make(&state_root.path.join(format!("q{quality:03}")))
+    let state = checkpoint_root
+        .as_ref()
+        .map(|root| Directory::make(&root.path.join(format!("q{quality:03}"))))
+        .transpose()
         .map_err(|error| output_problem(&error).display())?;
-    let checkpoints = checkpoints(&state).map_err(|error| output_problem(&error).display())?;
+    let checkpoints = state
+        .as_ref()
+        .map(checkpoints)
+        .transpose()
+        .map_err(|error| output_problem(&error).display())?
+        .unwrap_or_default();
     emit(summary.progress(None));
 
     let mut failures = Vec::new();
@@ -479,14 +506,14 @@ fn collect_previews(
         sources.len(),
         worker_limit(),
         cancel,
-        |index| prepare_preview(&sources[index], quality, images, &checkpoints),
+        |index| prepare_preview(&sources[index], quality, images, &checkpoints, active),
         |index, prepared| {
             let printable = sources[index]
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            match prepared.and_then(|prepared| prepared.finish(images, &state)) {
+            match prepared.and_then(|prepared| prepared.finish(images, state.as_ref())) {
                 Ok((preview, created)) => {
                     files.insert(printable.clone(), preview);
                     if created {
@@ -887,7 +914,11 @@ enum Payload {
 }
 
 impl Prepared {
-    fn finish(self, profile: &Directory, state: &Directory) -> Result<(Preview, bool), Diagnostic> {
+    fn finish(
+        self,
+        profile: &Directory,
+        state: Option<&Directory>,
+    ) -> Result<(Preview, bool), Diagnostic> {
         ensure_unchanged(&self.guard, &self.stamp)?;
         match self.payload {
             Payload::Current(preview) => Ok((preview, false)),
@@ -905,6 +936,7 @@ fn prepare_preview(
     quality: u8,
     profile: &Directory,
     checkpoints: &BTreeMap<String, Vec<PathBuf>>,
+    active: Option<&Manifest>,
 ) -> Result<Prepared, Diagnostic> {
     let name = path
         .file_name()
@@ -916,6 +948,16 @@ fn prepare_preview(
             .map_err(io::Error::other)
             .map_err(|error| output_problem(&error))?,
     );
+    if let Some(preview) = active.and_then(|manifest| manifest.files.get(name))
+        && preview.source == stamp
+        && verified_preview(profile, preview, &key)
+    {
+        return Ok(Prepared {
+            guard,
+            stamp,
+            payload: Payload::Current(preview.clone()),
+        });
+    }
     if let Some(existing) = checkpoints.get(&key) {
         for path in existing {
             if let Ok(Some(preview)) = read_json::<Preview>(path)
@@ -1026,7 +1068,7 @@ fn decode_problem(error: &str) -> Diagnostic {
 
 fn store_preview(
     profile: &Directory,
-    state: &Directory,
+    state: Option<&Directory>,
     key: &str,
     stamp: SourceStamp,
     data: &[u8],
@@ -1048,11 +1090,12 @@ fn store_preview(
         };
         let checkpoint = format!("{stem}.json");
         let destination = profile.path.join(&preview.preview);
-        let checkpoint_path = state.path.join(&checkpoint);
-        match read_json::<Preview>(&checkpoint_path) {
-            Ok(None) => {}
-            Ok(Some(existing)) if existing == preview => {}
-            _ => continue,
+        if let Some(state) = state {
+            match read_json::<Preview>(&state.path.join(&checkpoint)) {
+                Ok(None) => {}
+                Ok(Some(existing)) if existing == preview => {}
+                _ => continue,
+            }
         }
         if !matches!(read_verified(&destination, size, &sha256), Ok(Some(_))) {
             match storage::publish(profile, OsStr::new(&preview.preview), data) {
@@ -1063,10 +1106,13 @@ fn store_preview(
                 Err(error) => return Err(error),
             }
         }
+        let Some(state) = state else {
+            return Ok(preview);
+        };
         match publish_json(state, &checkpoint, &preview) {
             Ok(()) => return Ok(preview),
             Err(error) if collision(&error) => {
-                if matches!(read_json::<Preview>(&checkpoint_path), Ok(Some(existing)) if existing == preview)
+                if matches!(read_json::<Preview>(&state.path.join(&checkpoint)), Ok(Some(existing)) if existing == preview)
                 {
                     return Ok(preview);
                 }

@@ -1,5 +1,8 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Package)
+param(
+    [Parameter(Mandatory)][string]$Package,
+    [switch]$DedicatedProcessFixtures
+)
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -77,13 +80,24 @@ function Test-Busy([string]$Image, [int]$ExitCode) {
 $scratch = Join-Path $work ('setup-test-' + [Guid]::NewGuid().ToString('N'))
 $null = New-Item -ItemType Directory -Path $scratch
 $target = Join-Path $scratch 'Własne moduły/PreviewGenerator.lrplugin'
+$presetDirectory = Join-Path $scratch 'Adobe/Lightroom/Export Presets/Preview Generator'
+$presetName = 'Oryginały RAW + WebP.lrtemplate'
+$preset = Join-Path $presetDirectory $presetName
+$presetSource = Join-Path $root "integrations/lightroom/PreviewGenerator.lrplugin/ExportPresets/$presetName"
+$presetHash = (Get-FileHash -LiteralPath $presetSource).Hash
+$lightroomImage = if ($DedicatedProcessFixtures) { 'PreviewGeneratorTestLightroom.exe' } else { 'Lightroom.exe' }
+$workerImage = if ($DedicatedProcessFixtures) { 'PreviewGeneratorTestWorker.exe' } else { 'PreviewGeneratorWorker.exe' }
 $entryBefore = (Get-UninstallEntry) -join "`n"
 try {
     Assert-Equal (Invoke-Isolated $packagePath '/S /ISOLATED') 10 'Isolated setup requires an explicit destination'
-    Test-Busy 'Lightroom.exe' 4
-    Test-Busy 'PreviewGeneratorWorker.exe' 6
+    Test-Busy $lightroomImage 4
+    Test-Busy $workerImage 6
     Assert-Equal (Invoke-Isolated $packagePath "/S /ISOLATED /D=$target") 0 'Setup succeeds after closing both processes'
     Assert-Equal (Test-Path -LiteralPath "$target/Info.lua") $true 'Setup installed the plug-in'
+    Assert-Equal (Test-Path -LiteralPath $preset -PathType Leaf) $true 'Setup installed the native Lightroom export preset'
+    Assert-Equal (Get-FileHash -LiteralPath $preset).Hash $presetHash 'The native preset matches the bundled preset'
+    $otherPreset = Join-Path $presetDirectory 'Private preset.lrtemplate'
+    Set-Content -LiteralPath $otherPreset -Value 'Preserve my preset' -NoNewline
 
     $occupied = Join-Path $scratch 'Other/PreviewGenerator.lrplugin'
     $null = New-Item -ItemType Directory -Path $occupied
@@ -93,6 +107,7 @@ try {
 
     Set-Content -LiteralPath "$target/previous.txt" -Value 'Keep backup' -NoNewline
     Assert-Equal (Invoke-Isolated $packagePath "/S /ISOLATED /D=$target") 0 'Setup reinstalls into the owned destination'
+    Assert-Equal (Get-FileHash -LiteralPath $preset).Hash $presetHash 'Reinstall preserves the native Lightroom export preset'
     $parent = Split-Path -Parent $target
     $backup = Get-ChildItem -LiteralPath $parent -Directory -Filter 'PreviewGenerator-*.previous' | Select-Object -ExpandProperty FullName
     Assert-Equal @($backup).Count 1 'Reinstall keeps one backup'
@@ -105,6 +120,12 @@ try {
 
     Set-Content -LiteralPath "$target/custom.txt" -Value 'Keep my file' -NoNewline
     Set-Content -LiteralPath "$target/LICENSES.txt" -Value 'My edited file' -NoNewline
+    $lockedPreset = [IO.File]::Open($preset, 'Open', 'Read', 'Read')
+    try {
+        Assert-Equal (Invoke-Isolated $runner "/S /ISOLATED _?=$target") 8 'Uninstall reports a locked native preset'
+        Assert-Equal (Test-Path -LiteralPath $uninstaller) $true 'A locked native preset leaves the uninstaller available for retry'
+        Assert-Equal (Test-Path -LiteralPath $preset) $true 'A locked native preset remains available for retry'
+    } finally { $lockedPreset.Dispose() }
     $locked = [IO.File]::Open("$target/Info.lua", 'Open', 'Read', 'None')
     try {
         Assert-Equal (Invoke-Isolated $runner "/S /ISOLATED _?=$target") 8 'Uninstall reports a bundled file it cannot remove'
@@ -132,6 +153,8 @@ try {
     Assert-Equal (Test-Path -LiteralPath "$target/Info.lua") $false 'Uninstall removes the bundled plug-in'
     Assert-Equal (Test-Path -LiteralPath $uninstaller) $false 'Uninstall removes its installed executable'
     Assert-Equal (Test-Path -LiteralPath "$target/PreviewGenerator.owner") $false 'Uninstall removes the owner marker'
+    Assert-Equal (Test-Path -LiteralPath $preset) $false 'Uninstall removes the original native preset'
+    Assert-Equal (Get-Content -LiteralPath $otherPreset -Raw) 'Preserve my preset' 'Uninstall keeps other Lightroom presets'
     Assert-Equal (Get-Content -LiteralPath "$target/custom.txt" -Raw) 'Keep my file' 'Uninstall keeps unlisted files'
     Assert-Equal (Get-Content -LiteralPath "$target/LICENSES.txt" -Raw) 'My edited file' 'Uninstall keeps edited files'
     Assert-Equal (Get-Content -LiteralPath "$backup/previous.txt" -Raw) 'Keep backup' 'Uninstall keeps the previous version'
@@ -144,8 +167,40 @@ try {
         Start-Sleep -Milliseconds 100
     }
     Assert-Equal (Test-Path -LiteralPath $cleanTarget) $false 'Native bootstrap removes the clean plug-in directory'
+    Assert-Equal (Test-Path -LiteralPath $preset) $false 'Native bootstrap removes the owned export preset'
+
+    foreach ($case in 'Different', 'Identical', 'Edited') {
+        $caseTarget = Join-Path $scratch "$case/PreviewGenerator.lrplugin"
+        if ($case -eq 'Different') {
+            Set-Content -LiteralPath $preset -Value 'My private preset' -NoNewline
+        } elseif ($case -eq 'Identical') {
+            Copy-Item -LiteralPath $presetSource -Destination $preset
+        } else {
+            Assert-Equal (Invoke-Isolated $packagePath "/S /ISOLATED /D=$caseTarget") 0 'Setup installs the preset before it is edited'
+            Set-Content -LiteralPath $preset -Value 'My edited preset' -NoNewline
+        }
+        $before = (Get-FileHash -LiteralPath $preset).Hash
+        Assert-Equal (Invoke-Isolated $packagePath "/S /ISOLATED /D=$caseTarget") 0 "$case preset allows plug-in setup"
+        Assert-Equal (Get-FileHash -LiteralPath $preset).Hash $before "Setup preserves a $case preset"
+        Copy-Item -LiteralPath "$caseTarget/Uninstall-PreviewGenerator.exe" -Destination $runner -Force
+        Assert-Equal (Invoke-Isolated $runner "/S /ISOLATED _?=$caseTarget") 0 "$case preset allows plug-in removal"
+        Assert-Equal (Get-FileHash -LiteralPath $preset).Hash $before "Uninstall preserves a $case preset"
+        Remove-Item -LiteralPath $preset
+    }
+
+    $blockedTarget = Join-Path $scratch 'Blocked preset/PreviewGenerator.lrplugin'
+    Move-Item -LiteralPath $presetDirectory -Destination "$presetDirectory.saved"
+    Set-Content -LiteralPath $presetDirectory -Value 'Private file at the directory path' -NoNewline
+    Assert-Equal (Invoke-Isolated $packagePath "/S /ISOLATED /D=$blockedTarget") 13 'Setup reports when the preset cannot be written'
+    Assert-Equal (Get-Content -LiteralPath $presetDirectory -Raw) 'Private file at the directory path' 'Setup preserves the blocking file'
+    Assert-Equal (Test-Path -LiteralPath "$blockedTarget/Info.lua") $true 'A failed preset write leaves the installed plug-in available'
+    Remove-Item -LiteralPath $presetDirectory
+    Move-Item -LiteralPath "$presetDirectory.saved" -Destination $presetDirectory
+    Assert-Equal (Invoke-Isolated $packagePath "/S /ISOLATED /D=$blockedTarget") 0 'Setup retries the preset after its directory becomes available'
+    Assert-Equal (Get-FileHash -LiteralPath $preset).Hash $presetHash 'Retry installs the complete native preset'
+
     Assert-Equal ((Get-UninstallEntry) -join "`n") $entryBefore 'Isolated test leaves the real registry unchanged'
-    Write-Output 'PASS: isolated setup, separate process checks, reinstall, ownership, uninstall, backups and registry'
+    Write-Output 'PASS: isolated setup, process checks, native preset and collisions, retry, uninstall, backups and registry'
 } finally {
     $resolvedScratch = (Resolve-Path -LiteralPath $scratch).Path
     if (!$resolvedScratch.StartsWith("$work\setup-test-", [StringComparison]::OrdinalIgnoreCase)) {

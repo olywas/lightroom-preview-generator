@@ -1,6 +1,9 @@
 use super::*;
 use std::collections::BTreeSet;
 
+#[path = "engine_lightroom_compact.rs"]
+mod compact;
+
 const SELECTION_NAME: &str = "lightroom-selection.json";
 const SELECTION_SCHEMA: &str = "lightroom-preview-generator-selection";
 const OWNER_NAME: &str = ".lightroom-source.json";
@@ -122,10 +125,27 @@ pub fn lightroom(
     }
     let names = source_names(&sources)?;
     check_ratings(ratings, &names)?;
+    let batch = compact::Batch {
+        source: &source,
+        canonical: &canonical_source,
+        sources: &sources,
+        names: &names,
+        exported: exported.as_ref(),
+        ratings,
+        mode,
+        cancel,
+    };
+
+    let compact_output = Directory::open_optional(&summary.output_dir)
+        .map_err(|error| output_problem(&error).display())?;
+    if let Some(output) = &compact_output
+        && compact::is_compact(output)?
+    {
+        return batch.update(output, summary, &mut emit);
+    }
 
     let existing = if mode == Mode::Export {
-        Directory::open_optional(&summary.output_dir)
-            .map_err(|error| output_problem(&error).display())?
+        compact_output
     } else if separate {
         match Directory::open_optional(&summary.output_dir)
             .map_err(|error| output_problem(&error).display())?
@@ -140,8 +160,14 @@ pub fn lightroom(
     let output = match existing {
         Some(output) => output,
         None if mode == Mode::Ratings => return Err(no_selection()),
-        None => Directory::make(&summary.output_dir)
-            .map_err(|error| output_problem(&error).display())?,
+        None => {
+            if !separate && mode != Mode::Export {
+                summary.quality = load_legacy_quality(&source)?.unwrap_or(quality);
+            }
+            let parent =
+                Directory::open(parent).map_err(|error| output_problem(&error).display())?;
+            return batch.create(&parent, summary, &mut emit);
+        }
     };
     if mode == Mode::Ratings && load_session(&output)?.is_none() {
         return Err(no_selection());
@@ -192,10 +218,7 @@ pub fn lightroom(
             _ => false,
         };
         if !same_set {
-            return Err(lr_error(
-                "LR_EXPORT_SET_CONFLICT",
-                "Folder zawiera zestaw z innymi zdjęciami, jakością lub zaznaczeniem. Wybierz inny folder w oknie eksportu Lightrooma.",
-            ));
+            return Err(export_conflict());
         }
     }
     let current = active.as_ref().map(|(_, manifest)| manifest);
@@ -290,12 +313,18 @@ pub fn lightroom(
         &image_directory
     };
 
-    let (files, failures) =
-        collect_previews(&sources, images, &mut summary, cancel, &mut |progress| {
+    let (files, failures) = collect_previews(
+        &sources,
+        images,
+        PreviewCache::Checkpoints,
+        &mut summary,
+        cancel,
+        &mut |progress| {
             if mode != Mode::Export || progress.processed < progress.total {
                 emit(progress);
             }
-        })?;
+        },
+    )?;
     if summary.cancelled {
         return Ok(summary);
     }
@@ -749,6 +778,13 @@ fn publish_selection(
 
 fn lr_error(code: &'static str, message: &'static str) -> String {
     Diagnostic::new(code, "lightroom", message).display()
+}
+
+fn export_conflict() -> String {
+    lr_error(
+        "LR_EXPORT_SET_CONFLICT",
+        "Folder zawiera zestaw z innymi zdjęciami, jakością lub zaznaczeniem. Wybierz inny folder w oknie eksportu Lightrooma.",
+    )
 }
 
 fn no_selection() -> String {

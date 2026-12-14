@@ -11,6 +11,9 @@ SetCompressor /SOLID lzma
 !define MUI_LANGDLL_ALLLANGUAGES
 !define PLUGIN_DIR "PreviewGenerator.lrplugin"
 !define DEFAULT_PLUGIN_DIR "$APPDATA\Adobe\Lightroom\Modules\${PLUGIN_DIR}"
+!define PRESET_SUBDIR "Adobe\Lightroom\Export Presets\Preview Generator"
+!define PRESET_FILE "Oryginały RAW + WebP.lrtemplate"
+!define PRESET_OWNER_STREAM "PreviewGenerator.owner"
 !define OWNER_FILE "PreviewGenerator.owner"
 !define UNINSTALL_EXE "Uninstall-PreviewGenerator.exe"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\com.previewgenerator.lightroom"
@@ -67,6 +70,12 @@ LangString UninstallRestore ${LANG_POLISH} "Nie udało się przywrócić odinsta
 LangString UninstallRestore ${LANG_ENGLISH} "Could not restore the Preview Generator uninstaller. Run setup with the same folder to rebuild it. LR_UNINSTALL_RESTORE"
 LangString ConcurrentSetup ${LANG_POLISH} "Instalacja lub odinstalowanie Preview Generator już trwa. Zakończ je i uruchom tę operację ponownie. LR_SETUP_CONCURRENT"
 LangString ConcurrentSetup ${LANG_ENGLISH} "Preview Generator is already being installed or uninstalled. Finish that operation and try again. LR_SETUP_CONCURRENT"
+LangString PresetConflict ${LANG_POLISH} "Wtyczka jest zainstalowana. Istniejący preset eksportu Oryginały RAW + WebP został zachowany. LR_SETUP_PRESET_CONFLICT"
+LangString PresetConflict ${LANG_ENGLISH} "The plug-in is installed. The existing RAW + WebP Originals export preset was kept. LR_SETUP_PRESET_CONFLICT"
+LangString PresetWrite ${LANG_POLISH} "Wtyczka jest zainstalowana. Nie udało się dodać presetu Oryginały RAW + WebP. Sprawdź dostęp do katalogu $PresetDirectory i uruchom instalator ponownie. LR_SETUP_PRESET_WRITE"
+LangString PresetWrite ${LANG_ENGLISH} "The plug-in is installed. Could not add the RAW + WebP Originals preset. Check access to $PresetDirectory and run setup again. LR_SETUP_PRESET_WRITE"
+LangString PresetUninstall ${LANG_POLISH} "Nie udało się usunąć presetu Oryginały RAW + WebP. Zamknij program używający pliku lub sprawdź dostęp do folderu $PresetDirectory, a następnie ponów odinstalowanie. LR_UNINSTALL_PRESET_WRITE"
+LangString PresetUninstall ${LANG_ENGLISH} "Could not remove the RAW + WebP Originals preset. Close any program using the file or check access to $PresetDirectory, then retry uninstalling. LR_UNINSTALL_PRESET_WRITE"
 Var Stage
 Var Parent
 Var Saved
@@ -78,6 +87,10 @@ Var ExitCode
 Var ProcessStatus
 Var BusyMessage
 Var UninstallerHash
+Var PresetDirectory
+Var PresetPath
+Var PresetState
+Var PresetTemporary
 
 !macro verifyFile name hash
   Push "SHA2-256"
@@ -99,6 +112,7 @@ Function ${prefix}SetSessionMode
     Quit
   ${EndIf}
   StrCpy $Isolated "0"
+  StrCpy $PresetDirectory "$APPDATA\${PRESET_SUBDIR}"
   ${GetParameters} $0
   ClearErrors
   ${GetOptions} $0 "/ISOLATED" $1
@@ -112,6 +126,14 @@ Function ${prefix}SetSessionMode
   StrLen $2 $1
   StrCpy $0 $0 $2
   StrCmp $0 $1 invalid
+  ReadEnvStr $1 APPDATA
+  StrCmp $1 "" invalid
+  System::Call 'kernel32::GetFullPathNameW(w r1, i ${NSIS_MAX_STRLEN}, w .r0, p 0) i.r2'
+  IntCmp $2 0 invalid
+  IntCmp $2 ${NSIS_MAX_STRLEN} invalid +1 invalid
+  StrCmp $0 $1 0 invalid
+  StrCmp $0 "$APPDATA" invalid
+  StrCpy $PresetDirectory "$0\${PRESET_SUBDIR}"
   Return
   invalid:
     SetErrorLevel 10
@@ -177,6 +199,134 @@ FunctionEnd
 !macroend
 !insertmacro CheckPath ""
 !insertmacro CheckPath "un."
+
+; The marker is written to a named stream of the temporary file. Publishing
+; the file then publishes its ownership too, without claiming matching bytes
+; that were already in the photographer's preset folder.
+!macro CheckPreset prefix
+Function ${prefix}CheckPreset
+  StrCpy $PresetPath "$PresetDirectory\${PRESET_FILE}"
+  StrCpy $PresetState "unsafe"
+  Push "$PresetPath"
+  Call ${prefix}CheckPath
+  Pop $0
+  StrCmp $0 1 0 done
+
+  StrCpy $PresetState "blocked"
+  System::Call 'kernel32::GetFileAttributesW(w "$PresetPath") i.r0 ?e'
+  Pop $1
+  ${If} $0 == -1
+    ${If} $1 == 2
+    ${OrIf} $1 == 3
+      StrCpy $PresetState "missing"
+    ${EndIf}
+    Return
+  ${EndIf}
+  IntOp $0 $0 & 0x10
+  ${If} $0 != 0
+    StrCpy $PresetState "occupied"
+    Return
+  ${EndIf}
+
+  System::Call 'kernel32::CreateFileW(w "$PresetPath:${PRESET_OWNER_STREAM}", i 0x80000000, i 7, p 0, i 3, i 0x80, p 0) p.r0 ?e'
+  Pop $1
+  ${If} $0 P= -1
+    ${If} $1 == 2
+    ${OrIf} $1 == 3
+    ${OrIf} $1 == 123
+      StrCpy $PresetState "occupied"
+    ${EndIf}
+    Return
+  ${EndIf}
+  System::Call 'kernel32::ReadFile(p r0, m .r1, i 130, *i .r2, p 0) i.r3'
+  System::Call 'kernel32::CloseHandle(p r0)'
+  StrCmp $3 0 done
+  StrCpy $PresetState "occupied"
+  StrCmp $2 130 0 done
+  StrCpy $0 $1 65
+  StrCmp $0 "${OWNER_HASH}:" 0 done
+  StrCpy $1 $1 "" 65
+  StrLen $0 $1
+  StrCmp $0 64 0 done
+  StrCpy $PresetState "blocked"
+  Push "SHA2-256"
+  Push "$PresetPath"
+  StdUtils::HashFile /NOUNLOAD
+  Pop $0
+  StrCmp $0 "error" done
+  StrCmp $0 "invalid" done
+  StrCpy $PresetState "occupied"
+  StrCmp $0 $1 0 done
+  StrCpy $PresetState "owned"
+  done:
+FunctionEnd
+!macroend
+!insertmacro CheckPreset ""
+!insertmacro CheckPreset "un."
+
+Function InstallPreset
+  Call CheckPreset
+  StrCmp $PresetState "owned" done
+  StrCmp $PresetState "occupied" conflict
+  StrCmp $PresetState "missing" 0 failed
+
+  ClearErrors
+  CreateDirectory "$PresetDirectory"
+  IfErrors failed
+  Push "$PresetDirectory"
+  Call CheckPath
+  Pop $0
+  StrCmp $0 1 0 failed
+  GetTempFileName $PresetTemporary "$PresetDirectory"
+  IfErrors failed
+  System::Call 'kernel32::CopyFileW(w "$INSTDIR\ExportPresets\${PRESET_FILE}", w "$PresetTemporary", i 0) i.r0'
+  StrCmp $0 0 clean_failed
+  Push "SHA2-256"
+  Push "$PresetTemporary"
+  StdUtils::HashFile /NOUNLOAD
+  Pop $0
+  StrCmp $0 "${PRESET_HASH}" 0 clean_failed
+  System::Call 'kernel32::CreateFileW(w "$PresetTemporary:${PRESET_OWNER_STREAM}", i 0x40000000, i 0, p 0, i 1, i 0x80, p 0) p.r0'
+  ${If} $0 P= -1
+    Goto clean_failed
+  ${EndIf}
+  ; Two 64-byte digests, a colon and the terminating NUL.
+  System::Call 'kernel32::WriteFile(p r0, m "${OWNER_HASH}:${PRESET_HASH}", i 130, *i .r1, p 0) i.r2'
+  System::Call 'kernel32::CloseHandle(p r0)'
+  StrCmp $2 0 clean_failed
+  StrCmp $1 130 0 clean_failed
+
+  ; Rename without replacement, even if a preset appeared since the check.
+  System::Call 'kernel32::MoveFileW(w "$PresetTemporary", w "$PresetPath") i.r0'
+  StrCmp $0 0 clean_conflict done
+  clean_conflict:
+    Delete "$PresetTemporary"
+    Call CheckPreset
+    StrCmp $PresetState "owned" done
+    StrCmp $PresetState "occupied" conflict failed
+  clean_failed:
+    Delete "$PresetTemporary"
+  failed:
+    MessageBox MB_OK|MB_ICONEXCLAMATION "$(PresetWrite)" /SD IDOK
+    StrCpy $ExitCode 13
+    Return
+  conflict:
+    MessageBox MB_OK|MB_ICONEXCLAMATION "$(PresetConflict)" /SD IDOK
+  done:
+FunctionEnd
+
+Function un.RemovePreset
+  Call un.CheckPreset
+  StrCmp $PresetState "blocked" failed
+  StrCmp $PresetState "owned" 0 done
+  ClearErrors
+  Delete "$PresetPath"
+  IfErrors failed
+  done:
+    Return
+  failed:
+    StrCpy $CleanupFailed 1
+FunctionEnd
 
 !macro WaitUntilReady prefix
 Function ${prefix}WaitUntilReady
@@ -417,7 +567,8 @@ Section "Preview Generator"
       IfErrors registry_failed
     ${EndIf}
   ${EndIf}
-  SetErrorLevel 0
+  Call InstallPreset
+  SetErrorLevel $ExitCode
   Goto done
   registry_new_failed:
     DeleteRegKey HKCU "${UNINSTALL_KEY}"
@@ -495,6 +646,11 @@ Section "Uninstall"
 
   StrCpy $CleanupRoot "$INSTDIR"
   StrCpy $CleanupFailed 0
+  Call un.RemovePreset
+  StrCmp $CleanupFailed 0 +4
+    MessageBox MB_OK|MB_ICONSTOP "$(PresetUninstall)" /SD IDOK
+    SetErrorLevel 8
+    Quit
   !define REMOVE_PREFIX "un."
   !insertmacro RemovePayload
   !undef REMOVE_PREFIX

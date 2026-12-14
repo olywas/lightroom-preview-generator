@@ -122,6 +122,8 @@ local function failure(id, code)
 end
 
 local function previewToReveal(path)
+    local index = LrPathUtils.child(path, 'manifest-00000000000000000001.json')
+    if LrFileUtils.exists(index) == 'file' then return index end
     local selectionFile = LrPathUtils.child(path, 'lightroom-selection.json')
     if LrFileUtils.exists(selectionFile) == 'file' then return selectionFile end
     return path
@@ -133,7 +135,7 @@ function Dialog.showResult(strings, result, channel)
     local message = result.message or strings[result.code] or strings.LR_WORKER_UNEXPECTED
     local fields = {
         spacing = f:control_spacing(),
-        f:edit_field { value = message, width = width, height_in_lines = 3 },
+        f:static_text { title = message, width = width, height_in_lines = -1 },
     }
 
     if result.updateError then
@@ -181,7 +183,8 @@ function Dialog.showResult(strings, result, channel)
     end
     if channel then fields[#fields + 1] = f:static_text { title = strings.channel:format(channel), width = width } end
 
-    LrDialogs.presentModalDialog {
+    return LrDialogs.presentModalDialog {
+        otherVerb = result.allowPreviewRetry and strings.retryPreviews or nil,
         title = hasError and strings.error or strings.result,
         actionVerb = strings.close,
         cancelVerb = '< exclude >',
@@ -191,7 +194,7 @@ end
 
 local function withProgress(context, strings, lang, id, mode, selection, destination, release)
     local progress = LrDialogs.showModalProgressDialog {
-        title = strings[mode],
+        title = mode == 'export' and strings.exportGenerating or strings[mode],
         functionContext = context,
         cannotCancel = true,
     }
@@ -201,10 +204,14 @@ local function withProgress(context, strings, lang, id, mode, selection, destina
         progress:setCaption(strings.countProgress:format(done, total))
     end
     local ok, result, code = LrTasks.pcall(Worker.run, id, lang, mode, selection, destination, release,
-        mode == 'generate' and update or nil)
+        (mode == 'generate' or mode == 'export') and update or nil)
     progress:done()
     if not ok then return failure(id, 'LR_WORKER_UNEXPECTED') end
     return result or failure(id, code)
+end
+
+function Dialog.retryPreviews(context, strings, lang, id, selection)
+    return withProgress(context, strings, lang, id, 'export', selection)
 end
 
 local function channelStatus(strings, prefs)

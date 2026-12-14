@@ -53,45 +53,36 @@ local function ioFailed(ok, result, detail, number)
     return not ok or result == false or (result == nil and (detail ~= nil or number ~= nil))
 end
 
-local function jobMatches(path, body)
-    local read, bytes = LrTasks.pcall(LrFileUtils.readFile, path)
-    return read and bytes == body
+local function discardJob(path, body, allowPartial)
+    LrTasks.pcall(function()
+        if LrFileUtils.exists(path) ~= 'file' then return end
+        local bytes = LrFileUtils.readFile(path)
+        if type(bytes) == 'string' and (bytes == body or (allowPartial and bytes == body:sub(1, #bytes))) then
+            LrFileUtils.delete(path)
+        end
+    end)
 end
 
-local function publishJob(path, staging)
-    if LrFileUtils.exists(path) then return 'LR_WORKER_TEMP_COLLISION' end
-    local failed = ioFailed(LrTasks.pcall(LrFileUtils.move, staging, path))
-    local published = LrFileUtils.exists(path)
-    if not published then return 'LR_WORKER_JOB_MOVE_FAILED' end
-    if failed or published ~= 'file' or LrFileUtils.exists(staging) then
-        return 'LR_WORKER_TEMP_COLLISION'
-    end
-end
-
-local function writeJob(path, staging, body)
-    local opened, file = LrTasks.pcall(io.open, staging, 'wb')
+local function writeJob(path, body)
+    -- Lightroom's Windows Lua runtime passes the exclusive binary mode to fopen.
+    local opened, file = LrTasks.pcall(io.open, path, 'wbx')
     if not opened or not file then
-        if staging:find('[\128-\255]') then return nil, 'LR_WORKER_TEMP_PATH_WRITE_FAILED' end
+        if LrFileUtils.exists(path) then return nil, 'LR_WORKER_TEMP_COLLISION' end
+        if path:find('[\128-\255]') then return nil, 'LR_WORKER_TEMP_PATH_WRITE_FAILED' end
         return nil, 'LR_WORKER_JOB_OPEN_FAILED'
-    end
-
-    local function discard(code)
-        LrTasks.pcall(function()
-            if LrFileUtils.exists(staging) == 'file' then LrFileUtils.delete(staging) end
-        end)
-        return nil, code
     end
 
     local writeFailed = ioFailed(LrTasks.pcall(function() return file:write(body) end))
     local closeFailed = ioFailed(LrTasks.pcall(function() return file:close() end))
-    if writeFailed then return discard('LR_WORKER_JOB_WRITE_FAILED') end
-    if closeFailed then return discard('LR_WORKER_JOB_CLOSE_FAILED') end
-    if not jobMatches(staging, body) then return discard('LR_WORKER_JOB_READBACK_FAILED') end
-
-    local moved, moveError = LrTasks.pcall(publishJob, path, staging)
-    if not moved then return discard('LR_WORKER_JOB_MOVE_FAILED') end
-    if moveError then return discard(moveError) end
-    if not jobMatches(path, body) then return nil, 'LR_WORKER_JOB_PUBLISH_VERIFY_FAILED' end
+    if writeFailed or closeFailed then
+        discardJob(path, body, true)
+        return nil, writeFailed and 'LR_WORKER_JOB_WRITE_FAILED' or 'LR_WORKER_JOB_CLOSE_FAILED'
+    end
+    local read, bytes = LrTasks.pcall(LrFileUtils.readFile, path)
+    if not read or bytes ~= body then
+        discardJob(path, body, true)
+        return nil, 'LR_WORKER_JOB_READBACK_FAILED'
+    end
     return true
 end
 
@@ -238,35 +229,35 @@ function Worker.run(id, lang, mode, selection, destination, release, updateProgr
         return nil, 'LR_WORKER_DESTINATION_UNAVAILABLE'
     end
 
-    local path, staging, resultPath, progressPath = base .. '.json', base .. '.tmp', base .. '.result', base .. '.progress'
+    local path, resultPath, progressPath = base .. '.json', base .. '.result', base .. '.progress'
     local failedPath = base .. '.failed'
-    if LrFileUtils.exists(path) or LrFileUtils.exists(staging) or LrFileUtils.exists(resultPath)
+    if LrFileUtils.exists(path) or LrFileUtils.exists(resultPath)
         or LrFileUtils.exists(progressPath) or LrFileUtils.exists(failedPath) then
         return nil, 'LR_WORKER_TEMP_COLLISION'
     end
     local job = jobJson(lang, mode, selection, destination)
-    local saved, saveError = writeJob(path, staging, job)
+    local saved, saveError = writeJob(path, job)
     if not saved then return nil, saveError end
 
     local stopWatching = updateProgress and watchProgress(progressPath, updateProgress)
     -- Lightroom's Windows shell needs a second pair of quotes around the full command line.
     local executed, exitCode = LrTasks.pcall(LrTasks.execute, '""' .. exe .. '" --job ' .. id .. '"')
     if stopWatching then stopWatching() end
+    -- Exit 2 can indicate a collision reserving the result file.
+    if not executed or type(exitCode) ~= 'number' or exitCode == 9009 or exitCode == 2 then
+        discardJob(path, job)
+        return nil, 'LR_WORKER_PROCESS_FAILED'
+    end
     if LrFileUtils.exists(resultPath) ~= 'file' then
-        if not executed or exitCode ~= 0 then
-            -- A process that failed to start never claimed this job. Preserve changed contents.
-            LrTasks.pcall(function()
-                if LrFileUtils.exists(path) == 'file' and LrFileUtils.readFile(path) == job then
-                    LrFileUtils.delete(path)
-                end
-            end)
+        if exitCode ~= 0 then
+            discardJob(path, job)
             return nil, 'LR_WORKER_PROCESS_FAILED'
         end
         return nil, 'LR_WORKER_RESULT_MISSING'
     end
     local result, code = readResult(resultPath, mode, id)
     if not result then return nil, code end
-    if (not executed or exitCode ~= 0) and result.status ~= 'ERROR' then return nil, 'LR_WORKER_PROCESS_FAILED' end
+    if exitCode ~= 0 and result.status ~= 'ERROR' then return nil, 'LR_WORKER_PROCESS_FAILED' end
     if result.status == 'ERROR' and result.code == 'LR_JOB_INCOMPLETE' then
         result.failedNames = failedNames(failedPath)
     end
