@@ -8,7 +8,7 @@ local Catalog = require 'PreviewGeneratorCatalog'
 local Diagnostics = require 'PreviewGeneratorDiagnostics'
 local Strings = require 'PreviewGeneratorStrings'
 local Worker = require 'PreviewGeneratorWorker'
-local Panel = { defaultScope = 'source' }
+local Panel = { defaultScope = 'source', folderCopyScope = 'folder_copy' }
 local sessions = setmetatable({}, { __mode = 'k' })
 local bind = LrView.bind
 
@@ -25,7 +25,7 @@ local copy = {
         atSource = 'U źródła, bez kopii', directory = 'Folder WebP',
         sourceMessage = 'WebP dla wszystkich zdjęć z tego folderu. Oryginały pozostają na miejscu.',
         sourceMixed = 'Zaznacz zdjęcia tylko z jednego folderu.',
-        sourceOutputHint = 'Ustawienia lokalizacji są pomijane. Istniejący zestaw zachowuje jakość.',
+        sourceOutputHint = 'Zmiana ocen odświeża tylko JSON.',
         folderMessage = 'Kopie oryginałów: %d. WebP także dla niezaznaczonych i odrzuconych.',
         folderBlocked = 'W folderze są odrzucone zdjęcia. Wybierz inny zakres lub wyłącz blokadę.',
         mixed = 'Wybierz jeden folder albo tryb „Zaznaczone z kopiami”.',
@@ -64,7 +64,7 @@ local copy = {
         atSource = 'At source, no copies', directory = 'WebP folder',
         sourceMessage = 'WebP for all photos in this folder. Your originals stay in place.',
         sourceMixed = 'Select photos from one folder.',
-        sourceOutputHint = 'Export Location is bypassed. Existing sets keep their quality.',
+        sourceOutputHint = 'Rating changes update the JSON only.',
         folderMessage = 'Original copies: %d. WebP includes unselected and rejected photos.',
         folderBlocked = 'Folder contains rejected photos. Change the scope or disable the check.',
         mixed = 'Choose one folder or switch to Selected + copies.',
@@ -102,6 +102,25 @@ end
 local defaultDirectory = '.previews-local'
 function Panel.isSource(s)
     return s.previewScope == nil or s.previewScope == Panel.defaultScope
+end
+
+function Panel.isFolderCopy(s)
+    return s.previewScope == Panel.folderCopyScope or s.previewScope == 'folder'
+end
+
+local function destinationKey(path)
+    if type(path) == 'string' and LrPathUtils.isAbsolute(path) then
+        return Catalog.pathKey(LrPathUtils.standardizePath(path))
+    end
+end
+
+local function tempKey()
+    return destinationKey(LrPathUtils.getStandardFilePath('temp'))
+end
+
+function Panel.isTemporaryDestination(path)
+    local key, temporary = destinationKey(path), tempKey()
+    return key and temporary and (key == temporary or key:sub(1, #temporary + 1) == temporary .. '\\')
 end
 
 function Panel.previewDirectory(s)
@@ -165,9 +184,13 @@ local function update(s, state)
     local validation = atSource and not Panel.previewDirectory(s) and state.strings.LR_EXPORT_PREVIEW_DIRECTORY_INVALID
     s.pgAtSource = atSource
     s.pgCopies = not atSource
-    local pathIssue = a and (atSource or s.previewScope == 'folder')
+    local pathIssue = a and (atSource or Panel.isFolderCopy(s))
         and a.catalogError == 'LR_EXPORT_FOLDER_PATH_MISMATCH'
     if pathIssue then validation = state.strings[a.catalogError] end
+    if not atSource and s.LR_export_destinationType == 'specificFolder'
+        and Panel.isTemporaryDestination(s.LR_export_destinationPathPrefix) then
+        validation = state.strings.LR_EXPORT_INVALID_DESTINATION
+    end
     if WIN_ENV then s.LR_cantExportBecause = validation or nil end
     s.pgHint = atSource and t.sourceOutputHint or t.hint
     local ai = Catalog.aiMode(s.pgAI)
@@ -180,7 +203,7 @@ local function update(s, state)
     s.pgDetails = s.pgMessage
     s.pgCatalog, s.pgInventory, s.pgContext = '—', '', ''
     s.pgAINote = ''
-    s.pgAIEnabled = not pathIssue and (atSource or s.previewScope == 'folder')
+    s.pgAIEnabled = not pathIssue and (atSource or Panel.isFolderCopy(s))
     if not a then
         if not state.loading and state.issue then
             s.pgDetails = s.pgDetails .. '\n\n' .. state.issue .. '  ' .. (state.incident or '—')
@@ -223,7 +246,7 @@ local function update(s, state)
         local explanation = state.strings[state.issue] or t.readError
         s.pgDetails = s.pgDetails .. '\n\n' .. explanation .. '\n' .. state.issue .. '  ' .. (state.incident or '—')
     end
-    if s.previewScope == 'folder' or atSource then
+    if Panel.isFolderCopy(s) or atSource then
         if validation then
             s.pgMessage, s.pgWebP = validation, '0'
         elseif #a.folders > 1 then
@@ -276,37 +299,96 @@ local destinationFields = {
 }
 local observed = { 'pgAI', 'previewScope', 'stopOnReject', 'previewQuality', 'previewDirectory', unpack(destinationFields) }
 
-function Panel.redirectSourceDestination(s)
-    -- Lightroom still prepares an export session. A local temporary path prevents
-    -- its destination chooser from opening even though no rendition will be produced.
-    local temporary = LrPathUtils.getStandardFilePath('temp')
-    if s.LR_export_destinationPathPrefix ~= temporary then s.LR_export_destinationPathPrefix = temporary end
-    if s.LR_export_useSubfolder then s.LR_export_useSubfolder = false end
-    if s.LR_export_destinationType ~= 'specificFolder' then s.LR_export_destinationType = 'specificFolder' end
+local sourceDestination = { LR_export_destinationType = 'sourceFolder', LR_export_useSubfolder = false }
+local chooseCopyDestination = { LR_export_destinationType = 'chooseLater', LR_export_useSubfolder = false }
+
+local function applyDestination(s, values)
+    for _, key in ipairs(destinationFields) do
+        if s[key] ~= values[key] then s[key] = values[key] end
+    end
 end
 
-local function syncDestination(s, state)
+local function rememberCopyDestination(s, state)
+    local saved = state.copyDestination or {}
+    for _, key in ipairs(destinationFields) do
+        -- Presets can set Lightroom's destination fields before setting previewScope.
+        if not state.copyDestination then
+            saved[key] = s[key]
+        elseif s[key] ~= sourceDestination[key] then
+            if not state.loadedDestination then
+                state.loadedDestination = { LR_export_destinationType = 'sourceFolder', LR_export_useSubfolder = false }
+            end
+            state.loadedDestination[key], saved[key] = s[key], s[key]
+        end
+    end
+    state.copyDestination = saved
+end
+
+local function migrateLegacyDestination(s)
+    if s.previewScope ~= 'folder' then return end
+    local mode = s.LR_export_destinationType
+    if mode == 'chooseLater' or (mode == 'sourceFolder' and not s.LR_export_useSubfolder) then
+        s.previewScope = Panel.defaultScope
+        return
+    end
+    if mode == 'specificFolder' and not s.LR_export_useSubfolder then
+        local path = destinationKey(s.LR_export_destinationPathPrefix)
+        if path and path == tempKey() then
+            s.previewScope = Panel.defaultScope
+            return
+        end
+    end
+    s.previewScope = Panel.folderCopyScope
+end
+
+local function syncDestination(s, state, finalizeLegacy)
     if state.syncing then return end
     state.syncing = true
-    if Panel.isSource(s) then
-        if not state.copyDestination then
-            state.copyDestination = {}
-            for _, key in ipairs(destinationFields) do state.copyDestination[key] = s[key] end
-            local path = s.LR_export_destinationPathPrefix
-            local temporary = LrPathUtils.getStandardFilePath('temp')
-            -- A preset saved while using source mode may contain the technical destination.
-            if s.LR_export_destinationType == 'specificFolder' and type(path) == 'string' and temporary
-                and Catalog.pathKey(path) == Catalog.pathKey(temporary) then
-                state.copyDestination = { LR_export_destinationType = 'chooseLater' }
+    if not Panel.isSource(s) and state.copyDestination then
+        if s.LR_export_destinationType == 'sourceFolder' and not s.LR_export_useSubfolder then
+            rememberCopyDestination(s, state)
+            if s.previewScope == 'folder' then
+                applyDestination(s, state.loadedDestination or sourceDestination)
+            else
+                local saved = state.copyDestination
+                local mode, path = saved.LR_export_destinationType, saved.LR_export_destinationPathPrefix
+                if not mode or mode == 'tempFolder' or (mode == 'sourceFolder' and not saved.LR_export_useSubfolder)
+                    or (mode == 'specificFolder' and (not destinationKey(path) or Panel.isTemporaryDestination(path))) then
+                    saved = chooseCopyDestination
+                end
+                applyDestination(s, saved)
             end
         end
-        Panel.redirectSourceDestination(s)
-    elseif state.copyDestination then
-        local previous = state.copyDestination
-        state.copyDestination = nil
-        for _, key in ipairs(destinationFields) do s[key] = previous[key] end
+        state.copyDestination, state.loadedDestination = nil, nil
+    end
+    if finalizeLegacy then migrateLegacyDestination(s) end
+    if Panel.isSource(s) then
+        rememberCopyDestination(s, state)
+        applyDestination(s, sourceDestination)
     end
     state.syncing = false
+end
+
+local function finishLoadingLegacyPreset(s, state)
+    if s.previewScope ~= 'folder' or state.loadingLegacyPreset then return end
+    state.loadingLegacyPreset = true
+    -- Let the rest of the preset's native fields arrive before deciding its destination.
+    LrTasks.startAsyncTask(function()
+        if sessions[s] ~= state then return end
+        state.loadingLegacyPreset = false
+        syncDestination(s, state, true)
+        update(s, state)
+    end, 'Preview Generator preset location')
+end
+
+function Panel.prepareDestination(s)
+    local state = sessions[s]
+    if state then
+        syncDestination(s, state, true)
+    else
+        migrateLegacyDestination(s)
+        if Panel.isSource(s) then applyDestination(s, sourceDestination) end
+    end
 end
 
 function Panel.finish(s)
@@ -314,14 +396,13 @@ function Panel.finish(s)
     sessions[s] = nil
     if state then
         for _, name in ipairs(observed) do s:removeObserver(name, state) end
-        if state.copyDestination then
-            for _, key in ipairs(destinationFields) do s[key] = state.copyDestination[key] end
-        end
+        syncDestination(s, state, true)
     end
 end
 
 function Panel.start(s)
     Panel.finish(s)
+    migrateLegacyDestination(s)
     local lang, strings = Strings.current()
     local state = { text = copy[lang], strings = strings }
     sessions[s] = state
@@ -337,6 +418,7 @@ function Panel.start(s)
                 -- Lightroom may load a legacy preset after opening the dialog.
                 if s.pgAI ~= Catalog.aiMode(s.pgAI) then s.pgAI = Catalog.aiMode(s.pgAI) end
                 syncDestination(s, state)
+                finishLoadingLegacyPreset(s, state)
                 update(s, state)
             end
         end)
@@ -377,7 +459,7 @@ function Panel.sections(f, s)
                 spacing = f:control_spacing(),
                 f:static_text { title = t.scope, width = 90 },
                 f:popup_menu { value = bind('previewScope'), width = 160,
-                    items = { { title = t.atSource, value = 'source' }, { title = t.all, value = 'folder' },
+                    items = { { title = t.atSource, value = 'source' }, { title = t.all, value = Panel.folderCopyScope },
                         { title = t.only, value = 'selected' } } },
                 f:checkbox { title = t.protection, value = bind('stopOnReject'), enabled = bind('pgCopies') },
             },

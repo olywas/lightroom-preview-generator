@@ -49,9 +49,19 @@ pub struct Annotation {
     pub rendered_name: Option<String>,
 }
 
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AiSource {
+    PartialImport,
+    CatalogImport,
+    Flags,
+    Preserved,
+}
+
 struct SelectionSnapshot {
     selection: Selection,
     manifest: Manifest,
+    ai_source: Option<AiSource>,
 }
 
 struct FolderSelection<'a> {
@@ -60,15 +70,27 @@ struct FolderSelection<'a> {
     destination: &'a Path,
 }
 
+pub struct FolderExportRequest<'a> {
+    pub folder: &'a Path,
+    pub destination: &'a Path,
+    pub quality: u8,
+    pub photos: BTreeMap<String, Annotation>,
+    pub ai_source: Option<AiSource>,
+}
+
 pub fn folder_export(
-    folder: &Path,
-    destination: &Path,
-    quality: u8,
-    mut photos: BTreeMap<String, Annotation>,
+    request: FolderExportRequest<'_>,
     cancel: &AtomicBool,
     metrics: &Metrics,
     mut emit: impl FnMut(Progress),
 ) -> Result<Summary, String> {
+    let FolderExportRequest {
+        folder,
+        destination,
+        quality,
+        mut photos,
+        ai_source,
+    } = request;
     validate_export_quality(quality)?;
     let (source, _source_guards) = source_folder(folder)?;
     let (parent, _destination_guards) = source_folder(destination)?;
@@ -145,6 +167,7 @@ pub fn folder_export(
         ratings: &BTreeMap::new(),
         folder_selection: Some(&scope),
         source_annotations: None,
+        ai_source,
         mode: Mode::Export,
         cancel,
         metrics,
@@ -158,6 +181,7 @@ pub struct SourceFolderRequest<'a> {
     pub quality: u8,
     pub full_snapshot: bool,
     pub photos: BTreeMap<String, Annotation>,
+    pub ai_source: Option<AiSource>,
 }
 
 pub fn source_folder_export(
@@ -172,6 +196,7 @@ pub fn source_folder_export(
         quality,
         full_snapshot,
         photos,
+        ai_source,
     } = request;
     validate_export_quality(quality)?;
     let preview_directory = preview_directory.unwrap_or(OUTPUT_DIRECTORY);
@@ -224,6 +249,7 @@ pub fn source_folder_export(
         ratings: &BTreeMap::new(),
         folder_selection: None,
         source_annotations: Some(&photos),
+        ai_source,
         mode: Mode::Generate,
         cancel,
         metrics,
@@ -372,6 +398,7 @@ pub fn lightroom_observed(
         ratings,
         folder_selection: None,
         source_annotations: None,
+        ai_source: None,
         mode,
         cancel,
         metrics,
@@ -513,6 +540,10 @@ pub fn lightroom_observed(
                 Some(previous),
                 mode,
             );
+            if cancel.load(Ordering::Relaxed) {
+                summary.cancelled = true;
+                return Ok(summary);
+            }
             metrics
                 .measure("write_manifest", || {
                     publish_selection(&output, &next, Some(notes))
@@ -610,6 +641,7 @@ pub fn lightroom_observed(
             cancel,
         )
     })?;
+    summary.cancelled |= cancel.load(Ordering::Relaxed);
     if !summary.cancelled {
         let session = SelectionSession {
             output: &output,
@@ -863,6 +895,7 @@ fn read_selection(output: &Directory) -> Result<Option<SelectionSnapshot>, Strin
     Ok(Some(SelectionSnapshot {
         selection,
         manifest,
+        ai_source: None,
     }))
 }
 

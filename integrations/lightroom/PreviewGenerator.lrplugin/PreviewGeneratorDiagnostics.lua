@@ -11,14 +11,16 @@ local component = '{"component":"PreviewGeneratorLightroom"'
 local segmentBytes = 64 * 1024
 local segmentCount = 4
 local segment, writing
+local reportRunning
 local stages = {
-    catalog = true, export = true, generate = true, progress = true, render = true, retry = true,
+    catalog = true, diagnostics = true, export = true, generate = true, progress = true, render = true, retry = true,
     statistics = true, updates = true, worker = true,
 }
 local counterKeys = {
     'total', 'exported', 'failed', 'skipped', 'quality', 'entryCount', 'fileCount', 'folderCount', 'originalCount',
     'rawCount', 'jpegCount', 'xmpCount', 'otherCount', 'catalogCount', 'pickedCount',
     'rejectedCount', 'ratedCount', 'selectedCount', 'selectedRatedCount', 'selectedVirtualCount', 'selectedUnknownCount',
+    'processed', 'idleMs', 'exitCode',
 }
 local statusKeys = { 'entryStatus', 'diskStatus', 'catalogStatus', 'membershipStatus', 'ratingsStatus', 'flagsStatus', 'selectionStatus' }
 local knownStatuses = { complete = true, partial = true, unavailable = true }
@@ -179,16 +181,60 @@ function Diagnostics.open()
     return true
 end
 
+local function reportError(strings, id, code, path)
+    local Dialog = require 'PreviewGeneratorDialog'
+    return Dialog.showResult(strings, {
+        id = id, code = code, status = 'ERROR', report = path,
+        message = strings[code] or strings.LR_DIAGNOSTICS_REPORT_WRITE_FAILED,
+    })
+end
+
+function Diagnostics.exportReport()
+    if reportRunning then return end
+    local _, strings = (require 'PreviewGeneratorStrings').current()
+    reportRunning = true
+    local scheduled, task = LrTasks.pcall(LrTasks.startAsyncTask, function()
+        -- The logger is shared with the worker module, so load it after this module is initialized.
+        local id
+        local ok, result, code = LrTasks.pcall(function()
+            local Worker = require 'PreviewGeneratorWorker'
+            id = Worker.newId()
+            if not id then return nil, 'LR_WORKER_INVALID_ID' end
+            return Worker.run(id, nil, 'diagnostics')
+        end)
+        reportRunning = false
+        if not ok or not result then
+            return reportError(strings, id, code or 'LR_DIAGNOSTICS_REPORT_START_FAILED')
+        end
+        if result.status == 'ERROR' then return reportError(strings, id, result.code) end
+
+        local shown, accepted = LrTasks.pcall(LrShell.revealInShell, result.report)
+        if not shown or accepted == false then
+            Diagnostics.log(id, 'diagnostics', 'LR_DIAGNOSTICS_REPORT_OPEN_FAILED')
+            return reportError(strings, id, 'LR_DIAGNOSTICS_REPORT_OPEN_FAILED', result.report)
+        end
+        LrTasks.pcall(LrDialogs.showBezel, strings.LR_DIAGNOSTICS_REPORT_READY, 5)
+    end, 'Preview Generator diagnostics report')
+    if not scheduled or task == false then
+        reportRunning = false
+        return reportError(strings, nil, 'LR_DIAGNOSTICS_REPORT_START_FAILED')
+    end
+end
+
 function Diagnostics.sectionsForTopOfDialog(f)
     return {
         {
             title = LOC '$$$/PreviewGenerator/Diagnostics/Title=Diagnostics',
             f:static_text {
-                title = LOC '$$$/PreviewGenerator/Diagnostics/Hint=Logs stay on this computer. You can share them manually.',
+                title = LOC '$$$/PreviewGenerator/Diagnostics/Hint=Save one report with recent errors and current job status. It stays on this computer until you share it.',
             },
             f:push_button {
                 title = LOC '$$$/PreviewGenerator/Diagnostics/Open=Show diagnostics folder',
                 action = Diagnostics.open,
+            },
+            f:push_button {
+                title = LOC '$$$/PreviewGenerator/Diagnostics/Export=Save diagnostic report',
+                action = Diagnostics.exportReport,
             },
         },
     }

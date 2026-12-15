@@ -1,4 +1,5 @@
 local LrBinding = import 'LrBinding'
+local LrDate = import 'LrDate'
 local LrDialogs = import 'LrDialogs'
 local LrFileUtils = import 'LrFileUtils'
 local LrFunctionContext = import 'LrFunctionContext'
@@ -8,6 +9,7 @@ local LrShell = import 'LrShell'
 local LrTasks = import 'LrTasks'
 local LrView = import 'LrView'
 local Catalog = require 'PreviewGeneratorCatalog'
+local Diagnostics = require 'PreviewGeneratorDiagnostics'
 local Worker = require 'PreviewGeneratorWorker'
 local Strings = require 'PreviewGeneratorStrings'
 
@@ -24,6 +26,10 @@ local channelLabels = {
     QUEUED = 'channelQueued',
     UNCONFIGURED = 'channelUnconfigured',
     ERROR = 'channelFailed',
+}
+local destinationHints = {
+    LR_DESTINATION_LOCKED = 'retryLockedDestination',
+    LR_DESTINATION_WRITE_FAILED = 'retryUnwritableDestination',
 }
 
 local function displayDestination(source, destination)
@@ -145,8 +151,11 @@ function Dialog.showResult(strings, result, channel)
             fields[#fields + 1] = f:static_text { title = strings.updateUnknown, width = width }
         end
     end
-    if hasError and (result.retryHint or result.code == 'LR_JOB_INCOMPLETE') then
-        fields[#fields + 1] = f:static_text { title = result.retryHint or strings.retryIncomplete, height_in_lines = -1, width = width }
+    local hintKey = destinationHints[result.code]
+    local retryHint = (hintKey and strings[hintKey]) or result.retryHint
+        or (result.code == 'LR_JOB_INCOMPLETE' and strings.retryIncomplete)
+    if hasError and retryHint then
+        fields[#fields + 1] = f:static_text { title = retryHint, height_in_lines = -1, width = width }
         if result.failedNames then
             fields[#fields + 1] = f:static_text { title = strings.failedNames }
             fields[#fields + 1] = f:edit_field { value = result.failedNames, width = width, height_in_lines = 5 }
@@ -193,20 +202,61 @@ function Dialog.showResult(strings, result, channel)
     }
 end
 
-local function withProgress(context, strings, lang, id, mode, selection, destination, release)
-    local progress = LrDialogs.showModalProgressDialog {
-        title = (mode == 'export' or mode == 'folder_export') and strings.exportGenerating or strings[mode],
-        functionContext = context,
-        cannotCancel = true,
+function Dialog.previewProgress(progress, strings, id, offset)
+    return {
+        isCanceled = function() return progress:isCanceled() end,
+        update = function(done, total)
+            -- The last step is the worker committing and reporting the complete set.
+            if done > 0 then
+                if offset then
+                    progress:setPortionComplete(offset + (1 - offset) * done / (total + 1), 1)
+                else
+                    progress:setPortionComplete(done, total + 1)
+                end
+            end
+            progress:setCaption(strings.countProgress:format(done, total))
+        end,
+        cancellation = function(sent)
+            local code = 'LR_WORKER_CANCEL_SIGNAL_FAILED'
+            progress:setCaption(sent and strings.webPStopping or strings.webPStopFailed:format(code, id))
+        end,
+        waiting = function() progress:setCaption(strings.webPProgressWaiting) end,
+        cancelWaiting = function(sent)
+            local template = sent and strings.webPStopWaiting or strings.webPStopDeliveryWaiting
+            progress:setCaption(template:format('LR_CANCEL_PENDING', id))
+        end,
     }
-    progress:setIndeterminate()
-    local function update(done, total)
-        progress:setPortionComplete(done, total)
-        progress:setCaption(strings.countProgress:format(done, total))
+end
+
+function Dialog.finishProgress(progress, id, started)
+    if not LrTasks.pcall(progress.done, progress) then
+        Diagnostics.log(id, 'progress', 'LR_WORKER_PROGRESS_CLOSE_FAILED', (LrDate.currentTime() - started) * 1000)
     end
-    local ok, result, code = LrTasks.pcall(Worker.run, id, lang, mode, selection, destination, release,
-        (mode == 'generate' or mode == 'export' or mode == 'folder_export') and update or nil)
-    progress:done()
+end
+
+local function withProgress(context, strings, lang, id, mode, selection, destination, release)
+    local started = LrDate.currentTime()
+    local isRetry = mode == 'export' or mode == 'folder_export'
+    local isConversion = mode == 'generate' or isRetry
+    local progress
+    local ready = LrTasks.pcall(function()
+        progress = LrDialogs.showModalProgressDialog {
+            title = isRetry and strings.exportGenerating or strings[mode],
+            functionContext = context,
+            cannotCancel = not isConversion,
+        }
+        if isConversion then progress:setCancelable(true) end
+        progress:setIndeterminate()
+    end)
+    if not ready then
+        if progress then Dialog.finishProgress(progress, id, started) end
+        local code = 'LR_WORKER_PROGRESS_UNAVAILABLE'
+        Diagnostics.log(id, 'progress', code, (LrDate.currentTime() - started) * 1000)
+        return failure(id, code)
+    end
+    local hooks = isConversion and Dialog.previewProgress(progress, strings, id) or nil
+    local ok, result, code = LrTasks.pcall(Worker.run, id, lang, mode, selection, destination, release, hooks)
+    Dialog.finishProgress(progress, id, started)
     if not ok then return failure(id, 'LR_WORKER_UNEXPECTED') end
     return result or failure(id, code)
 end
@@ -289,6 +339,7 @@ local function preparePreviews(context, strings, lang, prefs, id)
     prefs.autoCheck = job.autoCheck == true
     checkInBackground(lang, strings, prefs)
     local result = withProgress(context, strings, lang, id, job.mode, selection, job.destination)
+    if Worker.wasCanceled(result) then return end
     return Dialog.showResult(strings, result, channelStatus(strings, prefs))
 end
 

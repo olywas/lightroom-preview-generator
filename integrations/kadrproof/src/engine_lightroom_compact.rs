@@ -2,22 +2,63 @@ use super::*;
 
 const NAME: &str = "manifest-00000000000000000001.json";
 const WRITE_LOCK: &str = ".lightroom-write.lock";
+// Match the WordPress manifest limit when adding presentation whitespace.
+const PRETTY_MANIFEST_LIMIT: usize = 8 * 1024 * 1024;
 
 #[derive(Deserialize, Serialize)]
 struct ExportManifest {
     #[serde(flatten)]
     manifest: Manifest,
     lightroom: LightroomMetadata,
+    ai_source: Option<AiSource>,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct LightroomMetadata<Files = BTreeMap<String, Annotation>> {
+struct LightroomMetadata<
+    Files = BTreeMap<String, Annotation>,
+    Rendered = BTreeMap<String, SourceStamp>,
+> {
     version: u8,
     source_sha256: String,
     files: Files,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    rendered: Option<BTreeMap<String, SourceStamp>>,
+    rendered: Option<Rendered>,
+}
+
+#[derive(Default, Serialize)]
+struct PhotoCounts {
+    all: usize,
+    ai: Option<usize>,
+    combined: Option<usize>,
+    stars: usize,
+    ai_unknown: usize,
+    ratings_unknown: usize,
+}
+
+impl PhotoCounts {
+    fn from_annotations(files: &BTreeMap<String, Annotation>) -> Self {
+        let mut counts = Self {
+            all: files.len(),
+            ..Self::default()
+        };
+        let mut ai = 0;
+        let mut combined = 0;
+        for photo in files.values() {
+            let shortlisted = photo.ai == Some(true);
+            let starred = photo.rating.is_some_and(|rating| rating > 0);
+            ai += usize::from(shortlisted);
+            combined += usize::from(shortlisted || starred);
+            counts.stars += usize::from(starred);
+            counts.ai_unknown += usize::from(photo.ai.is_none());
+            counts.ratings_unknown += usize::from(photo.rating.is_none());
+        }
+        if counts.ai_unknown < counts.all {
+            counts.ai = Some(ai);
+            counts.combined = Some(combined);
+        }
+        counts
+    }
 }
 
 pub(super) fn is_compact(output: &Directory) -> Result<bool, String> {
@@ -36,9 +77,41 @@ pub(super) struct Batch<'a> {
     pub ratings: &'a BTreeMap<String, (u8, bool)>,
     pub folder_selection: Option<&'a FolderSelection<'a>>,
     pub source_annotations: Option<&'a BTreeMap<String, Annotation>>,
+    pub ai_source: Option<AiSource>,
     pub mode: Mode,
     pub cancel: &'a AtomicBool,
     pub metrics: &'a Metrics,
+}
+
+struct UnpublishedPreviews<'a> {
+    files: Vec<storage::PublishedFile>,
+    metrics: &'a Metrics,
+}
+
+impl Drop for UnpublishedPreviews<'_> {
+    fn drop(&mut self) {
+        for file in self.files.drain(..) {
+            if let Err(cause) = file.remove() {
+                self.metrics.failure(
+                    &Diagnostic::new(
+                        "LR_SOURCE_CANCEL_CLEANUP",
+                        "publish",
+                        "Nie można usunąć podglądu utworzonego przez przerwane zadanie.",
+                    )
+                    .io(&cause),
+                );
+            }
+        }
+    }
+}
+
+fn destination_problem(metrics: &Metrics, operation: &'static str, cause: &io::Error) -> String {
+    let mut diagnostic = output_problem(cause);
+    if let Some(details) = &mut diagnostic.io_details {
+        details.operation.get_or_insert(operation);
+    }
+    metrics.failure(&diagnostic);
+    diagnostic.display()
 }
 
 impl Batch<'_> {
@@ -49,15 +122,15 @@ impl Batch<'_> {
         emit: &mut impl FnMut(Progress),
     ) -> Result<Summary, String> {
         let output = Directory::open_optional(&summary.output_dir)
-            .map_err(|error| output_problem(&error).display())?;
+            .map_err(|error| destination_problem(self.metrics, "open_output", &error))?;
         if let Some(output) = output {
             if !is_compact(&output)? {
                 return Err(foreign_output());
             }
             self.update(&output, summary, emit)
         } else {
-            let parent =
-                Directory::open(parent).map_err(|error| output_problem(&error).display())?;
+            let parent = Directory::open(parent)
+                .map_err(|error| destination_problem(self.metrics, "open_parent", &error))?;
             self.create(&parent, summary, emit)
         }
     }
@@ -68,14 +141,22 @@ impl Batch<'_> {
         summary: Summary,
         emit: &mut impl FnMut(Progress),
     ) -> Result<Summary, String> {
-        let stage = Stage::new(parent)?;
+        let stage = self
+            .metrics
+            .measure("create_staging", || Stage::new(parent, self.metrics))?;
         if self.mode == Mode::Export {
             return self.export(summary, None, Some(stage), emit);
         }
         let mut summary = self.write(stage.directory(), summary, None, emit)?;
         if summary.available_output.is_some() {
-            self.metrics
-                .measure("publish_set", || stage.publish(&summary.output_dir))?;
+            if self.cancel.load(Ordering::Relaxed) {
+                summary.cancelled = true;
+                summary.available_output = None;
+                return Ok(summary);
+            }
+            self.metrics.measure("publish_set", || {
+                stage.publish(&summary.output_dir, self.metrics)
+            })?;
             if let Ok(output) = Directory::open(&summary.output_dir) {
                 let _ = output.ensure_hidden();
             }
@@ -91,7 +172,7 @@ impl Batch<'_> {
         emit: &mut impl FnMut(Progress),
     ) -> Result<Summary, String> {
         let _lock = storage::transient_lock(&output.path.join(WRITE_LOCK)).map_err(|error| {
-            if collision(&error) || matches!(error.raw_os_error(), Some(5 | 32 | 33)) {
+            if collision(&error) || matches!(error.raw_os_error(), Some(32 | 33)) {
                 Diagnostic::new(
                     "KADR_SESSION_BUSY",
                     "session",
@@ -100,7 +181,7 @@ impl Batch<'_> {
                 .io(&error)
                 .display()
             } else {
-                output_problem(&error).display()
+                destination_problem(self.metrics, "create_lock", &error)
             }
         })?;
         let bytes = self
@@ -150,6 +231,7 @@ impl Batch<'_> {
                 files: stored.lightroom.files,
             },
             manifest: stored.manifest,
+            ai_source: stored.ai_source,
         };
         if self.mode == Mode::Export {
             return self.export(summary, Some((output, &previous)), None, emit);
@@ -230,10 +312,9 @@ impl Batch<'_> {
             quality: summary.quality,
             files,
         };
-        if !self
-            .metrics
-            .measure("verify_sources", || self.verify_export_sources(&manifest))?
-        {
+        if !self.metrics.measure("verify_sources", || {
+            self.verify_export_sources(&manifest, self.cancel)
+        })? {
             summary.cancelled = true;
             return Ok(summary);
         }
@@ -258,23 +339,49 @@ impl Batch<'_> {
                         })
                         .collect()
                 },
-                |scope| scope.annotations.clone(),
+                |scope| {
+                    let mut files = scope.annotations.clone();
+                    if let Some(previous) = previous {
+                        for (name, annotation) in &mut files {
+                            annotation.ai = annotation.ai.or_else(|| {
+                                previous
+                                    .selection
+                                    .files
+                                    .get(name)
+                                    .and_then(|saved| saved.ai)
+                            });
+                        }
+                    }
+                    files
+                },
             ),
             rendered: self.folder_selection.map(|scope| scope.rendered.clone()),
         };
         let expected = ExportManifest {
             manifest,
             lightroom: metadata,
+            ai_source: self.updated_ai_source(previous),
         };
         validate(&expected)?;
-        let hash = self
-            .metrics
-            .measure("write_manifest", || publish(output, &expected, previous))?;
+        if self.cancel.load(Ordering::Relaxed) {
+            summary.cancelled = true;
+            return Ok(summary);
+        }
+        let hash = self.metrics.measure("write_manifest", || {
+            publish(output, &expected, previous, self.metrics)
+        })?;
         let fresh = stage.is_some();
         if let Some(stage) = stage {
-            self.metrics
-                .measure("publish_set", || stage.publish(&summary.output_dir))?;
+            if self.cancel.load(Ordering::Relaxed) {
+                summary.cancelled = true;
+                return Ok(summary);
+            }
+            self.metrics.measure("publish_set", || {
+                stage.publish(&summary.output_dir, self.metrics)
+            })?;
         }
+        // The atomic rename exposed the new index. A late stop cannot undo it
+        // and must not hide an error verifying the published files.
         let output = Directory::open(&summary.output_dir)
             .map_err(|error| output_problem(&error).display())?;
         if fresh {
@@ -293,10 +400,6 @@ impl Batch<'_> {
         })?;
         let mut paths = BTreeSet::new();
         for (name, preview) in &expected.manifest.files {
-            if self.cancel.load(Ordering::Relaxed) {
-                summary.cancelled = true;
-                return Ok(summary);
-            }
             self.metrics.measure("verify_webp", || {
                 let path = export_preview_path(&output, summary.quality, name, preview)
                     .ok_or_else(unverified_output)?;
@@ -316,30 +419,25 @@ impl Batch<'_> {
                 Ok(())
             })?;
         }
-        if !self.metrics.measure("verify_sources", || {
-            self.verify_export_sources(&expected.manifest)
-        })? {
-            summary.cancelled = true;
-            return Ok(summary);
-        }
+        self.metrics.measure("verify_sources", || {
+            self.verify_export_sources(&expected.manifest, &AtomicBool::new(false))
+        })?;
         summary.available_output = Some((summary.quality, output.path.clone()));
         emit(summary.progress(None));
         Ok(summary)
     }
 
-    fn verify_export_sources(&self, manifest: &Manifest) -> Result<bool, String> {
-        if !verify_sources(
-            self.source,
-            self.names,
-            manifest,
-            self.exported,
-            self.cancel,
-        )? {
+    fn verify_export_sources(
+        &self,
+        manifest: &Manifest,
+        cancel: &AtomicBool,
+    ) -> Result<bool, String> {
+        if !verify_sources(self.source, self.names, manifest, self.exported, cancel)? {
             return Ok(false);
         }
         if let Some(scope) = self.folder_selection {
-            let current = discover(self.source, self.cancel)?;
-            if self.cancel.load(Ordering::Relaxed) {
+            let current = discover(self.source, cancel)?;
+            if cancel.load(Ordering::Relaxed) {
                 return Ok(false);
             }
             if &source_names(&current)? != self.names {
@@ -347,7 +445,7 @@ impl Batch<'_> {
             }
             self.metrics.measure("verify_rendered", || {
                 for (name, stamp) in &scope.rendered {
-                    if self.cancel.load(Ordering::Relaxed) {
+                    if cancel.load(Ordering::Relaxed) {
                         return Ok(false);
                     }
                     if &exported_stamp(&scope.destination.join(name))? != stamp {
@@ -369,12 +467,21 @@ impl Batch<'_> {
         emit: &mut impl FnMut(Progress),
     ) -> Result<Summary, String> {
         let metadata_only = self.mode == Mode::Ratings;
+        let mut unpublished = UnpublishedPreviews {
+            files: Vec::new(),
+            metrics: self.metrics,
+        };
         let manifest;
         let current = if metadata_only {
             emit(summary.progress(None));
             &previous.ok_or_else(no_selection)?.manifest
         } else {
-            let cache = PreviewCache::Manifest(previous.map(|snapshot| &snapshot.manifest));
+            let cache = match previous {
+                Some(snapshot) if self.source_annotations.is_some() => {
+                    PreviewCache::TrackedManifest(&snapshot.manifest, &mut unpublished.files)
+                }
+                _ => PreviewCache::Manifest(previous.map(|snapshot| &snapshot.manifest)),
+            };
             let (files, failures) = collect_previews(
                 self.sources,
                 output,
@@ -436,13 +543,22 @@ impl Batch<'_> {
                 files: notes.files,
                 rendered: None,
             };
+            if self.cancel.load(Ordering::Relaxed) {
+                summary.cancelled = true;
+                return Ok(summary);
+            }
+            // From this point the new manifest can reference the generated previews.
+            let _files_in_commit = std::mem::take(&mut unpublished.files);
             self.metrics.measure("write_manifest", || {
+                let ai_source = self.updated_ai_source(previous);
                 publish_manifest(
                     output,
                     current,
                     &lightroom,
                     previous,
-                    self.source_annotations.is_some(),
+                    self.source_annotations.is_some() || ai_source.is_some(),
+                    ai_source,
+                    self.metrics,
                 )
             })?;
             if metadata_only {
@@ -454,6 +570,15 @@ impl Batch<'_> {
             emit(summary.progress(None));
         }
         Ok(summary)
+    }
+
+    fn updated_ai_source(&self, previous: Option<&SelectionSnapshot>) -> Option<AiSource> {
+        match self.ai_source {
+            Some(AiSource::Preserved) | None => previous
+                .and_then(|snapshot| snapshot.ai_source)
+                .or(self.ai_source),
+            source => source,
+        }
     }
 }
 
@@ -507,8 +632,17 @@ fn publish(
     output: &Directory,
     value: &ExportManifest,
     previous: Option<&SelectionSnapshot>,
+    metrics: &Metrics,
 ) -> Result<String, String> {
-    publish_manifest(output, &value.manifest, &value.lightroom, previous, false)
+    publish_manifest(
+        output,
+        &value.manifest,
+        &value.lightroom,
+        previous,
+        value.lightroom.rendered.is_some(),
+        value.ai_source,
+        metrics,
+    )
 }
 
 fn display_names(files: &BTreeMap<String, Annotation>) -> serde_json::Value {
@@ -534,12 +668,46 @@ fn display_names(files: &BTreeMap<String, Annotation>) -> serde_json::Value {
     serde_json::Value::Object(names.collect())
 }
 
+#[derive(Default)]
+struct PrettyManifest(Vec<u8>);
+
+impl io::Write for PrettyManifest {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > PRETTY_MANIFEST_LIMIT - self.0.len() {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn manifest_bytes(value: &impl Serialize) -> io::Result<Vec<u8>> {
+    let mut pretty = PrettyManifest::default();
+    match serde_json::to_writer_pretty(&mut pretty, value) {
+        Ok(()) => Ok(pretty.0),
+        Err(error) if error.io_error_kind() == Some(io::ErrorKind::FileTooLarge) => {
+            json_bytes(value)
+        }
+        Err(error) => Err(io::Error::other(error)),
+    }
+}
+
+fn is_pretty_manifest(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"{\n  \"")
+}
+
 fn publish_manifest(
     output: &Directory,
     manifest: &Manifest,
     metadata: &LightroomMetadata,
     previous: Option<&SelectionSnapshot>,
     explicit_unknowns: bool,
+    ai_source: Option<AiSource>,
+    metrics: &Metrics,
 ) -> Result<String, String> {
     let actual = read_json_bytes(&output.path.join(NAME)).map_err(|_| stale_output())?;
     if actual.as_deref().map(digest).as_ref() != previous.map(|old| &old.selection.manifest_sha256)
@@ -548,19 +716,24 @@ fn publish_manifest(
     }
     #[derive(Serialize)]
     struct Published<'a, Metadata> {
+        summary: &'a PhotoCounts,
+        ai_source: Option<AiSource>,
         #[serde(flatten)]
         manifest: &'a Manifest,
         lightroom: Metadata,
         display_names: &'a serde_json::Value,
     }
     #[derive(Serialize)]
-    struct SourceAnnotation {
+    struct CompleteAnnotation<'a> {
         selected: bool,
         rating: Option<u8>,
         flag: Option<i8>,
         ai: Option<bool>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rendered_name: Option<&'a str>,
     }
     let display_names = display_names(&metadata.files);
+    let summary = PhotoCounts::from_annotations(&metadata.files);
     let bytes = if !explicit_unknowns
         && let Some(old) = previous
         && let Some(actual) = actual
@@ -569,36 +742,55 @@ fn publish_manifest(
     {
         let mut stored: serde_json::Value =
             serde_json::from_slice(&actual).map_err(|_| damaged_selection())?;
-        if stored["display_names"] == display_names {
+        let summary = serde_json::to_value(&summary)
+            .map_err(|error| selection_write_error(&io::Error::other(error)))?;
+        let source = serde_json::to_value(ai_source)
+            .map_err(|error| selection_write_error(&io::Error::other(error)))?;
+        let unchanged = stored["display_names"] == display_names
+            && stored["summary"] == summary
+            && stored.get("ai_source") == Some(&source);
+        let was_pretty = is_pretty_manifest(&actual);
+        if unchanged && was_pretty && actual.len() <= PRETTY_MANIFEST_LIMIT {
             return Ok(old.selection.manifest_sha256.clone());
         }
-        // Backfill the labels without changing how previous versions serialized metadata.
+        // Backfill additive fields while preserving the original per-photo objects.
+        stored["summary"] = summary;
+        stored["ai_source"] = source;
         stored["display_names"] = display_names;
-        json_bytes(&stored)
+        let bytes = manifest_bytes(&stored).map_err(|error| selection_write_error(&error))?;
+        if unchanged && !was_pretty && !is_pretty_manifest(&bytes) {
+            return Ok(old.selection.manifest_sha256.clone());
+        }
+        Ok(bytes)
     } else if explicit_unknowns {
         let files = metadata.files.iter().map(|(name, annotation)| {
             (
                 name,
-                SourceAnnotation {
+                CompleteAnnotation {
                     selected: annotation.selected,
                     rating: annotation.rating,
                     flag: annotation.flag,
                     ai: annotation.ai,
+                    rendered_name: annotation.rendered_name.as_deref(),
                 },
             )
         });
-        json_bytes(&Published {
+        manifest_bytes(&Published {
+            summary: &summary,
+            ai_source,
             manifest,
             lightroom: LightroomMetadata {
                 version: metadata.version,
                 source_sha256: metadata.source_sha256.clone(),
                 files: files.collect::<BTreeMap<_, _>>(),
-                rendered: None,
+                rendered: metadata.rendered.as_ref(),
             },
             display_names: &display_names,
         })
     } else {
-        json_bytes(&Published {
+        manifest_bytes(&Published {
+            summary: &summary,
+            ai_source,
             manifest,
             lightroom: metadata,
             display_names: &display_names,
@@ -611,10 +803,17 @@ fn publish_manifest(
     {
         return Ok(hash);
     }
-    storage::publish_with(output, OsStr::new(NAME), &bytes, previous.is_some(), || {
-        Ok(())
-    })
-    .map_err(|error| selection_write_error(&error))?;
+    storage::publish_measured(
+        output,
+        OsStr::new(NAME),
+        &bytes,
+        previous.is_some(),
+        Some(metrics),
+    )
+    .map_err(|error| {
+        let _ = destination_problem(metrics, "publish_manifest", &error);
+        selection_write_error(&error)
+    })?;
     Ok(hash)
 }
 
@@ -638,24 +837,24 @@ fn report_failures(summary: &mut Summary, failures: &[Diagnostic]) {
 struct Stage(Option<Directory>);
 
 impl Stage {
-    fn new(parent: &Directory) -> Result<Self, String> {
+    fn new(parent: &Directory, metrics: &Metrics) -> Result<Self, String> {
         Directory::stage(parent)
             .map(|directory| Self(Some(directory)))
-            .map_err(|error| output_problem(&error).display())
+            .map_err(|error| destination_problem(metrics, "create_staging", &error))
     }
 
     fn directory(&self) -> &Directory {
         self.0.as_ref().unwrap()
     }
 
-    fn publish(mut self, destination: &Path) -> Result<(), String> {
+    fn publish(mut self, destination: &Path, metrics: &Metrics) -> Result<(), String> {
         self.directory()
             .publish_directory(destination)
             .map_err(|error| {
                 if collision(&error) {
                     foreign_output()
                 } else {
-                    output_problem(&error).display()
+                    destination_problem(metrics, "publish_directory", &error)
                 }
             })?;
         self.0.take();
@@ -671,5 +870,19 @@ impl Drop for Stage {
             // This sibling was created exclusively for this call and never adopted from disk.
             let _ = fs::remove_dir_all(path);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_keeps_the_compact_encoding_when_only_whitespace_exceeds_the_wp_limit() {
+        let near_limit =
+            serde_json::json!({"files": [{"payload": "x".repeat(PRETTY_MANIFEST_LIMIT - 30)}]});
+        let compact = json_bytes(&near_limit).unwrap();
+        assert!(compact.len() <= PRETTY_MANIFEST_LIMIT);
+        assert_eq!(manifest_bytes(&near_limit).unwrap(), compact);
     }
 }

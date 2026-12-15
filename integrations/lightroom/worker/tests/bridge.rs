@@ -1,9 +1,13 @@
 use serde_json::{Value, json};
+use std::io::Read;
+use std::os::windows::fs::OpenOptionsExt;
 use std::process::Command;
+use std::time::{Duration, Instant};
 use std::{
     env, fs,
     path::{Path, PathBuf},
 };
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 
 const ID: &str = "92ad0bb9-1428-468a-8be3-8321879ad9c9";
 fn call(job: Value) -> Vec<String> {
@@ -15,13 +19,7 @@ fn call_in(profile: &Path, id: &str, job: Value) -> Vec<String> {
     let prefix = format!("preview-{id}");
     let input = profile.join(format!("{prefix}.json"));
     fs::write(&input, job.to_string()).unwrap();
-    let _ = Command::new(env!("CARGO_BIN_EXE_PreviewGeneratorWorker"))
-        .env("TEMP", profile)
-        .env("TMP", profile)
-        .env("LOCALAPPDATA", profile)
-        .args(["--job", id])
-        .status()
-        .unwrap();
+    let _ = worker_command(profile, id).status().unwrap();
     let path = profile.join(format!("{prefix}.result"));
     assert!(path.exists(), "missing result");
     assert!(!input.exists(), "private job not consumed");
@@ -31,6 +29,233 @@ fn call_in(profile: &Path, id: &str, job: Value) -> Vec<String> {
         .take(6)
         .map(str::to_string)
         .collect()
+}
+
+fn worker_command(profile: &Path, id: &str) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_PreviewGeneratorWorker"));
+    command
+        .env("TEMP", profile)
+        .env("TMP", profile)
+        .env("LOCALAPPDATA", profile)
+        .args(["--job", id]);
+    command
+}
+
+#[test]
+fn diagnostics_exports_only_technical_fields_and_keeps_a_bounded_history() {
+    let profile = tempfile::tempdir().unwrap();
+    let logs = profile.path().join("PreviewGenerator/Logs");
+    fs::create_dir_all(&logs).unwrap();
+    let report = |key: &str| {
+        let process = Command::new(env!("CARGO_BIN_EXE_PreviewGeneratorWorker"))
+            .env("TEMP", profile.path())
+            .env("TMP", profile.path())
+            .env("LOCALAPPDATA", profile.path())
+            .args(["--diagnostics", key])
+            .status()
+            .unwrap();
+        assert!(process.success(), "diagnostics exit {:?}", process.code());
+        let reply =
+            fs::read_to_string(profile.path().join(format!("preview-{key}.result"))).unwrap();
+        let lines: Vec<_> = reply.lines().collect();
+        assert_eq!(lines.len(), 5);
+        assert_eq!(lines[1], "LR_DIAGNOSTICS_REPORT_READY");
+        let path = profile
+            .path()
+            .join(format!("PreviewGenerator/Reports/diagnostics-{key}.json"));
+        assert_eq!(Path::new(lines[4]), path);
+        let text = fs::read_to_string(path).unwrap();
+        assert!(!text.contains("private-client"));
+        serde_json::from_str::<Value>(&text).unwrap()
+    };
+    assert_eq!(report(ID)["events"], json!([]));
+    let original = json!({"component":"PreviewGeneratorWorker","job_id":ID,"event_id":ID,
+        "version":"1.8.5","stage":"source_folder","status":"ERROR","unix_time":1789000001,
+        "code":"LR_JOB_INCOMPLETE","input":"private-client.jpg","counts":{"failed":486, "private-client":44},
+        "errors":[{"operation":"rename_output","code":"KADR_OUTPUT_WRITE","os_code":32,"count":486,"message":"private-client"}],
+        "phases":{"write_webp":{"failures":486,"path":"private-client"}}});
+    fs::write(logs.join(format!("job-{ID}.json")), original.to_string()).unwrap();
+    let live = json!({"component":"PreviewGeneratorWorker","status":"RUNNING","job_id":ID,"event_id":ID,
+        "stage":"source_folder","unix_time":1789000002,"active_ms":{"rename_output":2000,"private-client":1}});
+    fs::write(logs.join(format!("running-{ID}.json")), live.to_string()).unwrap();
+    let lua = json!({"component":"PreviewGeneratorLightroom","code":"LR_WORKER_STARTED","stage":"worker",
+        "version":"1.8.7","event_id":ID,"unix_time":1789000000,"file":"private-client"});
+    fs::write(
+        logs.join("lightroom-1789000000.jsonl"),
+        format!("{lua}\npartial"),
+    )
+    .unwrap();
+    fs::write(logs.join("unrelated.json"), "private-client").unwrap();
+    let legacy_id = "0bdb6878-6ab7-4838-9716-2a7f0250a23f";
+    let legacy = json!({"component":"PreviewGeneratorWorker","job_id":legacy_id,"event_id":null,
+        "version":"0.1.1","stage":"check","code":"LR_UPDATE_CLIENT","unix_time":1789000003,
+        "detail":"private-client"});
+    fs::write(
+        logs.join(format!("job-{legacy_id}.json")),
+        legacy.to_string(),
+    )
+    .unwrap();
+    fs::write(
+        logs.join("job-00000000-0000-0000-0000-000000000000.json"),
+        legacy.to_string(),
+    )
+    .unwrap();
+    let reports = profile.path().join("PreviewGenerator/Reports");
+    let foreign = reports.join("diagnostics-00000000-0000-0000-0000-000000000000.json");
+    fs::write(&foreign, "private-client").unwrap();
+    for i in 1..=7 {
+        let data = report(&format!("0637fb3b-8dee-45e8-b2e1-{i:012}"));
+        assert_eq!(data["events"].as_array().unwrap().len(), 4);
+        assert_eq!(data["events"][3]["code"], "LR_UPDATE_CLIENT");
+        assert_eq!(data["events"][3]["job_id"], legacy_id);
+        assert_eq!(data["events"][3]["status"], "ERROR");
+        assert_eq!(data["events"][0]["code"], "LR_WORKER_STARTED");
+        assert_eq!(data["events"][1]["errors"][0]["os_code"], 32);
+        assert_eq!(data["last_worker_error"]["code"], "LR_UPDATE_CLIENT");
+        assert_eq!(data["events"][2]["active_ms"]["rename_output"], 2000);
+        assert_eq!(data["events"][1]["counts"]["failed"], 486);
+        assert_eq!(data["events"][1]["phases"]["write_webp"]["failures"], 486);
+    }
+    assert!(foreign.exists());
+    assert_eq!(fs::read_dir(reports).unwrap().count(), 7);
+}
+
+#[test]
+fn a_cancel_marker_stops_the_job_before_any_new_output() {
+    let profile = tempfile::tempdir().unwrap();
+    let source = profile.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(
+        source.join("photo.jpg"),
+        include_bytes!("../../../../tests/fixtures/gradient-landscape.jpg"),
+    )
+    .unwrap();
+    let base = profile.path().join(format!("preview-{ID}"));
+    let cancel = base.with_extension("cancel");
+    fs::write(&cancel, b"").unwrap();
+
+    let reply = call_in(
+        profile.path(),
+        ID,
+        json!({"version":1,"lang":"pl","mode":"source_folder","folder":source}),
+    );
+    assert_eq!(
+        (&reply[0][..], &reply[1][..]),
+        ("ERROR", "LR_JOB_CANCELLED")
+    );
+    assert!(reply[2].starts_with("Anulowano"));
+    assert!(reply[3].is_empty());
+    assert!(!source.join(".previews-local").exists());
+    assert!(cancel.is_file(), "Lightroom owns the cancellation marker");
+    let log: Value = serde_json::from_slice(&fs::read(&reply[4]).unwrap()).unwrap();
+    assert_eq!(log["code"], "LR_JOB_CANCELLED");
+    assert_eq!(log["counts"]["cancelled"], true);
+}
+
+#[test]
+fn a_foreign_progress_file_is_preserved_and_the_collision_is_logged() {
+    let profile = tempfile::tempdir().unwrap();
+    let source = profile.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(
+        source.join("photo.jpg"),
+        include_bytes!("../../../../tests/fixtures/gradient-landscape.jpg"),
+    )
+    .unwrap();
+    let progress = profile.path().join(format!("preview-{ID}.progress"));
+    fs::write(&progress, b"foreign").unwrap();
+
+    let reply = call_in(
+        profile.path(),
+        ID,
+        json!({"version":1,"lang":"en","mode":"source_folder","folder":source}),
+    );
+    assert_eq!(reply[0], "OK", "{reply:?}");
+    assert_eq!(fs::read(progress).unwrap(), b"foreign");
+    let log = profile
+        .path()
+        .join(format!("PreviewGenerator/Logs/job-{ID}.json"));
+    let record: Value = serde_json::from_slice(&fs::read(log).unwrap()).unwrap();
+    assert!(record["communication_errors"]["LR_PROGRESS_WRITE_FAILED"].is_i64());
+}
+
+#[test]
+fn live_progress_is_readable_without_write_sharing_and_the_job_can_stop() {
+    let profile = tempfile::tempdir().unwrap();
+    let source = profile.path().join("source");
+    fs::create_dir(&source).unwrap();
+    let fixture = include_bytes!("../../../../tests/fixtures/gradient-landscape.jpg");
+    let mut photos = Vec::new();
+    for index in 0..800 {
+        let name = format!("photo-{index}.jpg");
+        fs::write(source.join(&name), fixture).unwrap();
+        photos.push(json!({"name":name,"rating":0,"selected":true}));
+    }
+    let base = profile.path().join(format!("preview-{ID}"));
+    let progress = base.with_extension("progress");
+    let cancel = base.with_extension("cancel");
+    let job = json!({"version":1,"lang":"en","mode":"export","folder":source,"photos":photos});
+    fs::write(base.with_extension("json"), job.to_string()).unwrap();
+    let mut child = worker_command(profile.path(), ID).spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut sample = None;
+    let status = loop {
+        if sample.is_none()
+            && let Ok(mut file) = fs::File::options()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&progress)
+        {
+            let mut value = String::new();
+            file.read_to_string(&mut value).unwrap();
+            sample = Some(value);
+            let live_path = profile
+                .path()
+                .join(format!("PreviewGenerator/Logs/running-{ID}.json"));
+            let mut live = String::new();
+            fs::File::options()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&live_path)
+                .expect("diagnostics must be readable by a backup tool during a job")
+                .read_to_string(&mut live)
+                .unwrap();
+            let record: Value = serde_json::from_str(&live).unwrap();
+            assert_eq!(record["job_id"], ID);
+            assert_eq!(record["status"], "RUNNING");
+            assert!(!live.contains("photo-"));
+            fs::write(&cancel, b"cancel").unwrap();
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("worker timed out with progress {sample:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    let sample = sample.expect("no live progress could be read by a read-only Windows handle");
+    let (done, total) = sample.trim_end_matches('\n').split_once('/').unwrap();
+    assert_eq!(total, "800");
+    assert!(done.parse::<usize>().unwrap() < 800);
+    assert_eq!(status.code(), Some(1));
+    let reply = fs::read_to_string(base.with_extension("result")).unwrap();
+    assert!(
+        reply.starts_with("ERROR\nLR_JOB_CANCELLED\nCancelled."),
+        "{reply}"
+    );
+    assert!(!source.join(".previews-local").exists());
+    assert!(!progress.exists());
+    assert!(
+        !profile
+            .path()
+            .join(format!("PreviewGenerator/Logs/running-{ID}.json"))
+            .exists()
+    );
+    assert_eq!(fs::read(&cancel).unwrap(), b"cancel");
 }
 
 #[test]
@@ -470,7 +695,7 @@ fn folder_export_includes_unselected_and_uncatalogued_photos_and_tracks_the_rena
     fs::write(source.join("sidecar.xmp"), b"not a photo").unwrap();
     fs::write(dest.join("chosen (kopia).jpg"), fixture).unwrap();
     let job = json!({
-        "version":1,"lang":"pl","mode":"folder_export","folder":source,"destination":dest,
+        "version":1,"lang":"pl","mode":"folder_export","folder":source,"destination":dest,"ai_source":"flags",
         "quality":73,"photos":[
             {"name":"chosen.jpg","rating":3,"selected":true,"flag":1,"ai":true,"rendered_name":"chosen (kopia).jpg"},
             {"name":"rejected.jpg","rating":0,"selected":false,"flag":-1,"ai":null},
@@ -493,6 +718,11 @@ fn folder_export_includes_unselected_and_uncatalogued_photos_and_tracks_the_rena
     };
     let saved = manifest();
     assert_eq!(saved["quality"], 73);
+    assert_eq!(saved["ai_source"], "flags");
+    assert_eq!(
+        saved["summary"],
+        json!({"all":3,"ai":1,"combined":1,"stars":1,"ai_unknown":2,"ratings_unknown":1})
+    );
     let files = saved["files"].as_object().unwrap();
     assert_eq!(files.len(), 3);
     for record in files.values() {
@@ -508,16 +738,33 @@ fn folder_export_includes_unselected_and_uncatalogued_photos_and_tracks_the_rena
     let photos = &saved["lightroom"]["files"];
     assert_eq!(photos["rejected.jpg"]["flag"], -1);
     assert_eq!(photos["rejected.jpg"]["selected"], false);
-    assert!(photos["uncatalogued.jpg"]["flag"].is_null());
-    assert!(photos["uncatalogued.jpg"]["rating"].is_null());
-    assert!(photos["uncatalogued.jpg"]["ai"].is_null());
+    assert_eq!(
+        photos["uncatalogued.jpg"],
+        json!({"rating":null,"selected":false,"flag":null,"ai":null})
+    );
     assert!(!dest.join("rejected.jpg").exists());
     assert_eq!(fs::read_dir(&output).unwrap().count(), 4);
     let missing = output.join(files["rejected.jpg"]["preview"].as_str().unwrap());
     fs::remove_file(&missing).unwrap();
-    let reply = call_in(profile.path(), "39268601-ff1a-4984-adb2-543b967df841", job);
+    let mut refresh = job;
+    refresh["ai_source"] = json!("preserved");
+    refresh["photos"][0]["ai"] = Value::Null;
+    refresh["photos"][0]["rating"] = json!(0);
+    let reply = call_in(
+        profile.path(),
+        "39268601-ff1a-4984-adb2-543b967df841",
+        refresh,
+    );
     assert_eq!(reply[0], "OK", "{reply:?}");
     assert!(reply[2].contains("Utworzono: 1. Aktualne: 2."));
+    let refreshed = manifest();
+    assert_eq!(refreshed["ai_source"], "flags");
+    assert_eq!(refreshed["lightroom"]["files"]["chosen.jpg"]["ai"], true);
+    assert_eq!(refreshed["lightroom"]["files"]["chosen.jpg"]["rating"], 0);
+    assert_eq!(
+        refreshed["files"]["chosen.jpg"]["preview"],
+        saved["files"]["chosen.jpg"]["preview"]
+    );
     assert!(missing.is_file());
 }
 
@@ -571,6 +818,16 @@ fn source_folder_indexes_all_originals_and_refreshes_only_their_annotations() {
     let output = source.join(".previews-local-sesja_2");
     assert_eq!(Path::new(&reply[3]), output);
     assert!(!source.join(".previews-local").exists());
+    let manifest = output.join("manifest-00000000000000000001.json");
+    let first_bytes = fs::read(&manifest).unwrap();
+    assert!(first_bytes.starts_with(b"{\n  \"summary\": {\n    \"all\": 4,"));
+    let repeated = call_in(
+        profile.path(),
+        "4dfda5fd-1279-499b-9fec-9a9ee91f086d",
+        job.clone(),
+    );
+    assert_eq!(repeated[0], "OK", "{repeated:?}");
+    assert_eq!(fs::read(&manifest).unwrap(), first_bytes);
     let index = || -> Value {
         serde_json::from_slice(
             &fs::read(output.join("manifest-00000000000000000001.json")).unwrap(),
@@ -581,6 +838,10 @@ fn source_folder_indexes_all_originals_and_refreshes_only_their_annotations() {
     assert_eq!(saved["schema"], "kadrproof-manifest");
     assert_eq!(saved["version"], 3);
     assert_eq!(saved["quality"], 73);
+    assert_eq!(
+        saved["summary"],
+        json!({"all":4,"ai":2,"combined":3,"stars":3,"ai_unknown":1,"ratings_unknown":1})
+    );
     assert!(saved["lightroom"].get("rendered").is_none());
     assert_eq!(
         saved["lightroom"]["files"]["chosen.jpg"],
@@ -633,6 +894,10 @@ fn source_folder_indexes_all_originals_and_refreshes_only_their_annotations() {
     assert!(reply[2].contains("Jakość: 73. Sprawdzono: 4."));
     let refreshed = index();
     assert_eq!(refreshed["quality"], 73);
+    assert_eq!(
+        refreshed["summary"],
+        json!({"all":4,"ai":2,"combined":4,"stars":3,"ai_unknown":0,"ratings_unknown":0})
+    );
     assert_eq!(refreshed["files"], saved["files"]);
     assert_eq!(
         refreshed["lightroom"]["files"]["uncatalogued.jpg"],
@@ -767,6 +1032,16 @@ fn source_folder_uses_the_default_without_catalog_annotations() {
         "{reply:?}"
     );
     assert_eq!(Path::new(&reply[3]), source.join(".previews-local"));
+    let output = Path::new(&reply[3]);
+    let index: Value = serde_json::from_slice(
+        &fs::read(output.join("manifest-00000000000000000001.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        index["summary"],
+        json!({"all":1,"ai":null,"combined":null,"stars":0,"ai_unknown":1,"ratings_unknown":1})
+    );
+    assert_eq!(index.get("ai_source"), Some(&Value::Null));
 }
 
 #[test]
@@ -783,7 +1058,7 @@ fn classic_ratings_refresh_preserves_ai_and_flags_from_a_source_folder() {
         profile.path(),
         ID,
         json!({
-            "version":1,"lang":"pl","mode":"source_folder","folder":source,
+            "version":1,"lang":"pl","mode":"source_folder","folder":source,"ai_source":"flags",
             "photos":[{"name":"chosen.jpg","rating":3,"selected":true,"flag":1,"ai":true}]
         }),
     );
@@ -792,6 +1067,7 @@ fn classic_ratings_refresh_preserves_ai_and_flags_from_a_source_folder() {
     let manifest = output.join("manifest-00000000000000000001.json");
     let mut legacy: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
     legacy.as_object_mut().unwrap().remove("display_names");
+    legacy.as_object_mut().unwrap().remove("summary");
     fs::write(&manifest, serde_json::to_vec(&legacy).unwrap()).unwrap();
 
     let preview = output.join(legacy["files"]["chosen.jpg"]["preview"].as_str().unwrap());
@@ -809,27 +1085,49 @@ fn classic_ratings_refresh_preserves_ai_and_flags_from_a_source_folder() {
     assert_eq!(reply[0], "OK", "{reply:?}");
     let index: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
     assert_eq!(index["lightroom"], legacy["lightroom"]);
+    assert_eq!(index["ai_source"], "flags");
+    assert_eq!(
+        index["summary"],
+        json!({"all":1,"ai":1,"combined":1,"stars":1,"ai_unknown":0,"ratings_unknown":0})
+    );
     assert_eq!(
         index["display_names"],
         json!({"chosen.jpg":"chosen.jpg__AI__3gw.webp"})
     );
+    let pretty_bytes = fs::read(&manifest).unwrap();
+    assert!(pretty_bytes.starts_with(b"{\n  \""));
+    fs::write(&manifest, serde_json::to_vec(&index).unwrap()).unwrap();
+    for id in [
+        "dc4db529-9beb-45ac-9e45-ad7bbae815f2",
+        "934a0426-71be-4c7e-9107-b7772eeb6de4",
+    ] {
+        let reply = call_in(profile.path(), id, ratings_job.clone());
+        assert_eq!(reply[0], "OK", "{reply:?}");
+        assert_eq!(fs::read(&manifest).unwrap(), pretty_bytes);
+    }
 
     let mut ratings_job = ratings_job;
-    ratings_job["photos"][0]["rating"] = json!(4);
+    ratings_job["photos"][0]["rating"] = json!(0);
     let reply = call_in(
         profile.path(),
         "4f463170-fac9-4478-b587-4d024394c029",
         ratings_job,
     );
     assert_eq!(reply[0], "OK", "{reply:?}");
+    assert!(fs::read(&manifest).unwrap().starts_with(b"{\n  \""));
     let index: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    assert_eq!(index["ai_source"], "flags");
+    assert_eq!(
+        index["summary"],
+        json!({"all":1,"ai":1,"combined":1,"stars":0,"ai_unknown":0,"ratings_unknown":0})
+    );
     assert_eq!(
         index["lightroom"]["files"]["chosen.jpg"],
-        json!({"rating":4,"selected":true,"flag":1,"ai":true})
+        json!({"rating":0,"selected":true,"flag":1,"ai":true})
     );
     assert_eq!(
         index["display_names"],
-        json!({"chosen.jpg":"chosen.jpg__AI__4gw.webp"})
+        json!({"chosen.jpg":"chosen.jpg__AI__0gw.webp"})
     );
     assert_eq!(index["files"], legacy["files"]);
     assert_eq!(fs::read(&preview).unwrap(), before);

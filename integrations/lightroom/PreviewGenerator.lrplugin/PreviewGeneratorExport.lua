@@ -46,7 +46,7 @@ end
 
 function Export.updateExportSettings(settings)
     setExportFormat(settings)
-    if Panel.isSource(settings) then Panel.redirectSourceDestination(settings) end
+    Panel.prepareDestination(settings)
 end
 
 function Export.startDialog(settings)
@@ -116,7 +116,7 @@ local function planSource(session, settings, photos)
         folder, folderKey = folder or parent, key
     end
     if managedFolder(folderKey) then return nil, 'LR_OUTPUT_OVERLAP' end
-    local all, code = Catalog.folderExport(session.catalog, folder, photos, settings.pgAI, metadata)
+    local all, code, aiSource = Catalog.folderExport(session.catalog, folder, photos, settings.pgAI, metadata)
     if not all then return nil, code end
     for _, photo in ipairs(all) do
         if settings.pgAI == 'flags' then
@@ -126,12 +126,12 @@ local function planSource(session, settings, photos)
             photo.ai = photo.rating ~= nil
         end
     end
-    return { mode = 'source_folder', folder = folder, previewDirectory = directory, photos = all }
+    return { mode = 'source_folder', folder = folder, previewDirectory = directory, photos = all, aiSource = aiSource }
 end
 
 local function planRenditions(session, settings)
     local stopOnReject = settings.stopOnReject
-    local entireFolder = settings.previewScope == 'folder'
+    local entireFolder = Panel.isFolderCopy(settings)
     if not entireFolder and settings.previewScope ~= 'selected' then
         return nil, 'LR_EXPORT_SCOPE_INVALID'
     end
@@ -149,6 +149,7 @@ local function planRenditions(session, settings)
             if not folder then return nil, 'LR_EXPORT_INVALID_DESTINATION' end
             local folderKey = Catalog.pathKey(folder)
             if plan.folderKey and plan.folderKey ~= folderKey then return nil, 'LR_EXPORT_MULTIPLE_FOLDERS' end
+            if not plan.folderKey and Panel.isTemporaryDestination(folder) then return nil, 'LR_EXPORT_INVALID_DESTINATION' end
             if not plan.folderKey and managedFolder(folderKey) then return nil, 'LR_OUTPUT_OVERLAP' end
             if not Catalog.supportedFile(name) then return nil, 'LR_EXPORT_UNSUPPORTED_FILE' end
             plan.folder, plan.folderKey = plan.folder or folder, folderKey
@@ -196,7 +197,7 @@ local function planRenditions(session, settings)
     end
     if sourceFolders[plan.folderKey] then return nil, 'LR_EXPORT_SOURCE_DESTINATION' end
     if entireFolder then
-        local all, code = Catalog.folderExport(session.catalog, plan.source, photos, settings.pgAI, metadata)
+        local all, code, aiSource = Catalog.folderExport(session.catalog, plan.source, photos, settings.pgAI, metadata)
         if not all then return nil, code end
         local names = {}
         for _, photo in ipairs(photos) do
@@ -216,7 +217,7 @@ local function planRenditions(session, settings)
             end
         end
         if matched ~= #photos then return nil, 'LR_EXPORT_OUTPUT_CHANGED' end
-        plan.fullSet = all
+        plan.fullSet, plan.aiSource = all, aiSource
     end
     return plan
 end
@@ -261,7 +262,8 @@ local function collectRenditions(context, progress, plan)
     if #photos == 0 then return nil, 'LR_EXPORT_NO_OUTPUT', counts end
     if #photos ~= plan.total then return nil, 'LR_EXPORT_RENDER_PARTIAL', counts end
     if plan.fullSet then
-        return { mode = 'folder_export', folder = plan.source, destination = plan.folder, photos = plan.fullSet }, nil, counts
+        return { mode = 'folder_export', folder = plan.source, destination = plan.folder,
+            photos = plan.fullSet, aiSource = plan.aiSource }, nil, counts
     end
     return { mode = 'export', folder = plan.folder, photos = photos }, nil, counts
 end
@@ -276,23 +278,19 @@ local function reserveFolder(functionContext, key)
 end
 
 local function generatePreviews(progress, id, lang, strings, state, selection, counts, quality, offset)
-    -- LrTasks.execute cannot safely stop a running worker.
-    progress:setCancelable(false)
     if progress:isCanceled() then return nil, nil, nil, true end
-    progress:setCaption(strings.exportGenerating)
     selection.quality = quality
     state.selection = selection
     state.counts = counts
-    local result, workerError = Worker.run(id, lang, selection.mode, selection, selection.destination, nil, function(done, total)
-        progress:setPortionComplete(offset + (1 - offset) * done / total, 1)
-        progress:setCaption(strings.countProgress:format(done, total))
-    end)
-    return result, workerError, counts
+    local ready = LrTasks.pcall(progress.setCaption, progress, strings.exportGenerating)
+    if not ready then return nil, 'LR_EXPORT_PROGRESS_UNAVAILABLE', counts end
+    local hooks = Dialog.previewProgress(progress, strings, id, offset)
+    local result, workerError = Worker.run(id, lang, selection.mode, selection, selection.destination, nil, hooks)
+    return result, workerError, counts, Worker.wasCanceled(result, workerError)
 end
 
 local function runSource(functionContext, context, progress, id, lang, strings, state)
     local session, settings = context.exportSession, context.propertyTable
-    progress:setCancelable(true)
     local photos, skipError = sourcePhotos(session)
     if progress:isCanceled() then return nil, nil, nil, true end
     if not photos then return nil, skipError end
@@ -310,12 +308,14 @@ local function runSource(functionContext, context, progress, id, lang, strings, 
 end
 
 local function runExport(functionContext, context, progress, id, lang, strings, state)
-    if context.propertyTable.LR_export_destinationType == 'tempFolder' then
+    local settings = context.propertyTable
+    local mode = settings.LR_export_destinationType
+    if mode == 'tempFolder' or (mode == 'specificFolder' and Panel.isTemporaryDestination(settings.LR_export_destinationPathPrefix)) then
         return nil, 'LR_EXPORT_INVALID_DESTINATION'
     end
-    local quality = Panel.quality(context.propertyTable)
+    local quality = Panel.quality(settings)
     if not quality then return nil, 'LR_EXPORT_QUALITY_INVALID' end
-    local plan, planError = planRenditions(context.exportSession, context.propertyTable)
+    local plan, planError = planRenditions(context.exportSession, settings)
     if progress:isCanceled() then return nil, nil, nil, true end
     if not plan then return nil, planError end
     local folderKey = plan.folderKey
@@ -355,22 +355,25 @@ function Export.processRenderedPhotos(functionContext, context)
     local atSource = Panel.isSource(context.propertyTable)
     local state = { start = LrDate.currentTime() }
     Diagnostics.log(id, 'export', 'LR_EXPORT_STARTED', 0)
-    local progressReady, progress = LrTasks.pcall(function()
+    local progress
+    local progressReady = LrTasks.pcall(function()
         if atSource then
             -- The independent WebP job never enters Lightroom's rendering pipeline.
-            return LrProgressScope { title = strings.exportGenerating, functionContext = functionContext }
+            progress = LrProgressScope { title = strings.exportGenerating, functionContext = functionContext }
+        else
+            progress = context:configureProgress { title = strings.exportProgress, renderPortion = renderPortion }
         end
-        return context:configureProgress { title = strings.exportProgress, renderPortion = renderPortion }
+        progress:setCancelable(true)
     end)
-    if not progressReady or not progress then
+    if not progressReady then
+        if progress then Dialog.finishProgress(progress, id, state.start) end
         local code = 'LR_EXPORT_PROGRESS_UNAVAILABLE'
         Diagnostics.log(id, 'progress', code, (LrDate.currentTime() - state.start) * 1000)
         return Dialog.showResult(strings, { status = 'ERROR', id = id, code = code })
     end
     local ok, result, code, counts, canceled =
         LrTasks.pcall(atSource and runSource or runExport, functionContext, context, progress, id, lang, strings, state)
-    canceled = canceled or progress:isCanceled()
-    progress:done()
+    Dialog.finishProgress(progress, id, state.start)
     if canceled then
         Diagnostics.log(id, 'export', 'LR_EXPORT_CANCELED', (LrDate.currentTime() - state.start) * 1000, counts)
         return
@@ -421,6 +424,10 @@ function Export.processRenderedPhotos(functionContext, context)
         state.start = LrDate.currentTime()
         Diagnostics.log(id, 'retry', 'LR_EXPORT_RETRY_STARTED', 0, counts)
         result = Dialog.retryPreviews(functionContext, strings, lang, id, state.selection)
+        if Worker.wasCanceled(result) then
+            Diagnostics.log(id, 'retry', 'LR_EXPORT_CANCELED', (LrDate.currentTime() - state.start) * 1000, counts)
+            return
+        end
     end
 end
 

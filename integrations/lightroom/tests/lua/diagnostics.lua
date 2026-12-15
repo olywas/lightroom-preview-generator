@@ -5,10 +5,20 @@ local home = 'C:\\Fake Profile'
 local logs = home .. '\\AppData\\Local\\PreviewGenerator\\Logs'
 local eventId = '20ad9e2b-6e16-4443-82df-359f2d806588'
 local private = 'D:\\Prywatna sesja\\zdjecie.CR3'
+local temp = home .. '\\AppData\\Local\\Temp'
+local pluginPath = 'C:\\Program Files\\Preview Generator\\PreviewGenerator.lrplugin'
+local exe = pluginPath .. '\\bin\\PreviewGeneratorWorker.exe'
+local resultPath = temp .. '\\preview-' .. eventId .. '.result'
+local reportPath = home .. '\\AppData\\Local\\PreviewGenerator\\Reports\\diagnostics-' .. eventId .. '.json'
+
+local function successReply(path)
+    return 'OK\nLR_DIAGNOSTICS_REPORT_READY\nZapisano raport.\n\n' .. path .. '\n'
+end
 
 local function sandbox(options)
     options = options or {}
-    local files, messages, revealed, folders = {}, {}, {}, {}
+    local files, messages, revealed, folders = {}, {}, {}, { [temp] = true }
+    local commands, tasks, dialogs, bezels = {}, {}, {}, {}
     local serial = 0
     local function listFiles(dir)
         assert(dir == logs)
@@ -16,17 +26,61 @@ local function sandbox(options)
     end
     local modules = {
         LrDate = { currentTime = function() return 1.25 end, timeToPosixDate = function(time) return time + 978307200 end },
-        LrTasks = { pcall = pcall, startAsyncTask = function(action) action() end },
-        LrDialogs = { message = function(title, body) messages[#messages + 1] = { title, body } end },
-        LrShell = { revealInShell = function(path) revealed[#revealed + 1] = path end },
+        LrTasks = {
+            pcall = pcall,
+            startAsyncTask = function(action, name)
+                if name == 'Preview Generator diagnostics report' and options.queued then
+                    tasks[#tasks + 1] = action
+                else action() end
+            end,
+            execute = function(command)
+                commands[#commands + 1] = command
+                local prefix = 'set "TMP=' .. temp .. '"&&set "TEMP=' .. temp .. '"&&call "' .. exe .. '"'
+                assert(command == prefix .. ' --diagnostics ' .. eventId, 'Nieoczekiwane polecenie mostka diagnostyki')
+                if options.missingResult then return 0 end
+                files[resultPath] = { body = options.reply or successReply(reportPath), mtime = 10 }
+                if not options.missingReport then files[reportPath] = { body = '{}', mtime = 10 } end
+                return options.exitCode or 0
+            end,
+        },
+        LrApplication = {},
+        LrBinding = {},
+        LrFunctionContext = {},
+        LrPrefs = {},
+        LrStringUtils = {},
+        LrUUID = { generateUUID = function() return eventId end },
+        LrLocalization = { currentLanguage = function() return options.lang or 'pl' end },
+        LrDialogs = {
+            message = function(title, body) messages[#messages + 1] = { title, body } end,
+            showBezel = function(message) bezels[#bezels + 1] = message end,
+            presentModalDialog = function(args) dialogs[#dialogs + 1] = args end,
+        },
+        LrView = {
+            osFactory = function()
+                return setmetatable({}, { __index = function(_, key)
+                    if key == 'control_spacing' then return function() return 8 end end
+                    return function(_, args) return args end
+                end })
+            end,
+        },
+        LrShell = { revealInShell = function(path)
+            if options.revealError and path == reportPath then error(private) end
+            revealed[#revealed + 1] = path
+        end },
         LrPathUtils = {
-            getStandardFilePath = function(which) assert(which == 'home'); return home end,
+            getStandardFilePath = function(which)
+                if which == 'temp' then return temp end
+                assert(which == 'home')
+                return home
+            end,
             child = function(base, child) return base .. '\\' .. child end,
             isAbsolute = function(path) return path:match('^%a:\\') ~= nil end,
             leafName = function(path) return path:match('[^\\]+$') end,
         },
         LrFileUtils = {
-            exists = function(path) return files[path] and 'file' or folders[path] and 'directory' or false end,
+            exists = function(path)
+                return (files[path] or path == exe) and 'file' or folders[path] and 'directory' or false
+            end,
             createAllDirectories = function(path) assert(path == logs); folders[path] = true end,
             chooseUniqueFileName = function(path)
                 if not files[path] then return path end
@@ -59,14 +113,18 @@ local function sandbox(options)
             close = function() return true end,
         }
     end
-    local environment = setmetatable({ WIN_ENV = options.windows ~= false, io = { open = openExclusive } }, { __index = _G })
+    local environment = setmetatable({
+        WIN_ENV = options.windows ~= false, io = { open = openExclusive }, _PLUGIN = { path = pluginPath },
+    }, { __index = _G })
     environment.import = function(name) return assert(modules[name], name) end
     environment.LOC = function(key) return key:match('=(.*)$') end
+    local loaded = {}
     local function load(name)
-        return setfenv(assert(loadfile(plugin .. name .. '.lua')), environment)()
+        if not loaded[name] then loaded[name] = setfenv(assert(loadfile(plugin .. name .. '.lua')), environment)() end
+        return loaded[name]
     end
     environment.require = load
-    return load, files, revealed, messages
+    return load, files, revealed, messages, { commands = commands, tasks = tasks, dialogs = dialogs, bezels = bezels }
 end
 
 do
@@ -106,9 +164,16 @@ end
 do
     local load, files = sandbox()
     local diagnostics = load('PreviewGeneratorDiagnostics')
-    assert(diagnostics.log(eventId, 'progress', 'LR_EXPORT_PROGRESS_UNAVAILABLE', 8))
+    assert(diagnostics.log(eventId, 'progress', 'LR_WORKER_HEARTBEAT', 60008,
+        { processed = 0, total = 100, idleMs = 60000 }))
+    assert(diagnostics.log(eventId, 'worker', 'LR_WORKER_PROCESS_EXITED', 61000, { exitCode = 1 }))
     local _, file = next(files)
-    assert(file.body:find('"stage":"progress","code":"LR_EXPORT_PROGRESS_UNAVAILABLE"', 1, true))
+    assert(file.body:find('"stage":"progress","code":"LR_WORKER_HEARTBEAT"', 1, true))
+    for _, field in ipairs { '"total":100', '"processed":0', '"idleMs":60000' } do
+        assert(file.body:find(field, 1, true))
+    end
+    assert(file.body:find('"stage":"worker","code":"LR_WORKER_PROCESS_EXITED"', 1, true))
+    assert(file.body:find('"exitCode":1', 1, true))
     assert(file.body:find('"event_id":"' .. eventId .. '"', 1, true))
 end
 
@@ -157,4 +222,88 @@ do
     assert(messages[1][2]:find('LR_DIAGNOSTICS_OPEN_FAILED', 1, true))
 end
 
+local function reportButton(load)
+    local diagnostics = load('PreviewGeneratorDiagnostics')
+    local factory = {
+        push_button = function(_, value) return value end,
+        static_text = function(_, value) return value end,
+        row = function(_, value) return value end,
+    }
+    local section = diagnostics.sectionsForTopOfDialog(factory)[1]
+    for _, view in ipairs(section) do
+        if view.title == 'Save diagnostic report' then return view end
+    end
+    error('Brakuje przycisku eksportu raportu w Menedżerze wtyczek')
+end
+
+local function hasError(dialog, code)
+    if not dialog then return false end
+    for _, field in ipairs(dialog.contents) do
+        if field.value == code .. '  ' .. eventId then return true end
+    end
+    return false
+end
+
+do
+    local load, files, revealed, _, state = sandbox { queued = true, lang = 'en' }
+    local exportMarker = temp .. '\\preview-11223344-abcd-4567-89ab-000000000033.cancel'
+    files[exportMarker] = { body = 'cancel', mtime = 1 }
+    local button = reportButton(load)
+    button.action()
+    button.action()
+    assert(#state.tasks == 1 and #state.commands == 0, 'Raport ma jedno własne zadanie wykonywane poza wywołaniem UI')
+    state.tasks[1]()
+    assert(#state.commands == 1 and revealed[1] == reportPath and #state.dialogs == 0)
+    assert(state.bezels[#state.bezels] == 'Diagnostic report saved on this computer.')
+    assert(files[reportPath] and not files[resultPath], 'Plik raportu powinien zostać, a plik odpowiedzi zniknąć')
+    assert(files[exportMarker].body == 'cancel', 'Diagnostyka nie może ingerować w sygnały eksportu')
+end
+
+do
+    local invalid = {
+        { missingReport = true },
+        { reply = successReply('D:\\Foreign\\diagnostics-' .. eventId .. '.json') },
+        { reply = successReply(home .. '\\AppData\\Local\\PreviewGenerator\\Reports\\..\\Reports\\diagnostics-' .. eventId .. '.json') },
+        { reply = successReply(reportPath):sub(1, -2) },
+        { reply = successReply(reportPath), exitCode = 1 },
+    }
+    for _, options in ipairs(invalid) do
+        local load, _, revealed, _, state = sandbox(options)
+        reportButton(load).action()
+        assert(#revealed == 0 and hasError(state.dialogs[1], 'LR_WORKER_RESULT_INVALID'))
+    end
+
+    local load, files, revealed, _, state = sandbox { revealError = true }
+    reportButton(load).action()
+    assert(files[reportPath] and #revealed == 0)
+    assert(hasError(state.dialogs[1], 'LR_DIAGNOSTICS_REPORT_OPEN_FAILED'))
+end
+
+do
+    local load, _, revealed, _, state = sandbox {
+        lang = 'en', exitCode = 1,
+        reply = 'ERROR\nLR_DIAGNOSTICS_REPORT_WRITE_FAILED\nSyntetyczny błąd.\n\n\n',
+    }
+    reportButton(load).action()
+    local dialog = state.dialogs[1]
+    assert(#revealed == 0 and hasError(dialog, 'LR_DIAGNOSTICS_REPORT_WRITE_FAILED'))
+    assert(dialog.contents[1].title:find('Could not save', 1, true))
+    assert(not dialog.contents[1].title:find('Syntetyczny', 1, true))
+end
+
+do
+    local load, files, revealed, _, state = sandbox()
+    files[resultPath] = { body = 'cudza zawartość', mtime = 1 }
+    reportButton(load).action()
+    assert(#revealed == 0 and #state.commands == 0)
+    assert(hasError(state.dialogs[1], 'LR_WORKER_TEMP_COLLISION'))
+    assert(files[resultPath].body == 'cudza zawartość')
+
+    local start, missingFiles, opened, _, missing = sandbox { missingResult = true }
+    reportButton(start).action()
+    assert(#opened == 0 and not missingFiles[resultPath])
+    assert(hasError(missing.dialogs[1], 'LR_WORKER_RESULT_MISSING'))
+end
+
 print('OK: private, bounded and manually accessible local diagnostics (Lua 5.1)')
+print('OK: local JSON report transport, independent scheduling, safe reveal and localized errors (Lua 5.1)')

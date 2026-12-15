@@ -612,7 +612,15 @@ function Catalog.folderExport(catalog, sourceFolder, selectedPhotos, aiSource, s
         end
         records[#records + 1] = original
     end
-    return records
+    local source = 'preserved'
+    if inferImport then
+        source = 'partial_import'
+    elseif aiSource == 'flags' then
+        source = 'flags'
+    elseif aiSource == 'import' then
+        source = 'catalog_import'
+    end
+    return records, nil, source
 end
 
 return Catalog

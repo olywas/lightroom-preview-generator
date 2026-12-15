@@ -7,16 +7,18 @@ mod diagnostics;
 #[allow(dead_code)]
 #[path = "../../../kadrproof/src/engine.rs"]
 mod engine;
+mod job_channel;
 mod updater;
 
+use diagnostics::CommunicationErrors;
 use engine::metrics::Metrics;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Read, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use std::time::Instant;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -42,6 +44,7 @@ struct Job {
     destination: Option<PathBuf>,
     preview_directory: Option<String>,
     full_snapshot: Option<bool>,
+    ai_source: Option<engine::AiSource>,
     quality: Option<u8>,
     #[serde(default)]
     photos: Vec<Photo>,
@@ -67,6 +70,27 @@ fn error(code: &str, en: bool) -> Reply {
         "LR_JOB_FORMAT" => (
             "Nie można odczytać zlecenia. Uruchom polecenie ponownie.",
             "Invalid job. Run the command again.",
+        ),
+        "LR_JOB_CANCELLED" => ("Anulowano.", "Cancelled."),
+        "LR_DESTINATION_LOCKED" => (
+            "Zapis podglądów przerwany. Windows zgłasza blokadę pliku. Zamknij inne zadania zapisujące w tym folderze i ponów eksport.",
+            "Preview write stopped. Windows reported a file lock. Close other jobs writing to this folder and retry.",
+        ),
+        "LR_DESTINATION_ACCESS_DENIED" => (
+            "Windows odmówił zapisu podglądów. Zamknij programy używające indeksu i sprawdź, czy możesz tworzyć i zmieniać nazwy plików w folderze docelowym.",
+            "Windows denied the preview write. Close apps using the index and check that this account can create and rename files in the preview folder.",
+        ),
+        "LR_DESTINATION_FULL" => (
+            "Brak miejsca na podglądy. Sprawdź wolne miejsce i limit na dysku docelowym, a następnie ponów eksport.",
+            "Not enough space for previews. Check free space and the destination quota, then retry.",
+        ),
+        "LR_DESTINATION_WRITE_FAILED" => (
+            "Zapis podglądów przerwany. Sprawdź połączenie z folderem docelowym i raport błędu.",
+            "Preview write stopped. Check the destination connection and the error report.",
+        ),
+        "LR_CANCEL_MONITOR_START" => (
+            "Nie można uruchomić obsługi zatrzymania. Uruchom polecenie ponownie.",
+            "Unable to start cancellation monitoring. Run the command again.",
         ),
         "LR_JOB_SELECTION" | "LR_SELECTION_RATING" | "LR_SELECTION_EMPTY" => (
             "Zaznacz oryginały obsługiwanego typu z jednego folderu. Sprawdź nazwy i oceny.",
@@ -228,14 +252,16 @@ fn channel_disabled(config: &serde_json::Value) -> bool {
             })
 }
 
-fn run(j: &Job, progress: &Path, metrics: &Metrics) -> Reply {
+fn run(j: &Job, base: &Path, metrics: &Metrics, communication: &CommunicationErrors) -> Reply {
     let en = j.lang == "en";
     if j.version != 1 || !matches!(j.lang.as_str(), "en" | "pl") {
         return error("LR_JOB_FORMAT", en);
     }
     let source_export = j.mode == "source_folder";
+    let folder_export = j.mode == "folder_export";
     if (source_export && (j.destination.is_some() || j.release.is_some()))
         || (!source_export && (j.preview_directory.is_some() || j.full_snapshot.is_some()))
+        || (!(source_export || folder_export) && j.ai_source.is_some())
     {
         return error("LR_JOB_FORMAT", en);
     }
@@ -256,7 +282,6 @@ fn run(j: &Job, progress: &Path, metrics: &Metrics) -> Reply {
         return error("LR_JOB_FORMAT", en);
     };
     let export = j.mode == "export";
-    let folder_export = j.mode == "folder_export";
     let annotated = folder_export || source_export;
     if export && (j.destination.is_some() || j.release.is_some()) {
         return error("LR_JOB_FORMAT", en);
@@ -307,21 +332,12 @@ fn run(j: &Job, progress: &Path, metrics: &Metrics) -> Reply {
             ratings.insert(photo.name.clone(), (rating, photo.selected));
         }
     }
-    let mut channel = File::create_new(progress).ok();
-    let mut last = None;
+    let progress = base.with_extension("progress");
+    let mut channel = job_channel::ProgressFile::new(&progress, communication);
     let observer = |p: engine::Progress| {
         metrics.progress(&p);
-        if let Some(f) = &mut channel
-            && (p.processed == p.total
-                || last.is_none_or(|t: std::time::Instant| t.elapsed().as_millis() >= 250))
-        {
-            let _ = f
-                .rewind()
-                .and_then(|_| write!(f, "{}/{}", p.processed, p.total));
-            last = Some(std::time::Instant::now());
-        }
+        channel.publish(p.processed, p.total);
     };
-    let cancel = AtomicBool::new(false);
     if annotated {
         metrics.selection(
             j.photos.iter().filter(|photo| photo.selected).count(),
@@ -332,70 +348,94 @@ fn run(j: &Job, progress: &Path, metrics: &Metrics) -> Reply {
             j.photos.iter().filter(|photo| photo.ai.is_some()).count(),
         );
     }
-    let result = if source_export {
-        engine::source_folder_export(
-            engine::SourceFolderRequest {
-                folder: source,
-                preview_directory: j.preview_directory.as_deref(),
-                quality: j.quality.unwrap_or(80),
-                full_snapshot: j.full_snapshot.unwrap_or(false),
-                photos: annotations,
-            },
-            &cancel,
-            metrics,
-            observer,
-        )
-    } else if folder_export {
-        let Some(destination) = j.destination.as_deref() else {
-            return error("LR_JOB_FORMAT", en);
-        };
-        engine::folder_export(
-            source,
-            destination,
-            j.quality.unwrap_or(80),
-            annotations,
-            &cancel,
-            metrics,
-            observer,
-        )
-    } else {
-        engine::lightroom_observed(
-            engine::LightroomRequest {
-                folder: source,
-                destination: j.destination.as_deref(),
-                quality: j.quality.unwrap_or(80),
-                ratings: &ratings,
-                mode: &j.mode,
-            },
-            &cancel,
-            metrics,
-            observer,
-        )
-    };
-    if let Some(f) = channel {
-        drop(f);
-        let _ = fs::remove_file(progress);
-    }
+    let result =
+        job_channel::watch_cancel(&base.with_extension("cancel"), communication, |cancel| {
+            let result = if source_export {
+                engine::source_folder_export(
+                    engine::SourceFolderRequest {
+                        folder: source,
+                        preview_directory: j.preview_directory.as_deref(),
+                        quality: j.quality.unwrap_or(80),
+                        full_snapshot: j.full_snapshot.unwrap_or(false),
+                        photos: annotations,
+                        ai_source: j.ai_source,
+                    },
+                    cancel,
+                    metrics,
+                    observer,
+                )
+            } else if let Some(destination) = j.destination.as_deref().filter(|_| folder_export) {
+                engine::folder_export(
+                    engine::FolderExportRequest {
+                        folder: source,
+                        destination,
+                        quality: j.quality.unwrap_or(80),
+                        photos: annotations,
+                        ai_source: j.ai_source,
+                    },
+                    cancel,
+                    metrics,
+                    observer,
+                )
+            } else {
+                engine::lightroom_observed(
+                    engine::LightroomRequest {
+                        folder: source,
+                        destination: j.destination.as_deref(),
+                        quality: j.quality.unwrap_or(80),
+                        ratings: &ratings,
+                        mode: &j.mode,
+                    },
+                    cancel,
+                    metrics,
+                    observer,
+                )
+            };
+            (result, cancel.load(Ordering::Relaxed))
+        });
+    drop(channel);
     let s = match result {
-        Ok(s) => s,
-        Err(message) => return error(code_from(&message), en),
+        Ok((Ok(summary), _)) => summary,
+        Ok((Err(message), requested)) => {
+            if let Some(code) = metrics.destination_error() {
+                return error(code, en);
+            }
+            let code = code_from(&message);
+            return error(
+                if requested && code == "KADR_WORKER_UNAVAILABLE" {
+                    "LR_JOB_CANCELLED"
+                } else {
+                    code
+                },
+                en,
+            );
+        }
+        Err(cause) => {
+            communication.record("LR_CANCEL_MONITOR_START", &cause);
+            return error("LR_CANCEL_MONITOR_START", en);
+        }
     };
     metrics.summary(&s);
-    let failed = s.cancelled
-        || s.failed != 0
+    if s.cancelled {
+        return error("LR_JOB_CANCELLED", en);
+    }
+    let failed = s.failed != 0
         || !s.errors.is_empty()
         || s.total == 0
         || s.available_output.is_none()
         || ((export || folder_export) && s.total != j.photos.len())
         || ((export || annotated) && s.generated + s.skipped != s.total);
     if !s.failed_files.is_empty()
-        && let Ok(mut f) = File::create_new(progress.with_extension("failed"))
+        && let Ok(mut f) = File::create_new(base.with_extension("failed"))
     {
         for name in &s.failed_files {
             if let Some(leaf) = Path::new(name).file_name() {
                 let _ = writeln!(f, "{}", one_line(&leaf.to_string_lossy()));
             }
         }
+    }
+    if failed && let Some(code) = metrics.destination_error() {
+        return error(code, en);
     }
     let message = match (failed, en, j.mode.as_str()) {
         (false, true, "ratings") => format!(
@@ -496,6 +536,7 @@ fn one_line(s: &str) -> String {
 fn bridge(id: &str, direct: Option<(Job, &str)>) -> io::Result<bool> {
     let started = Instant::now();
     let metrics = Metrics::default();
+    let communication = CommunicationErrors::default();
     let base = std::env::temp_dir().join(format!("preview-{id}"));
     let result = base.with_extension("result");
     // Reserve the result before starting the update so another invocation with this ID cannot run it twice.
@@ -532,14 +573,30 @@ fn bridge(id: &str, direct: Option<(Job, &str)>) -> io::Result<bool> {
             )
         })
         .unwrap_or("parse");
+    let requested = job.as_ref().map_or(0, |job| job.photos.len());
+    let mut running = if version_mismatch || matches!(mode, "parse" | "install" | "check") {
+        None
+    } else {
+        diagnostics::Running::start(id)
+            .map_err(|error| {
+                communication.record("LR_LOG_SNAPSHOT_START", &error);
+            })
+            .ok()
+    };
     let mut reply = if let Some(j) = &job {
         if version_mismatch {
             error("LR_UPDATE_VERSION_MISMATCH", j.lang == "en")
         } else {
             let started = Instant::now();
-            let reply =
-                std::panic::catch_unwind(|| run(j, &base.with_extension("progress"), &metrics))
-                    .unwrap_or_else(|_| error("LR_WORKER_PANIC", j.lang == "en"));
+            let work = || {
+                std::panic::catch_unwind(|| run(j, &base, &metrics, &communication))
+                    .unwrap_or_else(|_| error("LR_WORKER_PANIC", j.lang == "en"))
+            };
+            let reply = if let Some(live) = &mut running {
+                diagnostics::observe(live, id, mode, requested, &metrics, &communication, work)
+            } else {
+                work()
+            };
             metrics.record("run_job", started.elapsed(), reply.status == "ERROR");
             reply
         }
@@ -547,14 +604,19 @@ fn bridge(id: &str, direct: Option<(Job, &str)>) -> io::Result<bool> {
         error("LR_JOB_FORMAT", false)
     };
     let failed = reply.status == "ERROR";
-    let requested = job.as_ref().map_or(0, |job| job.photos.len());
     let incident = diagnostics::write_job(
         id,
         &reply,
         mode,
         started.elapsed(),
         metrics.finish(requested),
+        communication,
     );
+    if let Some(live) = running
+        && incident.is_some()
+    {
+        live.finish(id);
+    }
     if failed {
         if reply.report.is_none() {
             reply.report = incident;
@@ -586,6 +648,7 @@ fn bridge(id: &str, direct: Option<(Job, &str)>) -> io::Result<bool> {
 fn call(args: &[&str]) -> io::Result<bool> {
     let (id, mode, lang, version, release) = match *args {
         ["--job", id] if valid_id(id) => return bridge(id, None),
+        ["--diagnostics", id] if valid_id(id) => return diagnostics::report::export(id),
         ["--check", id, lang, version] => (id, "check", lang, version, None),
         ["--install", id, lang, version, release] if valid_hash(release) => {
             (id, "install", lang, version, Some(release.to_owned()))
@@ -603,6 +666,7 @@ fn call(args: &[&str]) -> io::Result<bool> {
         destination: None,
         preview_directory: None,
         full_snapshot: None,
+        ai_source: None,
         quality: None,
         photos: Vec::new(),
         release,

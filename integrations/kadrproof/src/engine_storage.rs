@@ -1,22 +1,27 @@
-use super::incident_id;
+use super::{Metrics, incident_id};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
+use std::fmt;
 use std::fs::{self, File, Metadata};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::mem::{offset_of, size_of};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
-use windows_sys::Win32::Foundation::GENERIC_WRITE;
+use std::time::Duration;
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, GENERIC_READ,
+    GENERIC_WRITE, INVALID_HANDLE_VALUE,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE,
     FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_INFO,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FILE_WRITE_ATTRIBUTES, FileBasicInfo, FileDispositionInfo, FileIdInfo, FileRenameInfo,
-    GetFileInformationByHandleEx, SetFileInformationByHandle,
+    FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileBasicInfo, FileDispositionInfo, FileIdInfo,
+    FileRenameInfo, GetFileInformationByHandleEx, ReOpenFile, SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
@@ -24,6 +29,8 @@ const DISALLOWED_ATTRIBUTES: u32 = FILE_ATTRIBUTE_REPARSE_POINT
     | FILE_ATTRIBUTE_OFFLINE
     | FILE_ATTRIBUTE_RECALL_ON_OPEN
     | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+const SHARING_RETRY_DELAYS_MS: [u64; 3] = [20, 80, 200];
 
 pub(super) fn available_memory() -> u64 {
     let mut status = MEMORYSTATUSEX {
@@ -117,7 +124,8 @@ impl Directory {
     }
 
     pub fn publish_directory(&self, destination: &Path) -> io::Result<()> {
-        rename(&self.guard, destination, false)
+        retry_sharing_violation(|| rename(&self.guard, destination, false))
+            .map_err(|error| write_error("rename_output_directory", error))
     }
 
     pub fn open_optional(path: &Path) -> io::Result<Option<Self>> {
@@ -283,6 +291,99 @@ pub(super) fn publish_with(
     replace: bool,
     finish: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
+    publish_inner(parent, name, data, replace, |_, _| finish(), rename, None)
+}
+
+pub(super) fn publish_measured(
+    parent: &Directory,
+    name: &OsStr,
+    data: &[u8],
+    replace: bool,
+    metrics: Option<&Metrics>,
+) -> io::Result<()> {
+    publish_inner(parent, name, data, replace, |_, _| Ok(()), rename, metrics)
+}
+
+pub(super) struct PublishedFile {
+    path: PathBuf,
+    guard: File,
+}
+
+impl PublishedFile {
+    pub fn remove(&self) -> io::Result<()> {
+        let file = match open_regular(&self.path, 0, Some(DELETE | FILE_READ_ATTRIBUTES)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        let expected = SourceStamp::read(&self.guard)?;
+        let present = SourceStamp::read(&file)?;
+        if expected.file_id == [0; 16] || present.file_id == [0; 16] {
+            return Err(io::Error::other(
+                "Cannot verify ownership of the published file",
+            ));
+        }
+        if present.volume == expected.volume && present.file_id == expected.file_id {
+            delete_file(&file)?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn publish_recorded(
+    parent: &Directory,
+    name: &OsStr,
+    data: &[u8],
+    metrics: Option<&Metrics>,
+) -> io::Result<PublishedFile> {
+    publish_inner(
+        parent,
+        name,
+        data,
+        false,
+        |file, path| {
+            // A metadata-only handle keeps the original file identity alive, even if
+            // someone moves the file, and lets ordinary readers open it for verification.
+            let guard = retry_sharing_violation(|| pin_file(file, path))
+                .map_err(|error| write_error("track_output", error))?;
+            Ok(PublishedFile {
+                path: path.to_owned(),
+                guard,
+            })
+        },
+        rename,
+        metrics,
+    )
+}
+
+fn measure_write<T>(
+    metrics: Option<&Metrics>,
+    step: &'static str,
+    action: impl FnOnce() -> io::Result<T>,
+) -> io::Result<T> {
+    let result = if let Some(metrics) = metrics {
+        metrics.measure(step, action)
+    } else {
+        action()
+    };
+    result.map_err(|error| {
+        if write_failure(&error).is_some() {
+            error
+        } else {
+            write_error(step, error)
+        }
+    })
+}
+
+fn publish_inner<T>(
+    parent: &Directory,
+    name: &OsStr,
+    data: &[u8],
+    replace: bool,
+    finish: impl FnOnce(&File, &Path) -> io::Result<T>,
+    mut rename_output: impl FnMut(&File, &Path, bool) -> io::Result<()>,
+    metrics: Option<&Metrics>,
+) -> io::Result<T> {
     debug_assert!(matches!(
         Path::new(name).components().collect::<Vec<_>>().as_slice(),
         [Component::Normal(_)]
@@ -291,32 +392,241 @@ pub(super) fn publish_with(
     let temporary = parent
         .path
         .join(format!(".kadrproof-{}.part", incident_id()));
-    let mut file = File::options()
-        .write(true)
-        .access_mode(GENERIC_WRITE | DELETE)
-        .create_new(true)
-        .share_mode(0)
-        .open(temporary)?;
-    let result = file
-        .write_all(data)
-        .and_then(|_| file.sync_all())
-        .and_then(|_| rename(&file, &destination, replace))
-        .and_then(|_| finish());
+    let mut file = measure_write(metrics, "create_temporary", || {
+        retry_sharing_violation(|| {
+            File::options()
+                .write(true)
+                .access_mode(GENERIC_WRITE | DELETE)
+                .create_new(true)
+                .share_mode(0)
+                .open(&temporary)
+        })
+    })?;
+    let result = (|| {
+        measure_write(metrics, "write_temporary", || file.write_all(data))?;
+        measure_write(metrics, "flush_temporary", || {
+            retry_sharing_violation(|| file.sync_all())
+        })?;
+        let previous_target = if replace {
+            replacement_stamp(&destination).ok()
+        } else {
+            None
+        };
+        let mut attempt = 0;
+        measure_write(metrics, "rename_output", || {
+            retry_sharing_violation(|| {
+                attempt += 1;
+                if attempt > 1
+                    && let Some(expected) = &previous_target
+                {
+                    let current = replacement_stamp(&destination)
+                        .map_err(|error| write_error("verify_replacement_target", error))?;
+                    if !same_identity(expected, &current) || expected != &current {
+                        return Err(write_error(
+                            "verify_replacement_target",
+                            io::ErrorKind::InvalidData.into(),
+                        ));
+                    }
+                }
+                if attempt > SHARING_RETRY_DELAYS_MS.len() && !replace {
+                    // Some servers reject renaming a file with write access still open.
+                    // Never fall back to an unguarded path move or overwrite an index.
+                    measure_write(metrics, "retry_without_writer", || {
+                        reopen_for_rename(&mut file, &temporary, data)
+                    })?;
+                }
+                let mut perform = || {
+                    rename_output(&file, &destination, replace).map_err(|error| {
+                        confirmed_target_sharing_failure(&destination, replace, error)
+                    })
+                };
+                let outcome = if attempt > 1
+                    && let Some(metrics) = metrics
+                {
+                    metrics.measure("retry_rename", perform)
+                } else {
+                    perform()
+                };
+                if replace && previous_target.is_none() {
+                    // Report the native cause when the old target could not be identified.
+                    outcome.map_err(|error| write_error("rename_output", error))
+                } else {
+                    outcome
+                }
+            })
+        })?;
+        measure_write(metrics, "finish_output", || finish(&file, &destination))
+    })();
     if result.is_err() {
-        let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
-        // SAFETY: This disposition refers only to the exact file this call created, never a
-        // pathname that someone might have reassigned. This can also roll back a new file
-        // when publishing a second dependent file failed.
-        unsafe {
-            SetFileInformationByHandle(
-                file.as_raw_handle(),
-                FileDispositionInfo,
-                (&disposition as *const FILE_DISPOSITION_INFO).cast(),
-                size_of::<FILE_DISPOSITION_INFO>() as u32,
-            );
-        }
+        let _ = measure_write(metrics, "discard_temporary", || {
+            retry_sharing_violation(|| delete_file(&file))
+        });
     }
     result
+}
+
+fn same_identity(a: &SourceStamp, b: &SourceStamp) -> bool {
+    a.file_id != [0; 16] && a.file_id == b.file_id && a.volume == b.volume
+}
+
+fn replacement_stamp(path: &Path) -> io::Result<SourceStamp> {
+    let file = open_regular(path, SHARE_ALL, Some(FILE_READ_ATTRIBUTES))?;
+    let stamp = SourceStamp::read(&file)?;
+    if stamp.file_id == [0; 16] {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    Ok(stamp)
+}
+
+fn pin_file(file: &File, path: &Path) -> io::Result<File> {
+    // SAFETY: file stays live. ReOpenFile returns a new handle to the same file object.
+    let handle = unsafe {
+        ReOpenFile(
+            file.as_raw_handle(),
+            0,
+            SHARE_ALL,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        // Some providers do not implement handle-based reopen. The original handle
+        // still prevents deleting the object while this metadata-only open runs.
+        return open_regular(path, SHARE_ALL, Some(FILE_READ_ATTRIBUTES));
+    }
+    // SAFETY: ReOpenFile succeeded and transfers ownership of its returned handle.
+    let pin = unsafe { File::from_raw_handle(handle) };
+    if regular(&pin.metadata()?, false) {
+        Ok(pin)
+    } else {
+        Err(unavailable())
+    }
+}
+
+fn reopen_for_rename(writer: &mut File, temporary: &Path, data: &[u8]) -> io::Result<()> {
+    let expected = SourceStamp::read(writer).map_err(|e| write_error("identify_temporary", e))?;
+    // Keep an identity handle live across close/open so the file ID cannot be recycled.
+    // If the server has no stable IDs or disallows the pin, retry on the original handle.
+    let Ok(pin) = pin_file(writer, temporary) else {
+        return Ok(());
+    };
+    if !same_identity(
+        &expected,
+        &SourceStamp::read(&pin).map_err(|e| write_error("identify_temporary", e))?,
+    ) {
+        return Ok(());
+    }
+    *writer = pin;
+    let reader = open_regular(temporary, FILE_SHARE_READ, Some(GENERIC_READ | DELETE))
+        .map_err(|e| write_error("reopen_temporary", e))?;
+    let actual = SourceStamp::read(&reader).map_err(|e| write_error("identify_temporary", e))?;
+    if !same_identity(&expected, &actual) {
+        return Err(write_error(
+            "verify_temporary",
+            io::ErrorKind::InvalidData.into(),
+        ));
+    }
+    // With ownership verified, keep the DELETE handle even when the bytes fail
+    // verification, so the caller can discard this exact staging file.
+    *writer = reader;
+    if actual.size != data.len() as u64 {
+        return Err(write_error(
+            "verify_temporary",
+            io::ErrorKind::InvalidData.into(),
+        ));
+    }
+    let mut buffer = [0; 16384];
+    for chunk in data.chunks(buffer.len()) {
+        writer
+            .read_exact(&mut buffer[..chunk.len()])
+            .map_err(|e| write_error("verify_temporary", e))?;
+        if &buffer[..chunk.len()] != chunk {
+            return Err(write_error(
+                "verify_temporary",
+                io::ErrorKind::InvalidData.into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn confirmed_target_sharing_failure(path: &Path, replace: bool, error: io::Error) -> io::Error {
+    if replace && error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+        // Windows SMB can return access denied when an existing reader denies delete
+        // sharing. An explicit open identifies that case without retrying ACL errors.
+        if let Err(probe_error) = open_regular(path, SHARE_ALL, Some(DELETE | FILE_READ_ATTRIBUTES))
+            && is_sharing_violation(&probe_error)
+        {
+            return probe_error;
+        }
+    }
+    error
+}
+
+fn is_sharing_violation(error: &io::Error) -> bool {
+    matches!(
+        error.raw_os_error().map(|code| code as u32),
+        Some(ERROR_SHARING_VIOLATION | ERROR_LOCK_VIOLATION)
+    )
+}
+
+fn retry_sharing_violation<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for delay_ms in SHARING_RETRY_DELAYS_MS {
+        match operation() {
+            Err(error) if is_sharing_violation(&error) => {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+            }
+            result => return result,
+        }
+    }
+    operation()
+}
+
+#[derive(Debug)]
+struct WriteFailure {
+    operation: &'static str,
+    cause: io::Error,
+}
+
+impl fmt::Display for WriteFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.operation)
+    }
+}
+
+impl std::error::Error for WriteFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
+
+fn write_error(operation: &'static str, cause: io::Error) -> io::Error {
+    io::Error::new(cause.kind(), WriteFailure { operation, cause })
+}
+
+pub(super) fn write_failure(error: &io::Error) -> Option<(&'static str, &io::Error)> {
+    error
+        .get_ref()?
+        .downcast_ref::<WriteFailure>()
+        .map(|failure| (failure.operation, &failure.cause))
+}
+
+fn delete_file(file: &File) -> io::Result<()> {
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: The live handle identifies the file validated by the caller, even if
+    // another file later takes its pathname.
+    if unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const disposition).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    } == 0
+    {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
 }
 
 fn rename(file: &File, destination: &Path, replace: bool) -> io::Result<()> {
@@ -361,5 +671,301 @@ fn rename(file: &File, destination: &Path, replace: bool) -> io::Result<()> {
         } else {
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_integrity_check_can_discard_only_the_original_temporary_file() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("preview.part");
+        let mut writer = File::options()
+            .write(true)
+            .access_mode(GENERIC_WRITE | DELETE)
+            .create_new(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        writer.write_all(b"wrong").unwrap();
+        writer.sync_all().unwrap();
+
+        let error = reopen_for_rename(&mut writer, &path, b"right").unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        delete_file(&writer).unwrap();
+        drop(writer);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    #[ignore = "requires KADRPROOF_TEST_SMB_ROOT pointing to a writable test share"]
+    fn replacing_an_existing_manifest_waits_for_a_sharing_violation_over_smb() {
+        let root = std::env::var_os("KADRPROOF_TEST_SMB_ROOT").unwrap();
+        let temporary = tempfile::tempdir_in(root).unwrap();
+        let parent = Directory::open(temporary.path()).unwrap();
+        let name = OsStr::new("manifest.json");
+        let destination = parent.path.join(name);
+        fs::write(&destination, b"old manifest").unwrap();
+        let mut reader = Some(read_file(&destination).unwrap());
+        let metrics = Metrics::default();
+        let mut attempts = 0;
+
+        publish_inner(
+            &parent,
+            name,
+            b"new manifest",
+            true,
+            |_, _| Ok(()),
+            |file, path, replace| {
+                attempts += 1;
+                if attempts == 1 {
+                    let result = rename(file, path, replace);
+                    assert!(matches!(
+                        result.as_ref().unwrap_err().raw_os_error(),
+                        Some(5 | 32)
+                    ));
+                    assert_eq!(fs::read(path).unwrap(), b"old manifest");
+                    return result;
+                }
+                drop(reader.take());
+                rename(file, path, replace)
+            },
+            Some(&metrics),
+        )
+        .unwrap();
+
+        assert_eq!(fs::read(&destination).unwrap(), b"new manifest");
+        assert_eq!(fs::read_dir(&parent.path).unwrap().count(), 1);
+        assert_eq!(attempts, 2);
+        let record = serde_json::to_value(metrics.finish(1)).unwrap();
+        assert_eq!(record["phases"]["retry_rename"]["operations"], 1);
+        assert_eq!(record["phases"]["retry_rename"]["failures"], 0);
+    }
+
+    #[test]
+    fn a_retried_replacement_preserves_a_manifest_changed_by_someone_else() {
+        let temporary = tempfile::tempdir().unwrap();
+        let parent = Directory::open(temporary.path()).unwrap();
+        let name = OsStr::new("manifest.json");
+        let destination = parent.path.join(name);
+        fs::write(&destination, b"old manifest").unwrap();
+        let mut attempted = false;
+
+        let error = publish_inner(
+            &parent,
+            name,
+            b"new manifest",
+            true,
+            |_, _| Ok(()),
+            |_, path, _| {
+                assert!(!std::mem::replace(&mut attempted, true));
+                fs::write(path, b"someone else's index").unwrap();
+                Err(io::Error::from_raw_os_error(32))
+            },
+            None,
+        )
+        .unwrap_err();
+
+        assert_eq!(
+            write_failure(&error).unwrap().0,
+            "verify_replacement_target"
+        );
+        assert_eq!(fs::read(&destination).unwrap(), b"someone else's index");
+        assert_eq!(fs::read_dir(&parent.path).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn retries_an_incompatible_rename_without_a_writable_handle() {
+        let temporary = tempfile::tempdir().unwrap();
+        let parent = Directory::open(temporary.path()).unwrap();
+        let mut attempts = 0;
+        publish_inner(
+            &parent,
+            OsStr::new("safe.webp"),
+            b"verified",
+            false,
+            |_, _| Ok(()),
+            |file, path, replace| {
+                attempts += 1;
+                // Emulate a server refusing a rename while write access is held.
+                if attempts < 4 || (&*file).write(b"x").is_ok() {
+                    return Err(io::Error::from_raw_os_error(32));
+                }
+                rename(file, path, replace)
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(attempts, 4);
+        assert_eq!(
+            fs::read(parent.path.join("safe.webp")).unwrap(),
+            b"verified"
+        );
+    }
+
+    #[test]
+    fn publishes_the_complete_file_after_a_sharing_violation_at_rename() {
+        let temporary = tempfile::tempdir().unwrap();
+        let parent = Directory::open(temporary.path()).unwrap();
+        let source = parent.path.join("original.cr3");
+        fs::write(&source, b"original RAW").unwrap();
+        let name = OsStr::new("preview.webp");
+        let data = b"complete WebP payload";
+        let mut blocked = true;
+
+        publish_inner(
+            &parent,
+            name,
+            data,
+            false,
+            |_, _| Ok(()),
+            |file, path, replace| {
+                if std::mem::take(&mut blocked) {
+                    return Err(io::Error::from_raw_os_error(32));
+                }
+                rename(file, path, replace)
+            },
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(fs::read(parent.path.join(name)).unwrap(), data);
+        assert_eq!(fs::read(source).unwrap(), b"original RAW");
+        assert_eq!(fs::read_dir(&parent.path).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn refuses_a_foreign_destination_that_appears_during_a_retry() {
+        let temporary = tempfile::tempdir().unwrap();
+        let parent = Directory::open(temporary.path()).unwrap();
+        let name = OsStr::new("preview.webp");
+        let mut blocked = true;
+
+        let error = publish_inner(
+            &parent,
+            name,
+            b"complete WebP payload",
+            false,
+            |_, _| Ok(()),
+            |file, path, replace| {
+                if std::mem::take(&mut blocked) {
+                    fs::write(path, b"foreign content").unwrap();
+                    return Err(io::Error::from_raw_os_error(32));
+                }
+                rename(file, path, replace)
+            },
+            None,
+        )
+        .unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            fs::read(parent.path.join(name)).unwrap(),
+            b"foreign content"
+        );
+        assert_eq!(fs::read_dir(&parent.path).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn reports_a_persistent_sharing_violation_and_removes_only_its_temporary_file() {
+        let temporary = tempfile::tempdir().unwrap();
+        let parent = Directory::open(temporary.path()).unwrap();
+        let foreign = parent.path.join("foreign.part");
+        fs::write(&foreign, b"foreign content").unwrap();
+        let name = OsStr::new("preview.webp");
+        let mut attempts = 0;
+
+        let error = publish_inner(
+            &parent,
+            name,
+            b"complete WebP payload",
+            false,
+            |_, _| -> io::Result<()> {
+                panic!("a failing rename must not publish the dependent file")
+            },
+            |_, _, _| {
+                attempts += 1;
+                assert!(attempts <= 4, "sharing violation retries must be bounded");
+                Err(io::Error::from_raw_os_error(32))
+            },
+            None,
+        )
+        .unwrap_err();
+
+        let (operation, cause) = write_failure(&error).unwrap();
+        assert_eq!(operation, "rename_output");
+        assert_eq!(cause.raw_os_error(), Some(32));
+        assert!(attempts > 1);
+        assert_eq!(fs::read(&foreign).unwrap(), b"foreign content");
+        assert!(!parent.path.join(name).exists());
+        assert_eq!(fs::read_dir(&parent.path).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn access_denied_is_reported_without_retrying_the_operation() {
+        let temporary = tempfile::tempdir().unwrap();
+        let parent = Directory::open(temporary.path()).unwrap();
+        let name = OsStr::new("preview.webp");
+        let mut called = false;
+
+        let error = publish_inner(
+            &parent,
+            name,
+            b"complete WebP payload",
+            false,
+            |_, _| -> io::Result<()> {
+                panic!("a failing rename must not publish the dependent file")
+            },
+            |_, _, _| {
+                assert!(!std::mem::replace(&mut called, true));
+                Err(io::Error::from_raw_os_error(5))
+            },
+            None,
+        )
+        .unwrap_err();
+
+        let (operation, cause) = write_failure(&error).unwrap();
+        assert_eq!(operation, "rename_output");
+        assert_eq!(cause.raw_os_error(), Some(5));
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read_dir(&parent.path).unwrap().count(), 0);
+    }
+
+    #[test]
+    #[ignore = "requires KADRPROOF_TEST_SMB_ROOT pointing to a writable test share"]
+    fn publishes_webp_in_a_guarded_staging_directory_over_smb() {
+        let root = std::env::var_os("KADRPROOF_TEST_SMB_ROOT").unwrap();
+        let temporary = tempfile::tempdir_in(root).unwrap();
+        let parent = Directory::open(temporary.path()).unwrap();
+        let staging = Directory::stage(&parent).unwrap();
+        let name = OsStr::new("preview.webp");
+        let data = b"complete WebP payload";
+
+        publish(&staging, name, data).unwrap();
+
+        let destination = parent.path.join("published");
+        staging.publish_directory(&destination).unwrap();
+        drop(staging);
+        assert_eq!(fs::read(destination.join(name)).unwrap(), data);
+    }
+
+    #[test]
+    #[ignore = "requires KADRPROOF_TEST_SMB_ROOT pointing to a writable test share"]
+    fn tracked_publication_and_owned_rollback_work_over_smb() {
+        let root = std::env::var_os("KADRPROOF_TEST_SMB_ROOT").unwrap();
+        let temporary = tempfile::tempdir_in(root).unwrap();
+        let parent = Directory::open(temporary.path()).unwrap();
+        let name = OsStr::new("preview.webp");
+        let data = b"complete WebP payload";
+
+        let recorded = publish_recorded(&parent, name, data, None).unwrap();
+
+        assert_eq!(fs::read(parent.path.join(name)).unwrap(), data);
+        recorded.remove().unwrap();
+        drop(recorded);
+        assert!(!parent.path.join(name).exists());
     }
 }

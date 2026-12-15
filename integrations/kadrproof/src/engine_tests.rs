@@ -120,7 +120,7 @@ fn local_layout_resumes_the_existing_kadrproof_checkpoint_in_place() {
     let state = Directory::make(&state_parent.path.join("q072")).unwrap();
     let (preview, created) = prepare_preview(&first, 72, &output, &BTreeMap::new(), None, None)
         .unwrap()
-        .finish(&output, Some(&state))
+        .finish(&output, Some(&state), None, None)
         .unwrap();
     assert!(created);
     let first_webp = output.path.join(&preview.preview);
@@ -594,7 +594,16 @@ fn v2_manifest_still_opens_its_folder_and_a_new_run_publishes_to_webp() {
     let (_, stamp) = open_source(&source).unwrap();
     let bytes = sample_selected(&source, 80).unwrap();
     let key = digest(&serde_json::to_vec(&("01.jpg", &stamp)).unwrap());
-    let old = store_preview(&old_output, Some(&old_state), &key, stamp, &bytes).unwrap();
+    let old = store_preview(
+        &old_output,
+        Some(&old_state),
+        &key,
+        stamp,
+        &bytes,
+        None,
+        None,
+    )
+    .unwrap();
     let old_webp = old_output.path.join(&old.preview);
     let first = "manifest-00000000000000000001.json";
     publish_json(
@@ -908,7 +917,16 @@ fn previously_migrated_profile_is_rebuilt_and_can_resume_after_update() {
     let old_state = Directory::make(&old_output.path.join(".state")).unwrap();
     let (_, stamp) = open_source(&original).unwrap();
     let key = digest(&serde_json::to_vec(&("01.jpg", &stamp)).unwrap());
-    let old = store_preview(&old_output, Some(&old_state), &key, stamp, &stale).unwrap();
+    let old = store_preview(
+        &old_output,
+        Some(&old_state),
+        &key,
+        stamp,
+        &stale,
+        None,
+        None,
+    )
+    .unwrap();
     let old_webp = old_output.path.join(&old.preview);
     let foreign = old_output.path.join("dodatkowy.webp");
     fs::write(&foreign, b"obcy plik").unwrap();
@@ -967,6 +985,32 @@ fn previously_migrated_profile_is_rebuilt_and_can_resume_after_update() {
 }
 
 #[test]
+fn stops_a_persistent_output_failure_without_marking_user_cancellation() {
+    let cancel = AtomicBool::new(false);
+    let mut processed = 0;
+    let mut streak = WriteStreak::default();
+    ordered_workers(
+        486,
+        3,
+        &cancel,
+        |_| (),
+        |_, _| {
+            processed += 1;
+            streak.stop(Some(&output_problem(&io::Error::from_raw_os_error(32))))
+        },
+    )
+    .unwrap();
+    assert_eq!(processed, 3);
+    assert!(!cancel.load(Ordering::Relaxed));
+    let mut sporadic = WriteStreak::default();
+    for _ in 0..5 {
+        assert!(!sporadic.stop(Some(&output_problem(&io::Error::from_raw_os_error(32)))));
+        assert!(!sporadic.stop(None));
+        assert!(!sporadic.stop(Some(&source_unavailable(&io::Error::from_raw_os_error(32)))));
+    }
+}
+
+#[test]
 fn worker_pool_bounds_parallelism_and_publishes_in_order_until_cancelled() {
     let active = AtomicUsize::new(0);
     let maximum = AtomicUsize::new(0);
@@ -1002,6 +1046,7 @@ fn worker_pool_bounds_parallelism_and_publishes_in_order_until_cancelled() {
             if index == 1 {
                 stop.store(true, Ordering::Relaxed);
             }
+            false
         },
     )
     .expect("wątki kończą pracę po anulowaniu");

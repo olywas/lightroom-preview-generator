@@ -16,6 +16,12 @@ pub struct MetricsData {
     pub phases: BTreeMap<&'static str, Phase>,
     pub errors: Vec<Failure>,
     pub additional_errors: usize,
+    #[serde(skip)]
+    active: BTreeMap<&'static str, Vec<Instant>>,
+    #[serde(skip)]
+    last_progress: Option<Instant>,
+    #[serde(skip)]
+    destination_error: Option<&'static str>,
 }
 
 #[derive(Default, Serialize)]
@@ -25,6 +31,7 @@ pub struct Counts {
     generated: usize,
     skipped: usize,
     failed: usize,
+    unprocessed: usize,
     quality: Option<u8>,
     cancelled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -48,6 +55,8 @@ pub struct Phase {
 pub struct Cause {
     code: &'static str,
     stage: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operation: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cause_code: Option<Box<str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -81,9 +90,42 @@ impl Metrics {
         operation: impl FnOnce() -> Result<T, E>,
     ) -> Result<T, E> {
         let started = Instant::now();
+        if let Ok(mut data) = self.0.lock() {
+            data.active.entry(phase).or_default().push(started);
+        }
         let result = operation();
+        if let Ok(mut data) = self.0.lock()
+            && let Some(times) = data.active.get_mut(phase)
+            && let Some(index) = times.iter().position(|time| *time == started)
+        {
+            times.swap_remove(index);
+        }
         self.record(phase, started.elapsed(), result.is_err());
         result
+    }
+
+    pub fn snapshot(&self, requested: usize) -> Option<serde_json::Value> {
+        let data = self.0.lock().ok()?;
+        let active_ms: BTreeMap<_, _> = data
+            .active
+            .iter()
+            .filter_map(|(phase, times)| {
+                times
+                    .iter()
+                    .min()
+                    .map(|start| (*phase, milliseconds(start.elapsed())))
+            })
+            .collect();
+        let mut record = serde_json::to_value(&*data).ok()?;
+        record["counts"]["requested"] = requested.into();
+        record["active_ms"] = serde_json::json!(active_ms);
+        record["last_progress_ms_ago"] =
+            serde_json::json!(data.last_progress.map(|at| milliseconds(at.elapsed())));
+        Some(record)
+    }
+
+    pub fn destination_error(&self) -> Option<&'static str> {
+        self.0.lock().ok()?.destination_error
     }
 
     pub fn record(&self, phase: &'static str, duration: Duration, failed: bool) {
@@ -102,6 +144,7 @@ impl Metrics {
         let cause = Cause {
             code: diagnostic.code,
             stage: diagnostic.stage,
+            operation: diagnostic.io_details.as_ref().and_then(|d| d.operation),
             cause_code: diagnostic
                 .codec_cause
                 .as_ref()
@@ -113,6 +156,14 @@ impl Metrics {
                 .and_then(|codec| codec.libraw_status),
         };
         if let Ok(mut data) = self.0.lock() {
+            if diagnostic.code == "KADR_OUTPUT_WRITE" {
+                data.destination_error = Some(match diagnostic.os_code {
+                    Some(32 | 33) => "LR_DESTINATION_LOCKED",
+                    Some(5) => "LR_DESTINATION_ACCESS_DENIED",
+                    Some(112) => "LR_DESTINATION_FULL",
+                    _ => "LR_DESTINATION_WRITE_FAILED",
+                });
+            }
             if let Some(record) = data.errors.iter_mut().find(|record| record.cause == cause) {
                 record.count += 1;
             } else if data.errors.len() < MAX_ERROR_KINDS {
@@ -130,6 +181,9 @@ impl Metrics {
             counts.generated = summary.generated;
             counts.skipped = summary.skipped;
             counts.failed = summary.failed;
+            counts.unprocessed = counts
+                .total
+                .saturating_sub(counts.generated + counts.skipped + counts.failed);
             counts.quality = Some(summary.quality);
             counts.cancelled = summary.cancelled;
         }
@@ -137,11 +191,15 @@ impl Metrics {
 
     pub fn progress(&self, progress: &Progress) {
         if let Ok(mut data) = self.0.lock() {
+            data.last_progress = Some(Instant::now());
             let counts = &mut data.counts;
             counts.total = progress.total;
             counts.generated = progress.generated;
             counts.skipped = progress.skipped;
             counts.failed = progress.failed;
+            counts.unprocessed = counts
+                .total
+                .saturating_sub(counts.generated + counts.skipped + counts.failed);
             counts.quality = Some(progress.quality);
         }
     }

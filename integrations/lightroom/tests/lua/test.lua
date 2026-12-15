@@ -13,8 +13,7 @@ local exportPreset = assert(presetEnv.s)
 assert(exportPreset.type == 'Export' and exportPreset.title == 'Oryginały RAW + WebP')
 assert(exportPreset.value.exportServiceProvider == manifest.LrToolkitIdentifier)
 assert(exportPreset.value.format == 'ORIGINAL' and exportPreset.value.collisionHandling == 'skip')
-assert(exportPreset.value.export_destinationType == 'chooseLater' and not exportPreset.value.renamingTokensOn)
-assert(exportPreset.value.previewScope == 'folder')
+assert(not exportPreset.value.renamingTokensOn)
 
 for key in pairs(exportPreset.value) do
     assert(not key:match('^LR_'), 'The saved .lrtemplate uses keys without the SDK prefix')
@@ -96,26 +95,55 @@ local function simulate(options)
     local result = { jobs = {}, dialogs = {}, confirms = {}, opened = {}, prefs = prefs, batchCalls = 0,
         metadataRows = 0, parentCalls = 0, leafCalls = 0, lowerCalls = 0, targetCalls = 0, listed = 0,
         folderCalls = 0, outputChecks = 0,
-        progress = 0, progressDone = 0, portions = {}, captions = {}, tasks = {}, bezels = {} }
+        progress = 0, progressDone = 0, portions = {}, captions = {}, tasks = {}, bezels = {}, clock = 0 }
     local exportFiles = {}
     local reenterExport
-    local canceled = false
-    local function exportProgressScope()
+    local canceled = options.cancelBeforeLaunch or false
+    local processTask
+    local insideProcess = false
+    local function progressScope(modal)
         result.progress = result.progress + 1
+        local doneCalled = false
         return {
-            isCanceled = function() return canceled end,
-            setCancelable = function(_, value) result.exportCancelable = value end,
-            setCaption = function(_, value) result.captions[#result.captions + 1] = value end,
+            isCanceled = function()
+                if options.cancelReadError and #result.jobs > 0 then error('SDK nie odczytał anulowania') end
+                return canceled
+            end,
+            setCancelable = function(_, value)
+                result[modal and 'modalCancelable' or 'exportCancelable'] = value
+            end,
+            setIndeterminate = function() assert(modal, 'Indeterminate wymaga postępu modalnego w Lightroomie') end,
+            setCaption = function(_, value)
+                assert(not insideProcess, 'Podpis aktualizuje właściciel paska postępu')
+                result.captions[#result.captions + 1] = value
+            end,
             setPortionComplete = function(_, done, total)
-                assert(result.progress == 1 and result.progressDone == 0)
+                assert(not insideProcess, 'Pasek aktualizuje jego właściciel')
+                assert(not doneCalled, 'Odczyt postępu nie działa po ukończeniu')
+                if options.progressUpdateError then error('SDK nie przyjął postępu') end
                 result.portions[#result.portions + 1] = { done, total }
             end,
-            done = function() result.progressDone = result.progressDone + 1 end,
+            done = function()
+                assert(not doneCalled, 'Pasek powinien zakończyć się raz')
+                doneCalled = true
+                result.progressDone = result.progressDone + 1
+            end,
         }
     end
     for _, path in ipairs(options.existingOutputs or {}) do exportFiles[path:lower()] = 'file' end
     for _, path in ipairs(options.existingOutputDirectories or {}) do exportFiles[path:lower()] = 'directory' end
-    local progressTask
+    local function pack(...) return { n = select('#', ...), ... } end
+    local function taskPcall(action, ...)
+        if not insideProcess then return pcall(action, ...) end
+        -- Lua 5.1 pcall cannot suspend. Lightroom's protected call can.
+        local call = coroutine.create(action)
+        local reply = pack(coroutine.resume(call, ...))
+        while reply[1] and coroutine.status(call) ~= 'dead' do
+            coroutine.yield()
+            reply = pack(coroutine.resume(call))
+        end
+        return unpack(reply, 1, reply.n)
+    end
     local catalog = {}
     local firstActive = selected[1]
     if options.noSelection then firstActive = nil end
@@ -219,12 +247,26 @@ local function simulate(options)
     end
 
     local delayed
+    local function resumeProcess()
+        if processTask and coroutine.status(processTask) ~= 'dead' then
+            insideProcess = true
+            local ok, err = coroutine.resume(processTask)
+            insideProcess = false
+            assert(ok, err)
+        end
+    end
     local function runWorker(cmd)
+        local env = 'set "TMP=' .. temp .. '"&&set "TEMP=' .. temp .. '"&&'
+        local explicitTemp = cmd:sub(1, #env) == env
         if cmd:find(' --check ', 1, true) or cmd:find(' --install ', 1, true) then
-            local env = 'set "TMP=' .. temp .. '"&&set "TEMP=' .. temp .. '"&&'
             assert(cmd:sub(1, #env) == env, 'Aktualizator musi używać katalogu SDK, także przy innym TMP Windows')
             cmd = '"' .. cmd:sub(#env + 1) .. '"'
+        elseif explicitTemp then
+            cmd = cmd:sub(#env + 1)
         end
+        local waitPrefix = 'call '
+        local waitsForProcess = cmd:sub(1, #waitPrefix) == waitPrefix
+        if waitsForProcess then cmd = '"' .. cmd:sub(#waitPrefix + 1) .. '"' end
         local prefix = '""' .. exe .. '" '
         assert(cmd:sub(1, #prefix) == prefix and cmd:sub(-1) == '"', 'Polecenie ma wskazywać worker z bieżącej wtyczki')
         local args = cmd:sub(#prefix + 1, -2)
@@ -246,8 +288,12 @@ local function simulate(options)
             assert((action == 'check' and release == '') or (action == 'install' and #release == 64))
             mode = action
         end
+        if mode == 'generate' or mode == 'export' or mode == 'folder_export' or mode == 'source_folder' then
+            assert(insideProcess, 'Konwersja powinna wykonywać się w osobnym zadaniu')
+        end
         result.jobs[#result.jobs + 1] = { cmd = cmd, mode = mode, body = bytes, id = id, base = base,
-            action = action, cliLang = cliLang, cliVersion = cliVersion, release = release }
+            action = action, cliLang = cliLang, cliVersion = cliVersion, release = release,
+            waitsForProcess = waitsForProcess, explicitTemp = explicitTemp }
         if reenterExport then
             local secondExport = reenterExport
             reenterExport = nil
@@ -276,10 +322,36 @@ local function simulate(options)
         if options.executeError then return 13 end
         if options.updateLaunchError then error('D:\\prywatny-katalog: uruchomienie') end
         if options.collidingResult then put(base .. '.result', 'cudza zawartość') end
+        local function checkCancel()
+            local request = read(base .. '.cancel')
+            if not request then return false end
+            assert(request == 'cancel' or request == '')
+            result.cancelSignals = (result.cancelSignals or 0) + 1
+            if options.alreadyCommitted then return false end
+            for _ = 1, options.cancelReplyDelay or 0 do coroutine.yield() end
+            os.remove(base .. '.progress')
+            put(base .. '.result', 'ERROR\nLR_JOB_CANCELLED\nPrzerwano.\n\n\n')
+            return true
+        end
+        local canCancel = result.exportCancelable or result.modalCancelable
+        local cancelDuringThisJob = not options.cancelOnRetry or #result.jobs == 2
+        if options.cancelBeforeProgress and cancelDuringThisJob and canCancel then canceled = true end
+        if insideProcess and action == 'job' then
+            coroutine.yield()
+            if checkCancel() then return 1 end
+        end
         if options.progress then
-            for _, value in ipairs(options.progress) do
+            for index, value in ipairs(options.progress) do
                 put(base .. '.progress', value)
-                if progressTask then assert(coroutine.resume(progressTask)) end
+                if options.cancelAtSample == index and cancelDuringThisJob and canCancel then canceled = true end
+                if insideProcess then
+                    coroutine.yield()
+                    if checkCancel() then return 1 end
+                    for _ = 1, options.pauseAfterSample and options.pauseAfterSample[index] or 0 do
+                        coroutine.yield()
+                        if checkCancel() then return 1 end
+                    end
+                end
             end
             assert(os.remove(base .. '.progress'), 'To worker usuwa plik postępu')
         end
@@ -301,14 +373,15 @@ local function simulate(options)
         end
         if options.deferred and response then
             delayed = {base = base, response = response, step = 0}
-        elseif response then put(base .. '.result', response) end
+        elseif response and not options.missingResult then put(base .. '.result', response) end
         if options.failed then put(base .. '.failed', options.failed) end
+        if options.cancelAtCompletion and canCancel then canceled = true end
         return options.exitCode or 0
     end
 
     local sdk = {
         LrColor = function(r, g, b) return {r, g, b} end,
-        LrDate = { currentTime = os.time },
+        LrDate = { currentTime = function() return result.clock end },
         LrApplication = { activeCatalog = function()
             assert(not options.check, 'Sprawdzanie aktualizacji nie może odczytywać katalogu')
             return catalog
@@ -326,18 +399,21 @@ local function simulate(options)
             if options.exportProgressError then error('syntetyczny błąd tworzenia postępu SDK') end
             assert(args.title and args.functionContext and args.functionContext.addCleanupHandler)
             result.standaloneProgress = true
-            return exportProgressScope()
+            return progressScope()
         end,
         LrTasks = {
             yield = function() result.yields = (result.yields or 0) + 1 end,
             startAsyncTask = function(action, name)
-                if name == 'Preview Generator progress' then progressTask = coroutine.create(action)
+                if name == 'Preview Generator worker' then
+                    if options.startWorkerError then error('SDK nie uruchomił zadania') end
+                    processTask = coroutine.create(action)
                 else result.tasks[#result.tasks + 1] = action end
             end,
             sleep = function(delay)
-                if coroutine.running() == progressTask and progressTask ~= nil then return coroutine.yield() end
                 result.waits = (result.waits or 0) + 1
                 assert(delay > 0 and result.waits < 2500, 'Oczekiwanie musi się skończyć')
+                result.clock = result.clock + delay
+                resumeProcess()
                 if delayed then
                     delayed.step = delayed.step + 1
                     local path = delayed.base .. '.result'
@@ -346,7 +422,7 @@ local function simulate(options)
                     if delayed.step == 4 then put(path, delayed.response) end
                 end
             end,
-            pcall = pcall,
+            pcall = taskPcall,
             execute = runWorker,
         },
         LrDialogs = {
@@ -363,17 +439,9 @@ local function simulate(options)
             end,
             message = function(title, info, style) result.message = { title = title, info = info, style = style } end,
             showModalProgressDialog = function(args)
-                assert(args.cannotCancel and args.functionContext, 'Przycisk nie może sugerować przerwania workera')
-                result.progress = result.progress + 1
-                return {
-                    setIndeterminate = function() end,
-                    setPortionComplete = function(_, done, total)
-                        assert(result.progressDone == 0, 'Odczyt postępu nie działa po ukończeniu')
-                        result.portions[#result.portions + 1] = { done, total }
-                    end,
-                    setCaption = function(_, value) result.captions[#result.captions + 1] = value end,
-                    done = function() result.progressDone = result.progressDone + 1 end,
-                }
+                assert(args.functionContext)
+                result.modalCancelable = not args.cannotCancel
+                return progressScope(true)
             end,
         },
         LrView = {
@@ -415,6 +483,10 @@ local function simulate(options)
                 if options.ioFailure == 'readback' and path:match('%.json$') then
                     error('D:\\prywatny-katalog: odczyt')
                 end
+                if options.progressReadError and path:match('%.progress$') and not result.progressReadError then
+                    result.progressReadError = true
+                    error('SDK nie odczytał zapisywanego pliku postępu')
+                end
                 return read(sandbox(path))
             end,
             files = function(folder)
@@ -453,6 +525,12 @@ local function simulate(options)
         if options.ioOpenError then return nil, 'symulowany błąd otwarcia pliku przez io.open' end
         if options.ioFailure == 'open' then error('D:\\prywatny-katalog: otwarcie') end
         local localPath = sandbox(path)
+        if path:match('%.cancel$') and options.cancelFileFailures then
+            result.cancelFileAttempts = (result.cancelFileAttempts or 0) + 1
+            if result.cancelFileAttempts <= options.cancelFileFailures then
+                return nil, 'symulowany błąd zapisu żądania zatrzymania'
+            end
+        end
         if options.collisionOnOpen and path:match('%.json$') then put(localPath, 'cudza zawartość') end
         local file, err, errno = nativeOpen(localPath, mode)
         if not file then return nil, err, errno end
@@ -504,6 +582,8 @@ local function simulate(options)
             removeObserver = function(_, key, owner) assert(result.observerOwner == owner); observers[key] = nil end,
             LR_export_destinationType = options.destinationType or 'specificFolder',
             LR_export_destinationPathPrefix = options.destinationPrefix or destination,
+            LR_export_useSubfolder = options.useSubfolder,
+            LR_export_destinationPathSuffix = options.destinationSuffix,
             LR_collisionHandling = 'overwrite',
             LR_format = 'JPEG',
             LR_renamingTokensOn = true,
@@ -517,6 +597,10 @@ local function simulate(options)
             require('PreviewGeneratorCatalog').exportStats = function() return options.mockStats end
         end
         if not options.skipDialog then provider.startDialog(settings) end
+        if options.liveDestinationPrefix then
+            settings.LR_export_destinationPathPrefix = options.liveDestinationPrefix
+            observers.LR_export_destinationPathPrefix()
+        end
         if options.ai then
             settings.pgAI = options.ai
             if observers.pgAI then observers.pgAI() end
@@ -591,7 +675,7 @@ local function simulate(options)
                         'configureProgress: args.renderPortion must be a number between 0 and 1')
                     if options.exportProgressError then error('syntetyczny błąd tworzenia postępu SDK') end
                     result.renderPortion = portion
-                    return exportProgressScope()
+                    return progressScope()
                 end,
                 renditions = function(_, args)
                     result.renderCalls = result.renderCalls + 1
@@ -613,10 +697,7 @@ local function simulate(options)
     else
         dofile(plugin .. manifest.LrLibraryMenuItems[options.check and 2 or 1].file)
     end
-    if progressTask then
-        assert(coroutine.resume(progressTask))
-        assert(coroutine.status(progressTask) == 'dead', 'Po zakończeniu nie zostaje pętla odpytywania')
-    end
+    if processTask then assert(coroutine.status(processTask) == 'dead', 'Worker został bez właściciela') end
     if options.finishTasks then
         for _, action in ipairs(result.tasks) do action() end
     end
@@ -925,10 +1006,10 @@ end)
 
 test('pokazuje liczbowy postęp i pomija błędne lub cofnięte wartości', function()
     local result = simulate { progress = { '0/3', '4/3', '1/3\n', '1/3', '0/3', 'oops', '3/3' } }
-    assert(#result.portions == 3, 'Poprawne próbki postępu nie dotarły do SDK')
-    assert(result.portions[1][1] == 0 and result.portions[1][2] == 3)
-    assert(result.portions[2][1] == 1 and result.portions[2][2] == 3)
-    assert(result.portions[3][1] == 3 and result.portions[3][2] == 3)
+    assert(#result.portions == 2, 'Poprawne próbki postępu nie dotarły do SDK')
+    assert(result.portions[1][1] == 1 and result.portions[1][2] == 4)
+    assert(result.portions[2][1] == 3 and result.portions[2][2] == 4)
+    contains(result.captions[1], '0 / 3')
     contains(result.captions[2], '1 / 3')
 end)
 
@@ -1263,15 +1344,169 @@ test('eksport z kopiami zachowuje postęp Lightrooma, a podglądy u źródła ma
     assert(previews.standaloneProgress and not previews.renderPortion)
     assert(previews.skipped == 2 and previews.renderCalls == 0 and previews.waited == 0)
     assert(#previews.jobs == 1 and previews.jobs[1].mode == 'source_folder')
-    assert(previews.progressDone == 1 and previews.exportCancelable == false)
-    assert(#previews.portions == 2 and previews.portions[1][1] == 0.5 and previews.portions[2][1] == 1)
+    assert(previews.progressDone == 1 and previews.exportCancelable == true)
+    assert(#previews.portions == 2 and previews.portions[1][1] == 1/3 and previews.portions[2][1] == 2/3)
 
     local copies = simulate { exportRenditions = rows, progress = { '1/2', '2/2' } }
     assert(not copies.standaloneProgress and copies.renderPortion == 0.65)
     assert(copies.renderCalls == 1 and copies.waited == 2 and #copies.jobs == 1)
-    assert(copies.progressDone == 1 and copies.exportCancelable == false)
-    assert(#copies.portions == 2 and math.abs(copies.portions[1][1] - 0.825) < 0.00001
-        and copies.portions[2][1] == 1)
+    assert(copies.progressDone == 1 and copies.exportCancelable == true)
+    assert(#copies.portions == 2 and math.abs(copies.portions[1][1] - (0.65 + 0.35/3)) < 0.00001
+        and math.abs(copies.portions[2][1] - (0.65 + 2*0.35/3)) < 0.00001)
+end)
+
+test('anuluje eksport WebP u źródła i po kopiowaniu, w trakcie lub przed pierwszą próbką', function()
+    local rows = { exportRow('A.CR3'), exportRow('B.CR3') }
+    for _, scope in ipairs { 'source', 'selected' } do
+        local args = { scope = scope, exportRenditions = rows, files = { rows[1].photo[1], rows[2].photo[1] },
+            catalogPhotos = { rows[1].photo, rows[2].photo }, lang = 'en', progress = { '1/3\n', '2/3', '3/3' } }
+        for _, beforeProgress in ipairs { false, true } do
+            args.cancelBeforeProgress = beforeProgress
+            args.cancelAtSample = not beforeProgress and 2 or nil
+            local result = simulate(args)
+            assert(result.cancelSignals == 1 and #result.jobs == 1 and #result.dialogs == 0)
+            assert(result.progress == 1 and result.progressDone == 1)
+            assert(result.logs[#result.logs].code == 'LR_EXPORT_CANCELED')
+            assert(not read(result.jobs[1].base .. '.cancel'), 'Anulowanie pozostawiło plik sygnału')
+            if beforeProgress then
+                assert(#result.portions == 0)
+            else
+                assert(#result.portions >= 1)
+                assert(result.captions[2] == 'Previews processed · 1 / 3')
+            end
+        end
+    end
+end)
+
+test('anuluje ponowienie WebP i Bibliotekę bez nowego dialogu błędu', function()
+    local retry = simulate { exportRenditions = { exportRow('A.CR3') }, failFirstExport = true,
+        retryPreviews = true, cancelOnRetry = true, progress = { '1/3', '2/3', '3/3' }, cancelAtSample = 2 }
+    assert(#retry.jobs == 2 and #retry.dialogs == 1 and retry.waited == 1 and retry.cancelSignals == 1)
+    assert(retry.progress == 2 and retry.progressDone == 2 and #retry.portions >= 1)
+    assert(not read(retry.jobs[2].base .. '.cancel'))
+
+    local library = simulate { cancelBeforeProgress = true }
+    assert(#library.jobs == 1 and #library.dialogs == 1 and library.cancelSignals == 1 and not library.summary)
+    assert(library.progressDone == 1 and not read(library.jobs[1].base .. '.cancel'))
+    local beforeLaunch = simulate { cancelBeforeLaunch = true }
+    assert(#beforeLaunch.jobs == 0 and not beforeLaunch.summary)
+    assert(beforeLaunch.progressDone == 1)
+end)
+
+test('potwierdza pełny wynik mimo kliknięcia anulowania po zapisie', function()
+    local rows = { exportRow('A.CR3') }
+    local afterResult = simulate { exportRenditions = rows, cancelAtCompletion = true }
+    assert(not afterResult.cancelSignals)
+    local afterCommit = simulate { exportRenditions = rows, progress = { '1/1' }, cancelAtSample = 1,
+        alreadyCommitted = true }
+    assert(afterCommit.cancelSignals == 1)
+    for _, result in ipairs { afterResult, afterCommit } do
+        assert(#result.jobs == 1 and #result.dialogs == 1)
+        assert(result.progressDone == 1 and result.logs[#result.logs].code == 'LR_JOB_DONE')
+        assert(not read(result.jobs[1].base .. '.cancel'))
+    end
+end)
+
+test('błąd uruchomienia asynchronicznego workera zamyka pasek i sprząta zlecenie', function()
+    local result = simulate { startWorkerError = true }
+    rejected(result, 'LR_WORKER_PROCESS_FAILED')
+    assert(result.progressDone == 1 and not read(result.jobFilePath))
+end)
+
+test('błędy odczytu i wyświetlania są rejestrowane, a zadanie nadal można anulować', function()
+    local result = simulate { progress = { '1/3', '2/3', '3/3' }, cancelAtSample = 3,
+        progressReadError = true, progressUpdateError = true }
+    local seen = {}
+    for _, row in ipairs(result.logs) do seen[row.code] = row.id end
+    assert(seen.LR_WORKER_PROGRESS_READ_FAILED == result.jobs[1].id)
+    assert(seen.LR_WORKER_PROGRESS_DISPLAY_FAILED == result.jobs[1].id)
+    assert(result.cancelSignals == 1 and not result.summary and result.progressDone == 1)
+
+    local cancelCheck = simulate { progress = { '1/3', '2/3', '3/3' }, cancelReadError = true }
+    local failures = 0
+    for _, row in ipairs(cancelCheck.logs) do
+        if row.code == 'LR_WORKER_CANCEL_CHECK_FAILED' then failures = failures + 1 end
+    end
+    assert(failures == 1 and #cancelCheck.portions == 3 and cancelCheck.summary and cancelCheck.progressDone == 1)
+end)
+
+test('przejściowy błąd zapisu żądania ma kod z ID i ponawianie aż do odpowiedzi workera', function()
+    local samples = {}
+    for index = 1, 25 do samples[index] = ('%d/25'):format(index) end
+    local result = simulate { lang = 'en', progress = samples, cancelAtSample = 1, cancelFileFailures = 1 }
+    assert(result.cancelFileAttempts == 2 and result.cancelSignals == 1 and not result.summary)
+    assert(not read(result.jobs[1].base .. '.cancel') and result.progressDone == 1)
+    contains(result.captions[1], 'Could not send the stop request')
+    contains(result.captions[1], 'LR_WORKER_CANCEL_SIGNAL_FAILED')
+    contains(result.captions[1], result.jobs[1].id)
+    assert(result.captions[2] == 'Stopping WebP generation…')
+end)
+
+test('konwersja czeka na proces GUI i przekazuje ten sam katalog TEMP co Lightroom', function()
+    local result = simulate {}
+    assert(result.jobs[1].waitsForProcess, 'Powłoka musi czekać na zakończenie silnika GUI')
+    assert(result.jobs[1].explicitTemp, 'Mostek i silnik muszą używać tego samego katalogu tymczasowego')
+    local special = simulate { temp = 'D:\\Temp !100%' }
+    assert(special.jobs[1].waitsForProcess and not special.jobs[1].explicitTemp and special.summary)
+end)
+
+test('brak postępu pozostawia heartbeat i ślad wznowienia oraz końca procesu', function()
+    local result = simulate { lang = 'en', progress = { '1/3', '2/3', '3/3' }, pauseAfterSample = { 650 } }
+    local entries, heartbeats = {}, 0
+    for _, row in ipairs(result.logs) do
+        assert(row.id == result.jobs[1].id)
+        entries[row.code] = row
+        if row.code == 'LR_WORKER_HEARTBEAT' then heartbeats = heartbeats + 1 end
+    end
+    assert(entries.LR_WORKER_PROCESS_CALL_STARTED, 'Brakuje śladu wejścia do wywołania procesu')
+    assert(heartbeats >= 2, 'Brakuje regularnego sygnału aktywności')
+    assert(entries.LR_WORKER_NO_PROGRESS.counts.processed == 1)
+    assert(entries.LR_WORKER_NO_PROGRESS.counts.total == 3)
+    assert(entries.LR_WORKER_PROGRESS_RESUMED.counts.processed == 2)
+    assert(entries.LR_WORKER_PROCESS_EXITED.counts.exitCode == 0)
+    assert(entries.LR_WORKER_RESULT_READ and result.progressDone == 1)
+    local captions = table.concat(result.captions, '\n')
+    contains(captions, 'No new progress')
+    contains(result.captions[#result.captions], '3 / 3')
+end)
+
+test('po anulowaniu Lightroom loguje oczekiwanie i nie ogłasza końca przed odpowiedzią', function()
+    local result = simulate { lang = 'en', cancelBeforeProgress = true, cancelReplyDelay = 130 }
+    local entries = {}
+    for index, row in ipairs(result.logs) do entries[row.code] = index end
+    assert(entries.LR_WORKER_CANCEL_REQUESTED and entries.LR_WORKER_CANCEL_SIGNAL_SENT,
+        'Brakuje śladu kliknięcia i wysłania sygnału')
+    assert(entries.LR_CANCEL_PENDING and entries.LR_CANCEL_PENDING < entries.LR_JOB_CANCELLED)
+    assert(entries.LR_WORKER_CANCEL_SIGNAL_SENT < entries.LR_CANCEL_PENDING)
+    local captions = table.concat(result.captions, '\n')
+    contains(captions, 'Waiting for Preview Generator to stop')
+    assert(result.cancelSignals == 1 and not result.summary and result.progressDone == 1)
+end)
+
+test('zamyka pasek po końcu procesu, nawet gdy pełny wynik nie dotarł', function()
+    local missing = simulate { missingResult = true }
+    contains(viewText(missing.summary), 'LR_WORKER_RESULT_MISSING')
+    assert(missing.progressDone == 1)
+    local split = simulate { responses = { generate = 'OK\nLR_WORKER_OK\nCzęściowy wynik.\n\n' } }
+    contains(viewText(split.summary), 'LR_WORKER_RESULT_INVALID')
+    assert(split.progressDone == 1)
+end)
+
+test('blokada zapisu pokazuje właściwy następny krok, identyfikator i ścieżkę raportu', function()
+    local cases = {
+        { 'pl', 'LR_DESTINATION_LOCKED', 'wstrzymaj synchronizację' },
+        { 'en', 'LR_DESTINATION_WRITE_FAILED', 'free space and write permissions' },
+    }
+    for _, case in ipairs(cases) do
+        local lang, code, hint = unpack(case)
+        local result = simulate { lang = lang, exportRenditions = { exportRow('A.CR3') }, exitCode = 1,
+            responses = { export = 'ERROR\n' .. code .. '\nKomunikat silnika.\n\n' .. reportFile .. '\n' } }
+        local summary = viewText(result.summary)
+        contains(summary, hint)
+        contains(summary, code .. '  ' .. result.jobs[1].id)
+        contains(summary, reportFile)
+        assert(result.progressDone == 1 and #result.jobs == 1)
+    end
 end)
 
 test('anulowanie podglądów u źródła pomija wszystkie kopie i zamyka postęp bez uruchamiania workera', function()
@@ -1410,12 +1645,14 @@ test('pełny import zachowuje oznaczenia AI przy automatyce, do czasu jawnego wy
     assert(automatic.settings.pgPicked == '—' and automatic.settings.pgWebP == '2')
     local job = decodeTestJob(assert(automatic.jobs[1]).body)
     assert(#job.photos == 2 and job.photos[1].ai == nil and job.photos[2].ai == nil)
+    contains(automatic.jobs[1].body, '"ai_source":"preserved"')
 
     args.ai = 'import'
     local explicit = simulate(args)
     assert(explicit.settings.pgPicked == '2' and explicit.settings.pgWebP == '2')
     job = decodeTestJob(assert(explicit.jobs[1]).body)
     assert(#job.photos == 2 and job.photos[1].ai == true and job.photos[2].ai == true)
+    contains(explicit.jobs[1].body, '"ai_source":"catalog_import"')
 end)
 
 test('automatyczna preselekcja wykrywa zmianę spisu katalogu przed przekazaniem zlecenia', function()
@@ -1457,7 +1694,7 @@ test('natywny panel nad lokalizacją liczy osobno dysk, flagi, oceny i plan', fu
         contains(s.pgDetails, '1000')
         contains(s.pgDetails, '707 / 990')
         assert(s.pgPhotos == '990' and s.pgWebP == '24' and s.pgRated == '40' and s.pgRejected == '44')
-        s.previewScope = 'folder'
+        s.previewScope = 'folder_copy'
         result.observers.previewScope()
         assert(s.pgWebP == '990')
         contains(s.pgMessage, '24')
@@ -1490,13 +1727,13 @@ test('cały folder oznacza także odrzucone i zdjęcia bez importu. Ponowienie n
     local row = exportRow('A.CR3', 5)
     row.photo[4] = 1
     local args = {
-        exportRenditions = { row }, scope = exportPreset.value.previewScope, ai = 'flags',
+        exportRenditions = { row }, scope = 'folder', ai = 'flags',
         files = { row.photo[1], source .. '\\B.CR3', source .. '\\C.CR3', source .. '\\A.xmp' },
         catalogPhotos = { row.photo, {source .. '\\B.CR3', 0, false, -1} },
         failFirstExport = true, retryPreviews = true,
     }
     local result = simulate(args)
-    assert(result.settings.previewScope == 'folder')
+    assert(result.settings.previewScope == 'folder_copy')
     assert(result.renderCalls == 1 and #result.jobs == 2 and result.jobs[1].mode == 'folder_export')
     local body = result.jobs[1].body
     assert(result.jobs[2].body == body)
@@ -1513,21 +1750,42 @@ test('cały folder oznacza także odrzucone i zdjęcia bez importu. Ponowienie n
     rejected(simulate(args), 'LR_SELECTION_MIXED_FOLDERS')
 end)
 
+local function assertSourceDestination(s)
+    assert(s.LR_export_destinationType == 'sourceFolder', 'Eksport u źródła ma wskazywać folder oryginałów')
+    assert(s.LR_export_useSubfolder == false, 'Eksport u źródła ma wyłączać podfolder Adobe')
+    assert(not s.LR_export_destinationPathPrefix and not s.LR_export_destinationPathSuffix,
+        'Eksport u źródła ma usuwać nieużywaną ścieżkę Adobe')
+end
+
+test('dołączony preset Oryginały RAW + WebP wybiera źródło bez podfolderu i kopii', function()
+    local value = exportPreset.value
+    assert(value.previewScope == 'source', 'Dołączony preset ma wybierać podglądy u źródła')
+    assert(value.export_destinationType == 'sourceFolder' and value.export_useSubfolder == false)
+    local row = exportRow('A.CR3', 3)
+    local result = simulate {
+        exportRenditions = { row }, scope = value.previewScope, destinationType = value.export_destinationType,
+        useSubfolder = value.export_useSubfolder, files = { row.photo[1] }, catalogPhotos = { row.photo },
+    }
+    assertSourceDestination(result.settings)
+    assert(result.skipped == 1 and result.renderCalls == 0 and result.waited == 0)
+    assert(#result.jobs == 1 and result.jobs[1].mode == 'source_folder')
+end)
+
 test('domyślny eksport zapisuje WebP dla całego folderu RAW u źródła, również bez okna Eksport', function()
     local row = exportRow('A.CR3', 5)
     row.path = nil
     for _, skipDialog in ipairs { false, true } do
         local result = simulate {
             exportRenditions = { row }, useDefaultScope = true, skipDialog = skipDialog,
-            destinationType = 'chooseLater', finishTasks = true,
+            destinationType = skipDialog and 'specificFolder' or 'chooseLater',
+            destinationPrefix = temp, useSubfolder = true, destinationSuffix = 'Stary eksport', finishTasks = true,
             files = { row.photo[1], source .. '\\B.CR3', source .. '\\C.CR3', source .. '\\A.xmp' },
             catalogPhotos = { row.photo, {source .. '\\B.CR3', 0, false, -1} },
         }
         assert(find(result.provider.exportPresetFields, function(field)
             return field.key == 'previewScope' and field.default == 'source'
         end))
-        assert(result.settings.LR_export_destinationType == 'specificFolder')
-        assert(result.settings.LR_export_destinationPathPrefix == temp)
+        assertSourceDestination(result.settings)
         if not skipDialog then
             assert(result.settings.previewScope == 'source' and result.settings.pgAtSource)
             assert(result.settings.pgPath == output and result.settings.pgWebP == '3')
@@ -1537,12 +1795,70 @@ test('domyślny eksport zapisuje WebP dla całego folderu RAW u źródła, równ
         local body = result.jobs[1].body
         contains(body, '"preview_directory":".previews-local"')
         contains(body, '"full_snapshot":true')
+        contains(body, '"ai_source":"partial_import"')
+        contains(body, '"name":"B.CR3","rating":0,"selected":false,"flag":-1,"ai":true')
         contains(body, '"name":"A.CR3","rating":5,"selected":true')
         contains(body, '"name":"B.CR3","rating":0,"selected":false')
         contains(body, '"name":"C.CR3","rating":null,"selected":false')
         assert(not body:find('"destination"', 1, true) and not body:find('A.xmp', 1, true))
         contains(viewText(result.summary), 'WebP: 3.')
     end
+end)
+
+test('po ponownym eksporcie u źródła bieżące oceny trafiają do zlecenia bez kopii', function()
+    local row = exportRow('A.CR3', 0)
+    local args = {
+        exportRenditions = { row }, useDefaultScope = true, files = { row.photo[1] }, catalogPhotos = { row.photo },
+    }
+    for _, rating in ipairs { 0, 3, 2, 0 } do
+        row.photo[2] = rating
+        local result = simulate(args)
+        assertSourceDestination(result.settings)
+        assert(result.skipped == 1 and result.renderCalls == 0 and result.waited == 0)
+        local job = decodeTestJob(assert(result.jobs[1]).body)
+        assert(job.folder == source and job.destination == nil)
+        assert(job.photos[1].rating == rating, 'Zlecenie ma zawierać bieżącą ocenę')
+        result.provider.endDialog(result.settings, 'ok')
+        assertSourceDestination(result.settings)
+        args.destinationType = result.settings.LR_export_destinationType
+    end
+end)
+
+test('stary tryb całego folderu wraca do źródła przy Temp, wyborze później i folderze oryginałów', function()
+    local row = exportRow('A.CR3', 3)
+    for _, skipDialog in ipairs { false, true } do
+        for _, mode in ipairs { 'specificFolder', 'chooseLater', 'sourceFolder' } do
+            local result = simulate {
+                exportRenditions = { row }, scope = 'folder', destinationType = mode,
+                destinationPrefix = mode == 'specificFolder' and temp or destination,
+                useSubfolder = false, skipDialog = skipDialog,
+                files = { row.photo[1] }, catalogPhotos = { row.photo },
+            }
+            assert(result.settings.previewScope == 'source', 'Stara kombinacja presetu ma wrócić do źródła')
+            assertSourceDestination(result.settings)
+            assert(result.skipped == 1 and result.renderCalls == 0 and result.waited == 0)
+            assert(#result.jobs == 1 and result.jobs[1].mode == 'source_folder')
+        end
+    end
+end)
+
+test('stary preset kopii do podfolderu źródła zachowuje lokalizację', function()
+    local row = exportRow('A.CR3', 3)
+    row.photo[4] = 0
+    local copy = source .. '\\Kopie'
+    row.path = copy .. '\\A.CR3'
+    local result = simulate {
+        exportRenditions = { row }, scope = 'folder', destinationType = 'sourceFolder',
+        useSubfolder = true, destinationSuffix = 'Kopie',
+        files = { row.photo[1] }, catalogPhotos = { row.photo },
+        existingOutputDirectories = { copy },
+        responses = { folder_export = 'OK\nLR_JOB_DONE\nWebP: 1.\n' .. copy .. '\\.previews-local\n\n' },
+    }
+    assert(result.settings.previewScope == 'folder_copy' and result.settings.LR_export_useSubfolder)
+    assert(result.settings.LR_export_destinationPathSuffix == 'Kopie')
+    assert(result.renderCalls == 1 and #result.jobs == 1 and result.jobs[1].mode == 'folder_export',
+        viewText(result.summary))
+    assert(decodeTestJob(result.jobs[1].body).destination == copy)
 end)
 
 test('tryb podglądów u źródła omija renderowanie i wysyła oryginały oraz aktualne metadane do workera', function()
@@ -1563,6 +1879,7 @@ test('tryb podglądów u źródła omija renderowanie i wysyła oryginały oraz 
     contains(body, '"quality":73')
     contains(body, '"preview_directory":".previews-local-proba"')
     contains(body, '"full_snapshot":true')
+    contains(body, '"ai_source":"catalog_import"')
     contains(body, '"name":"B.CR3","rating":0,"selected":false,"flag":-1,"ai":true')
     contains(body, '"name":"C.CR3","rating":null,"selected":false,"flag":null,"ai":false')
     contains(body, '"name":"A.CR3","rating":5,"selected":true,"flag":1,"ai":true')
@@ -1574,11 +1891,13 @@ test('tryb podglądów u źródła omija renderowanie i wysyła oryginały oraz 
     args.ai, args.previewDirectory = 'flags', ''
     local renewed = simulate(args)
     contains(renewed.jobs[1].body, '"preview_directory":".previews-local"')
+    contains(renewed.jobs[1].body, '"ai_source":"flags"')
     contains(renewed.jobs[1].body, '"name":"A.CR3","rating":2,"selected":true,"flag":0,"ai":false')
     contains(renewed.jobs[1].body, '"name":"C.CR3","rating":null,"selected":false,"flag":null,"ai":false')
     args.ai = 'keep'
     row.photo[4] = nil
     local withoutAI = simulate(args)
+    contains(withoutAI.jobs[1].body, '"ai_source":"preserved"')
     contains(withoutAI.jobs[1].body, '"name":"A.CR3","rating":2,"selected":true,"flag":null,"ai":null')
     args.ai = 'flags'
     rejected(simulate(args), 'LR_EXPORT_FLAGS_UNKNOWN')
@@ -1644,40 +1963,119 @@ test('tryb źródłowy po błędzie kieruje do nowego eksportu i sprawdza folder
     contains(dialog.settings.pgPath, destination .. '\\.previews-local')
 end)
 
-test('ponowne otwarcie eksportu zachowuje preset i lokalizację kopii również po trybie źródłowym', function()
+test('ponowne otwarcie eksportu zachowuje ustawienia źródła, a przełączenie na kopie dopuszcza wybór celu', function()
     local dialog = simulate { exportRenditions = {}, dialogOnly = true, lang = 'en', stopOnReject = true,
         scope = 'source', previewDirectory = '.previews-local-proof', destinationType = 'chooseLater',
         quality = 74 }
     local s, provider = dialog.settings, dialog.provider
     local scope = find(dialog.sections[1], function(v) return v.kind == 'popup_menu' and v.value == 'previewScope' end)
     assert(scope.items[1].title == 'At source, no copies')
-    assert(scope.items[2].title == 'Entire folder + copies' and scope.items[3].title == 'Selected + copies')
+    assert(scope.items[2].title == 'Entire folder + copies' and scope.items[2].value == 'folder_copy')
+    assert(scope.items[3].title == 'Selected + copies')
     local ai = find(dialog.sections[1], function(v) return v.kind == 'popup_menu' and v.value == 'pgAI' end)
     assert(find(ai.items, function(item) return item.value == 'auto' end))
     assert(find(ai.items, function(item) return item.value == 'keep' end))
-    contains(s.pgHint, 'Existing sets keep their quality')
-    assert(s.LR_export_destinationType == 'specificFolder' and s.LR_export_destinationPathPrefix == temp)
+    contains(s.pgHint, 'Rating changes update the JSON only.')
+    local polish = simulate { exportRenditions = {}, dialogOnly = true, useDefaultScope = true, lang = 'pl' }
+    contains(polish.settings.pgHint, 'Zmiana ocen odświeża tylko JSON.')
+    assertSourceDestination(s)
     provider.endDialog(s, 'ok')
-    assert(s.LR_export_destinationType == 'chooseLater' and s.LR_export_destinationPathPrefix == destination)
+    assertSourceDestination(s)
     provider.startDialog(s)
     assert(s.previewScope == 'source' and s.previewDirectory == '.previews-local-proof' and s.previewQuality == 74)
     assert(s.stopOnReject and s.pgAI == 'auto')
-    assert(s.LR_export_destinationType == 'specificFolder' and s.LR_export_destinationPathPrefix == temp)
-    s.previewScope = 'folder'
+    assertSourceDestination(s)
+    s.previewScope = 'folder_copy'
     dialog.observers.previewScope()
     provider.updateExportSettings(s)
-    assert(s.LR_export_destinationType == 'chooseLater' and s.LR_export_destinationPathPrefix == destination)
+    assert(s.LR_export_destinationType == 'chooseLater')
     assert(s.pgCopies and s.stopOnReject)
     provider.endDialog(s, 'cancel')
     assert(not next(dialog.observers))
 
     local loaded = simulate { exportRenditions = {}, dialogOnly = true, scope = 'source',
         previewDirectory = '.previews-local-proof', destinationPrefix = temp }
-    loaded.settings.previewScope = 'folder'
+    loaded.settings.previewScope = 'folder_copy'
     loaded.observers.previewScope()
     assert(loaded.settings.LR_export_destinationType == 'chooseLater')
     assert(loaded.settings.LR_export_destinationPathPrefix ~= temp)
     loaded.provider.endDialog(loaded.settings, 'cancel')
+end)
+
+local function applyDialogSetting(dialog, key, value)
+    dialog.settings[key] = value
+    dialog.observers[key]()
+end
+
+test('późne ustawienia lokalizacji z poprzedniego eksportu nie przywracają pytania ani Temp', function()
+    local dialog = simulate { exportRenditions = {}, dialogOnly = true, useDefaultScope = true }
+    for _, setting in ipairs {
+        { 'LR_export_destinationType', 'chooseLater' },
+        { 'LR_export_destinationPathPrefix', temp },
+        { 'LR_export_useSubfolder', true },
+        { 'LR_export_destinationPathSuffix', 'Stary folder' },
+        { 'LR_export_destinationType', 'specificFolder' },
+    } do
+        applyDialogSetting(dialog, setting[1], setting[2])
+        assertSourceDestination(dialog.settings)
+    end
+    dialog.provider.endDialog(dialog.settings, 'ok')
+    assertSourceDestination(dialog.settings)
+end)
+
+test('późno wczytany stary preset bez osobnego celu wraca do źródła niezależnie od kolejności ustawień', function()
+    for _, mode in ipairs { 'chooseLater', 'sourceFolder' } do
+        for _, scopeFirst in ipairs { false, true } do
+            local dialog = simulate { exportRenditions = {}, dialogOnly = true, useDefaultScope = true }
+            if scopeFirst then applyDialogSetting(dialog, 'previewScope', 'folder') end
+            applyDialogSetting(dialog, 'LR_export_destinationType', mode)
+            if not scopeFirst then applyDialogSetting(dialog, 'previewScope', 'folder') end
+            for _, action in ipairs(dialog.tasks) do action() end
+            assert(dialog.settings.previewScope == 'source', 'Późno wczytany stary preset ma wrócić do źródła')
+            assertSourceDestination(dialog.settings)
+        end
+    end
+end)
+
+test('stary prywatny preset całego folderu z konkretnym celem pozostaje trybem kopii', function()
+    for _, scopeFirst in ipairs { false, true } do
+        local dialog = simulate { exportRenditions = {}, dialogOnly = true, scope = 'source' }
+        local custom = 'D:\\Docelowe kopie'
+        if scopeFirst then applyDialogSetting(dialog, 'previewScope', 'folder') end
+        applyDialogSetting(dialog, 'LR_export_destinationType', 'specificFolder')
+        applyDialogSetting(dialog, 'LR_export_destinationPathPrefix', custom)
+        if not scopeFirst then applyDialogSetting(dialog, 'previewScope', 'folder') end
+        for _, action in ipairs(dialog.tasks) do action() end
+        assert(dialog.settings.previewScope == 'folder_copy', 'Konkretna lokalizacja zachowuje tryb kopii')
+        assert(dialog.settings.LR_export_destinationType == 'specificFolder')
+        assert(dialog.settings.LR_export_destinationPathPrefix == custom)
+    end
+end)
+
+test('późne wczytanie własnego presetu kopii zachowuje jego cel po przełączeniu trybu', function()
+    local dialog = simulate {
+        exportRenditions = {}, dialogOnly = true, useDefaultScope = true, destinationType = 'chooseLater',
+    }
+    local s = dialog.settings
+    local custom = 'D:\\Moje eksporty'
+    applyDialogSetting(dialog, 'LR_export_destinationPathPrefix', custom)
+    applyDialogSetting(dialog, 'LR_export_destinationPathSuffix', 'Gotowe')
+    applyDialogSetting(dialog, 'LR_export_useSubfolder', true)
+    applyDialogSetting(dialog, 'LR_export_destinationType', 'specificFolder')
+    assertSourceDestination(s)
+    applyDialogSetting(dialog, 'previewScope', 'selected')
+    dialog.provider.updateExportSettings(s)
+    assert(s.LR_export_destinationType == 'specificFolder' and s.LR_export_destinationPathPrefix == custom)
+    assert(s.LR_export_useSubfolder and s.LR_export_destinationPathSuffix == 'Gotowe')
+
+    local manual = 'E:\\Inny cel'
+    applyDialogSetting(dialog, 'LR_export_destinationPathPrefix', manual)
+    applyDialogSetting(dialog, 'previewScope', 'source')
+    assertSourceDestination(s)
+    applyDialogSetting(dialog, 'previewScope', 'folder_copy')
+    dialog.provider.endDialog(s, 'ok')
+    assert(s.LR_export_destinationType == 'specificFolder' and s.LR_export_destinationPathPrefix == manual)
+    assert(s.LR_export_useSubfolder and s.LR_export_destinationPathSuffix == 'Gotowe')
 end)
 
 test('obcy folder podglądów u źródła wskazuje alternatywną nazwę', function()
@@ -1741,7 +2139,7 @@ test('worker eksportu otrzymuje dokładnie 707 ukończonych zdjęć spośród 99
     local result = simulate { exportRenditions = rows, files = files, lang = 'en' }
     assert(result.waited == 707 and result.metadataRows == 707 and result.batchCalls == 1)
     assert(result.listed == 0 and result.targetCalls == 0 and result.folderCalls == 0)
-    assert(#result.jobs == 1 and #result.dialogs == 1 and result.exportCancelable == false)
+    assert(#result.jobs == 1 and #result.dialogs == 1 and result.exportCancelable == true)
     local body = result.jobs[1].body
     local _, submitted = body:gsub('"selected":true', '')
     assert(submitted == 707 and not body:find('Kadr-0708', 1, true))
@@ -1914,6 +2312,21 @@ test('nieprawidłowa ocena oraz folder tymczasowy blokują tryb pełnego eksport
     rejected(simulate { exportRenditions = { exportRow('A.CR3', 6) } }, 'LR_EXPORT_METADATA_UNAVAILABLE')
     rejected(simulate { exportRenditions = { exportRow('A.CR3') }, destinationType = 'tempFolder' },
         'LR_EXPORT_INVALID_DESTINATION')
+end)
+
+test('tryby kopii blokują Temp jako cel ustawiony lub wybrany później przed renderowaniem', function()
+    for _, scope in ipairs { 'selected', 'folder_copy' } do
+        local row = exportRow('A.CR3')
+        local configured = simulate { exportRenditions = { row }, scope = scope, liveDestinationPrefix = temp }
+        rejected(configured, 'LR_EXPORT_INVALID_DESTINATION')
+        assert(configured.settings.previewScope == scope and configured.settings.LR_cantExportBecause)
+        assert(configured.renderCalls == 0 and configured.waited == 0)
+
+        row.path = temp .. '\\Podfolder\\A.CR3'
+        local chosen = simulate { exportRenditions = { row }, scope = scope, destinationType = 'chooseLater' }
+        rejected(chosen, 'LR_EXPORT_INVALID_DESTINATION')
+        assert(chosen.renderCalls == 0 and chosen.waited == 0)
+    end
 end)
 
 test('po zapisaniu RAW ponowienie dotyczy tylko WebP, ma nowe ID i czytelny opis', function()

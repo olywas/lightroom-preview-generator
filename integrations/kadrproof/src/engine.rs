@@ -127,9 +127,17 @@ struct Diagnostic {
     #[serde(skip_serializing)]
     source: Option<Box<str>>,
     os_code: Option<i32>,
-    kind: Option<Box<str>>,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    io_details: Option<Box<IoDetails>>,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     codec_cause: Option<Box<CodecCause>>,
+}
+
+#[derive(Debug, Serialize)]
+struct IoDetails {
+    kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operation: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -148,14 +156,22 @@ impl Diagnostic {
             message,
             source: None,
             os_code: None,
-            kind: None,
+            io_details: None,
             codec_cause: None,
         }
     }
 
     fn io(mut self, cause: &io::Error) -> Self {
+        let (operation, cause) = if let Some((step, inner)) = storage::write_failure(cause) {
+            (Some(step), inner)
+        } else {
+            (None, cause)
+        };
         self.os_code = cause.raw_os_error();
-        self.kind = Some(format!("{:?}", cause.kind()).into_boxed_str());
+        self.io_details = Some(Box::new(IoDetails {
+            kind: format!("{:?}", cause.kind()),
+            operation,
+        }));
         self
     }
 
@@ -468,10 +484,27 @@ fn run_batch(
 
 type BatchResult = (BTreeMap<String, Preview>, Vec<Diagnostic>);
 
-#[derive(Clone, Copy)]
 enum PreviewCache<'a> {
     Checkpoints,
     Manifest(Option<&'a Manifest>),
+    TrackedManifest(&'a Manifest, &'a mut Vec<storage::PublishedFile>),
+}
+
+#[derive(Default)]
+struct WriteStreak(u8);
+
+impl WriteStreak {
+    // A broken destination must not keep the decoder busy for the whole shoot.
+    // Source errors remain per-photo, and stopping is not a user cancellation.
+    fn stop(&mut self, failure: Option<&Diagnostic>) -> bool {
+        if let Some(failure) = failure.filter(|f| f.code == "KADR_OUTPUT_WRITE") {
+            self.0 = self.0.saturating_add(1);
+            self.0 >= 3 || matches!(failure.os_code, Some(5 | 112))
+        } else {
+            self.0 = 0;
+            false
+        }
+    }
 }
 
 fn collect_previews(
@@ -484,11 +517,13 @@ fn collect_previews(
     emit: &mut impl FnMut(Progress),
 ) -> Result<BatchResult, String> {
     let quality = summary.quality;
-    let active = match cache {
-        PreviewCache::Manifest(manifest) => manifest,
-        PreviewCache::Checkpoints => None,
+    let checkpointed = matches!(cache, PreviewCache::Checkpoints);
+    let (active, mut published) = match cache {
+        PreviewCache::Manifest(manifest) => (manifest, None),
+        PreviewCache::TrackedManifest(manifest, files) => (Some(manifest), Some(files)),
+        PreviewCache::Checkpoints => (None, None),
     };
-    let checkpoint_root = matches!(cache, PreviewCache::Checkpoints)
+    let checkpoint_root = checkpointed
         .then(|| Directory::make(&images.path.join(".state")))
         .transpose()
         .map_err(|error| output_problem(&error).display())?;
@@ -507,6 +542,7 @@ fn collect_previews(
 
     let mut failures = Vec::new();
     let mut files = BTreeMap::new();
+    let mut streak = WriteStreak::default();
     ordered_workers(
         sources.len(),
         worker_limit(),
@@ -527,12 +563,14 @@ fn collect_previews(
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            match prepared.and_then(|prepared| {
+            let stop = match prepared.and_then(|prepared| {
                 let pending = matches!(prepared.payload, Payload::Pending { .. });
+                let finish =
+                    || prepared.finish(images, state.as_ref(), published.as_deref_mut(), metrics);
                 if let Some(metrics) = metrics.filter(|_| pending) {
-                    metrics.measure("write_webp", || prepared.finish(images, state.as_ref()))
+                    metrics.measure("write_webp", finish)
                 } else {
-                    prepared.finish(images, state.as_ref())
+                    finish()
                 }
             }) {
                 Ok((preview, created)) => {
@@ -542,8 +580,10 @@ fn collect_previews(
                     } else {
                         summary.skipped += 1;
                     }
+                    streak.stop(None)
                 }
                 Err(mut failure) => {
+                    let stop = streak.stop(Some(&failure));
                     if let Some(metrics) = metrics {
                         metrics.failure(&failure);
                     }
@@ -551,9 +591,11 @@ fn collect_previews(
                     summary.failed_files.push(printable.clone());
                     summary.failed += 1;
                     failures.push(failure);
+                    stop
                 }
-            }
+            };
             emit(summary.progress(Some(printable)));
+            stop
         },
     )
     .map_err(|error| error.display())?;
@@ -604,7 +646,7 @@ fn ordered_workers<T: Send>(
     width: usize,
     cancel: &AtomicBool,
     prepare: impl Fn(usize) -> T + Sync,
-    mut collect: impl FnMut(usize, T),
+    mut collect: impl FnMut(usize, T) -> bool,
 ) -> Result<(), Diagnostic> {
     let interrupted = || {
         Diagnostic::new(
@@ -653,16 +695,19 @@ fn ordered_workers<T: Send>(
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            collect(
+            if collect(
                 job,
                 result
                     .map_err(|_| interrupted())?
                     .map_err(|_| interrupted())?,
-            );
+            ) {
+                break;
+            }
             let next_job = job + width;
             if next_job < jobs
                 && !cancel.load(Ordering::Relaxed)
                 && send_job.send(next_job).is_err()
+                && !cancel.load(Ordering::Relaxed)
             {
                 return Err(interrupted());
             }
@@ -942,12 +987,14 @@ impl Prepared {
         self,
         profile: &Directory,
         state: Option<&Directory>,
+        published: Option<&mut Vec<storage::PublishedFile>>,
+        metrics: Option<&Metrics>,
     ) -> Result<(Preview, bool), Diagnostic> {
         ensure_unchanged(&self.guard, &self.stamp)?;
         match self.payload {
             Payload::Current(preview) => Ok((preview, false)),
             Payload::Pending { key, bytes } => {
-                store_preview(profile, state, &key, self.stamp, &bytes)
+                store_preview(profile, state, &key, self.stamp, &bytes, published, metrics)
                     .map(|preview| (preview, true))
                     .map_err(|error| output_problem(&error))
             }
@@ -1116,6 +1163,8 @@ fn store_preview(
     key: &str,
     stamp: SourceStamp,
     data: &[u8],
+    mut published: Option<&mut Vec<storage::PublishedFile>>,
+    metrics: Option<&Metrics>,
 ) -> io::Result<Preview> {
     let sha256 = digest(data);
     let size = data.len() as u64;
@@ -1142,8 +1191,21 @@ fn store_preview(
             }
         }
         if !matches!(read_verified(&destination, size, &sha256), Ok(Some(_))) {
-            match storage::publish(profile, OsStr::new(&preview.preview), data) {
+            let name = OsStr::new(&preview.preview);
+            let saved = if let Some(files) = published.as_deref_mut() {
+                storage::publish_recorded(profile, name, data, metrics).map(|file| files.push(file))
+            } else {
+                storage::publish_measured(profile, name, data, false, metrics)
+            };
+            match saved {
                 Ok(()) => {}
+                Err(error)
+                    if storage::write_failure(&error).is_some_and(|(_, inner)| {
+                        matches!(inner.raw_os_error(), Some(5 | 32 | 33 | 112))
+                    }) =>
+                {
+                    return Err(error);
+                }
                 Err(error) if collision(&error) || destination.symlink_metadata().is_ok() => {
                     continue;
                 }
@@ -1376,7 +1438,9 @@ fn source_unavailable(error: &io::Error) -> Diagnostic {
 }
 
 fn output_problem(error: &io::Error) -> Diagnostic {
-    let (code, message) = if error.kind() == io::ErrorKind::Other && error.raw_os_error().is_none()
+    let (code, message) = if error.kind() == io::ErrorKind::Other
+        && error.raw_os_error().is_none()
+        && storage::write_failure(error).is_none()
     {
         (
             "KADR_OUTPUT_UNSAFE",
@@ -1400,6 +1464,6 @@ mod tests;
 mod lightroom_engine;
 #[allow(unused_imports)]
 pub use lightroom_engine::{
-    Annotation, LightroomRequest, SourceFolderRequest, folder_export, lightroom_observed,
-    source_folder_export,
+    AiSource, Annotation, FolderExportRequest, LightroomRequest, SourceFolderRequest,
+    folder_export, lightroom_observed, source_folder_export,
 };

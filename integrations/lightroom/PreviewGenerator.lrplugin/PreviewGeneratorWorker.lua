@@ -35,7 +35,8 @@ local function jobJson(lang, mode, selection, destination)
     end
     local output = mode == 'source_folder' and ',"full_snapshot":true,"preview_directory":' .. jsonString(selection.previewDirectory)
         or ',"destination":' .. (destination and jsonString(destination) or 'null')
-    return head .. ',"folder":' .. jsonString(selection.folder) .. output
+    local aiSource = selection.aiSource and ',"ai_source":' .. jsonString(selection.aiSource) or ''
+    return head .. ',"folder":' .. jsonString(selection.folder) .. output .. aiSource
         .. ',"quality":' .. tostring(selection.quality or 80) .. ',"photos":[' .. table.concat(records, ',') .. ']}\n'
 end
 
@@ -65,13 +66,15 @@ local function ioFailed(ok, result, detail, number)
 end
 
 local function discardJob(path, body, allowPartial)
-    LrTasks.pcall(function()
-        if LrFileUtils.exists(path) ~= 'file' then return end
+    local ok, removed = LrTasks.pcall(function()
+        if LrFileUtils.exists(path) ~= 'file' then return true end
         local bytes = LrFileUtils.readFile(path)
         if type(bytes) == 'string' and (bytes == body or (allowPartial and bytes == body:sub(1, #bytes))) then
             LrFileUtils.delete(path)
+            return LrFileUtils.exists(path) ~= 'file'
         end
     end)
+    return ok and removed
 end
 
 local function writeJob(path, body)
@@ -151,6 +154,10 @@ end
 local function readResult(path, mode, id)
     local body = readAndRemove(path)
     if not body then return nil, 'LR_WORKER_RESULT_UNREADABLE' end
+    -- Five terminated lines distinguish a complete reply from a process cut short.
+    if #body > 16384 or body:sub(-1) ~= '\n' then return nil, 'LR_WORKER_RESULT_INVALID' end
+    local _, lines = body:gsub('\n', '')
+    if lines ~= 5 then return nil, 'LR_WORKER_RESULT_INVALID' end
     local result = parseResult(body, mode, id)
     if not result then return nil, 'LR_WORKER_RESULT_INVALID' end
     return result
@@ -158,8 +165,10 @@ end
 
 -- cmd.exe receives only a validated executable, the SDK temp directory and ASCII tokens.
 -- The two SETs are scoped to this child shell. No change to Windows or Lightroom.
-local function safeUpdateTemp(path)
-    return not path:find('[%z\1-\31\127"%%!&|<>%^]') and #path <= 1800
+local function commandInTemp(path, command)
+    if #path > 1800 or path:find('[%z\1-\31\127"%%!&|<>%^]') then return nil end
+    local scoped = 'set "TMP=' .. path .. '"&&set "TEMP=' .. path .. '"&&' .. command
+    if #scoped <= 8000 then return scoped end
 end
 
 local function awaitUpdate(path, mode, id, exitCode)
@@ -202,11 +211,10 @@ local function runUpdate(exe, temp, resultPath, id, lang, mode, release)
     if mode == 'install' and not validRelease(release) then return nil, 'LR_WORKER_RESULT_INVALID' end
     if LrFileUtils.exists(resultPath) then return nil, 'LR_WORKER_TEMP_COLLISION' end
 
-    if not safeUpdateTemp(temp) then return nil, 'LR_UPDATE_TEMP_UNSAFE' end
     local args = ' --' .. mode .. ' ' .. id .. ' ' .. lang .. ' ' .. pluginVersion
     if mode == 'install' then args = args .. ' ' .. release end
-    local command = 'set "TMP=' .. temp .. '"&&set "TEMP=' .. temp .. '"&&"' .. exe .. '"' .. args
-    if #command > 8000 then return nil, 'LR_UPDATE_TEMP_UNSAFE' end
+    local command = commandInTemp(temp, '"' .. exe .. '"' .. args)
+    if not command then return nil, 'LR_UPDATE_TEMP_UNSAFE' end
     local executed, exitCode = LrTasks.pcall(LrTasks.execute, command)
     if not executed or type(exitCode) ~= 'number' or exitCode == 9009 then
         return nil, 'LR_WORKER_CLI_START_FAILED'
@@ -215,6 +223,36 @@ local function runUpdate(exe, temp, resultPath, id, lang, mode, release)
     if exitCode == 2 then return nil, 'LR_WORKER_CLI_TRANSPORT_FAILED' end
     if exitCode ~= 0 and exitCode ~= 1 then return nil, 'LR_WORKER_CLI_EXIT_FAILED' end
     return awaitUpdate(resultPath, mode, id, exitCode)
+end
+
+local function validDiagnosticReport(path, id)
+    if not LrPathUtils.isAbsolute(path) then return false end
+    local normalized = path:gsub('/', '\\')
+    local tail = normalized:match('^%a:\\(.+)$')
+    if not tail or tail:find('[:*?<>|"]') then return false end
+    for component in tail:gmatch('[^\\]+') do
+        if component:match('[. ]$') then return false end
+    end
+    local suffix = '\\previewgenerator\\reports\\diagnostics-' .. id:lower() .. '.json'
+    return normalized:lower():sub(-#suffix) == suffix and LrFileUtils.exists(path) == 'file'
+end
+
+local function runDiagnostics(exe, temp, resultPath, id)
+    if LrFileUtils.exists(resultPath) then return nil, 'LR_WORKER_TEMP_COLLISION' end
+    local command = commandInTemp(temp, 'call "' .. exe .. '" --diagnostics ' .. id)
+    if not command then return nil, 'LR_DIAGNOSTICS_REPORT_TEMP_UNSAFE' end
+    local executed, exitCode = LrTasks.pcall(LrTasks.execute, command)
+    if not executed or (exitCode ~= 0 and exitCode ~= 1) then return nil, 'LR_DIAGNOSTICS_REPORT_START_FAILED' end
+    if LrFileUtils.exists(resultPath) ~= 'file' then return nil, 'LR_WORKER_RESULT_MISSING' end
+    local result, code = readResult(resultPath, 'diagnostics', id)
+    if not result then return nil, code end
+    if result.folder ~= '' then return nil, 'LR_WORKER_RESULT_INVALID' end
+    if exitCode == 1 and result.status == 'ERROR' and result.report == '' then return result end
+    if exitCode ~= 0 or result.status ~= 'OK' or result.code ~= 'LR_DIAGNOSTICS_REPORT_READY'
+        or not validDiagnosticReport(result.report, id) then
+        return nil, 'LR_WORKER_RESULT_INVALID'
+    end
+    return result
 end
 
 local function failedNames(path)
@@ -230,30 +268,108 @@ local function failedNames(path)
     if #names > 0 then return table.concat(names, '\n') end
 end
 
-local function watchProgress(path, update)
-    local watching = true
-    LrTasks.pcall(LrTasks.startAsyncTask, function()
-        local lastDone, lastTotal = -1, 0
-        while watching do
-            local ok, sample = LrTasks.pcall(function()
-                if LrFileUtils.exists(path) == 'file' then return LrFileUtils.readFile(path) end
-            end)
-            if watching and ok and type(sample) == 'string' and #sample <= 33 then
-                local done, total = sample:match('^([0-9]+)/([0-9]+)\n?$')
-                done, total = tonumber(done), tonumber(total)
-                if done and total and total > 0 and total <= 9007199254740991 and done <= total
-                    and done >= lastDone and (done ~= lastDone or total ~= lastTotal) then
-                    lastDone, lastTotal = done, total
-                    LrTasks.pcall(update, done, total)
-                end
-            end
-            if watching then LrTasks.sleep(0.35) end
-        end
-    end, 'Preview Generator progress')
-    return function() watching = false end
+local function progressSample(path)
+    if LrFileUtils.exists(path) ~= 'file' then return end
+    local sample = LrFileUtils.readFile(path)
+    -- The worker rewrites this file in place, so an incomplete read is normal.
+    if type(sample) ~= 'string' or #sample > 33 then return end
+    local done, total = sample:match('^([0-9]+)/([0-9]+)\n?$')
+    done, total = tonumber(done), tonumber(total)
+    if done and total and total > 0 and total <= 9007199254740991 and done <= total then
+        return done, total
+    end
 end
 
-local function run(id, lang, mode, selection, destination, release, updateProgress)
+local function runConversion(execute, progressPath, cancelPath, id, hooks, startedAt)
+    local problems = {}
+    local lastDone, lastTotal
+    local now = LrDate.currentTime()
+    local lastAdvance, nextHeartbeat = now, now + 30
+    local function report(code, once)
+        if once and problems[code] then return end
+        if once then problems[code] = true end
+        Diagnostics.log(id, 'progress', code, (now - startedAt) * 1000,
+            { processed = lastDone, total = lastTotal, idleMs = (now - lastAdvance) * 1000 })
+    end
+    local finished, executed, exitCode
+    local launched, task = LrTasks.pcall(LrTasks.startAsyncTask, function()
+        executed, exitCode = LrTasks.pcall(execute)
+        finished = true
+    end, 'Preview Generator worker')
+    if not launched or task == false then
+        report('LR_WORKER_PROCESS_SCHEDULE_FAILED')
+        return false
+    end
+
+    -- This task owns the Lightroom scope. The child task only waits for Windows.
+    local marker = 'cancel'
+    local signaled, cancelAt, nextCancelAttempt, cancelDelayed, stalled
+    local function display(callback, ...)
+        if not LrTasks.pcall(callback, ...) then report('LR_WORKER_PROGRESS_DISPLAY_FAILED', true) end
+    end
+    while not finished do
+        now = LrDate.currentTime()
+        if not cancelAt then
+            local read, canceled = LrTasks.pcall(hooks.isCanceled)
+            if not read then report('LR_WORKER_CANCEL_CHECK_FAILED', true) end
+            if read and canceled and not finished then
+                cancelAt = now
+                report('LR_WORKER_CANCEL_REQUESTED')
+            end
+        end
+        if not finished and cancelAt then
+            if not signaled and (not nextCancelAttempt or now >= nextCancelAttempt) then
+                local ok, saved = LrTasks.pcall(writeJob, cancelPath, marker)
+                signaled = ok and saved
+                if signaled then
+                    report('LR_WORKER_CANCEL_SIGNAL_SENT')
+                    display(cancelDelayed and hooks.cancelWaiting or hooks.cancellation, true)
+                else
+                    if not nextCancelAttempt then display(hooks.cancellation, false) end
+                    nextCancelAttempt = now + 1
+                    report('LR_WORKER_CANCEL_SIGNAL_FAILED', true)
+                end
+            end
+            if not finished and not cancelDelayed and now - cancelAt >= 10 then
+                cancelDelayed = true
+                report('LR_CANCEL_PENDING')
+                display(hooks.cancelWaiting, signaled == true)
+            end
+        end
+        if not cancelAt and not finished then
+            local read, done, total = LrTasks.pcall(progressSample, progressPath)
+            if not read then report('LR_WORKER_PROGRESS_READ_FAILED', true) end
+            if not finished and read and done and (not lastDone or done > lastDone)
+                and (not lastTotal or total == lastTotal) then
+                lastDone, lastTotal = done, total
+                if stalled then report('LR_WORKER_PROGRESS_RESUMED') end
+                lastAdvance, stalled = now, false
+                display(hooks.update, done, total)
+            elseif not finished and not stalled and now - lastAdvance >= 60 then
+                stalled = true
+                report('LR_WORKER_NO_PROGRESS')
+                display(hooks.waiting)
+            end
+        end
+        if not finished then
+            if now >= nextHeartbeat then
+                report('LR_WORKER_HEARTBEAT')
+                nextHeartbeat = now + 30
+            end
+            LrTasks.sleep(0.1)
+        end
+    end
+    if signaled and not discardJob(cancelPath, marker) then
+        now = LrDate.currentTime()
+        report('LR_WORKER_CANCEL_CLEANUP_FAILED')
+    end
+    return executed, exitCode
+end
+
+local function run(id, lang, mode, selection, destination, release, hooks, startedAt)
+    local function report(code, counts)
+        Diagnostics.log(id, 'worker', code, (LrDate.currentTime() - startedAt) * 1000, counts)
+    end
     if not validId(id) then return nil, 'LR_WORKER_INVALID_ID' end
     if not WIN_ENV then return nil, 'LR_WORKER_WINDOWS_REQUIRED' end
     local exe = LrPathUtils.child(LrPathUtils.child(_PLUGIN.path, 'bin'), 'PreviewGeneratorWorker.exe')
@@ -267,7 +383,10 @@ local function run(id, lang, mode, selection, destination, release, updateProgre
     local base = LrPathUtils.child(temp, 'preview-' .. id)
     if mode == 'check' or mode == 'install' then
         return runUpdate(exe, temp, base .. '.result', id, lang, mode, release)
+    elseif mode == 'diagnostics' then
+        return runDiagnostics(exe, temp, base .. '.result', id)
     end
+    report('LR_WORKER_TEMP_READY')
     if selection and Catalog.pathKey(temp) == Catalog.pathKey(selection.folder) then
         return nil, 'LR_WORKER_TEMP_IS_SOURCE'
     end
@@ -276,46 +395,75 @@ local function run(id, lang, mode, selection, destination, release, updateProgre
     end
 
     local path, resultPath, progressPath = base .. '.json', base .. '.result', base .. '.progress'
-    local failedPath = base .. '.failed'
+    local failedPath, cancelPath = base .. '.failed', base .. '.cancel'
     if LrFileUtils.exists(path) or LrFileUtils.exists(resultPath)
-        or LrFileUtils.exists(progressPath) or LrFileUtils.exists(failedPath) then
+        or LrFileUtils.exists(progressPath) or LrFileUtils.exists(failedPath) or LrFileUtils.exists(cancelPath) then
         return nil, 'LR_WORKER_TEMP_COLLISION'
     end
+    if hooks then
+        local read, canceled = LrTasks.pcall(hooks.isCanceled)
+        if not read then return nil, 'LR_WORKER_CANCEL_CHECK_FAILED' end
+        if canceled then return nil, 'LR_JOB_CANCELLED' end
+    end
+    report('LR_WORKER_JOB_WRITE_STARTED')
     local job = jobJson(lang, mode, selection, destination)
     local saved, saveError = writeJob(path, job)
     if not saved then return nil, saveError end
+    report('LR_WORKER_JOB_READY')
 
-    local stopWatching = updateProgress and watchProgress(progressPath, updateProgress)
-    -- Lightroom's Windows shell needs a second pair of quotes around the full command line.
-    local executed, exitCode = LrTasks.pcall(LrTasks.execute, '""' .. exe .. '" --job ' .. id .. '"')
-    if stopWatching then stopWatching() end
+    -- CALL waits for the GUI executable and preserves its exit status in cmd.exe.
+    local workerCommand = 'call "' .. exe .. '" --job ' .. id
+    local command = commandInTemp(temp, workerCommand)
+    if not command then report('LR_WORKER_TEMP_INHERITED') end
+    local function execute()
+        report('LR_WORKER_PROCESS_CALL_STARTED')
+        return LrTasks.execute(command or workerCommand)
+    end
+    local executed, exitCode
+    if hooks then
+        executed, exitCode = runConversion(execute, progressPath, cancelPath, id, hooks, startedAt)
+    else
+        executed, exitCode = LrTasks.pcall(execute)
+    end
+    if executed and type(exitCode) == 'number' then
+        report('LR_WORKER_PROCESS_EXITED', { exitCode = exitCode })
+    else
+        report('LR_WORKER_PROCESS_CALL_FAILED')
+    end
     -- Exit 2 can indicate a collision reserving the result file.
     if not executed or type(exitCode) ~= 'number' or exitCode == 9009 or exitCode == 2 then
         discardJob(path, job)
         return nil, 'LR_WORKER_PROCESS_FAILED'
     end
-    if LrFileUtils.exists(resultPath) ~= 'file' then
-        if exitCode ~= 0 then
-            discardJob(path, job)
-            return nil, 'LR_WORKER_PROCESS_FAILED'
-        end
+    local checked, resultType = LrTasks.pcall(LrFileUtils.exists, resultPath)
+    if not checked then return nil, 'LR_WORKER_RESULT_UNREADABLE' end
+    if resultType ~= 'file' then
+        discardJob(path, job)
+        if exitCode ~= 0 then return nil, 'LR_WORKER_PROCESS_FAILED' end
         return nil, 'LR_WORKER_RESULT_MISSING'
     end
     local result, code = readResult(resultPath, mode, id)
     if not result then return nil, code end
+    report('LR_WORKER_RESULT_READ')
     if exitCode ~= 0 and result.status ~= 'ERROR' then return nil, 'LR_WORKER_PROCESS_FAILED' end
     if result.status == 'ERROR' and result.code == 'LR_JOB_INCOMPLETE' then
         result.failedNames = failedNames(failedPath)
     end
     return result
 end
+function Worker.wasCanceled(result, code)
+    return code == 'LR_JOB_CANCELLED'
+        or (result and result.status == 'ERROR' and result.code == 'LR_JOB_CANCELLED')
+end
 
-function Worker.run(id, lang, mode, selection, destination, release, updateProgress)
+function Worker.run(id, lang, mode, selection, destination, release, hooks)
     local start = LrDate.currentTime()
-    local stage = (mode == 'install' or mode == 'check') and 'updates' or 'worker'
+    local stage = (mode == 'install' or mode == 'check') and 'updates'
+        or (mode == 'diagnostics' and 'diagnostics' or 'worker')
     local counts = selection and { total = #selection.photos, quality = selection.quality or 80 }
-    Diagnostics.log(id, stage, 'LR_WORKER_STARTED', 0, counts)
-    local ok, result, code = LrTasks.pcall(run, id, lang, mode, selection, destination, release, updateProgress)
+    -- Take the snapshot before logging the act of creating it.
+    if mode ~= 'diagnostics' then Diagnostics.log(id, stage, 'LR_WORKER_STARTED', 0, counts) end
+    local ok, result, code = LrTasks.pcall(run, id, lang, mode, selection, destination, release, hooks, start)
     if not ok then result, code = nil, 'LR_WORKER_UNEXPECTED' end
     Diagnostics.log(id, stage, code or (result and result.code), (LrDate.currentTime() - start) * 1000, counts)
     return result, code

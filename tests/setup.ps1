@@ -1,16 +1,25 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Package,
-    [switch]$DedicatedProcessFixtures
+    [string]$LegacyPackage,
+    [string]$PortableUninstaller,
+    [switch]$DedicatedProcessFixtures,
+    [switch]$SkipRegistrySnapshot
 )
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $work = (Resolve-Path -LiteralPath "$root/work").Path
-$packagePath = (Resolve-Path -LiteralPath $Package).Path
-if (!$packagePath.StartsWith("$root\", [StringComparison]::OrdinalIgnoreCase)) {
-    throw 'The test installer must be inside the project.'
+function Resolve-TestFile([string]$Path) {
+    $resolved = (Resolve-Path -LiteralPath $Path).Path
+    if (!$resolved.StartsWith("$root\", [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Test inputs must be inside the project.'
+    }
+    return $resolved
 }
+$packagePath = Resolve-TestFile $Package
+if ($LegacyPackage) { $legacyPackagePath = Resolve-TestFile $LegacyPackage }
+if ($PortableUninstaller) { $portableUninstallerPath = Resolve-TestFile $PortableUninstaller }
 
 function Assert-Equal($Actual, $Expected, [string]$Description) {
     if ($Actual -cne $Expected) {
@@ -19,6 +28,9 @@ function Assert-Equal($Actual, $Expected, [string]$Description) {
 }
 
 function Invoke-Isolated([string]$Exe, [string]$Arguments) {
+    if (!$Arguments.StartsWith('/S /ISOLATED', [StringComparison]::Ordinal)) {
+        throw 'Test setup and uninstall must run in silent isolation.'
+    }
     $start = [Diagnostics.ProcessStartInfo]::new($Exe, $Arguments)
     $start.WorkingDirectory = $scratch
     $start.UseShellExecute = $false
@@ -87,9 +99,56 @@ $presetSource = Join-Path $root "integrations/lightroom/PreviewGenerator.lrplugi
 $presetHash = (Get-FileHash -LiteralPath $presetSource).Hash
 $lightroomImage = if ($DedicatedProcessFixtures) { 'PreviewGeneratorTestLightroom.exe' } else { 'Lightroom.exe' }
 $workerImage = if ($DedicatedProcessFixtures) { 'PreviewGeneratorTestWorker.exe' } else { 'PreviewGeneratorWorker.exe' }
-$entryBefore = (Get-UninstallEntry) -join "`n"
+$entryBefore = if (!$SkipRegistrySnapshot) { (Get-UninstallEntry) -join "`n" }
 try {
+    if ($legacyPackagePath) {
+        $legacyTarget = Join-Path $scratch 'Legacy setup/PreviewGenerator.lrplugin'
+        Assert-Equal (Invoke-Isolated $legacyPackagePath "/S /ISOLATED /D=$legacyTarget") 0 'Legacy setup installs the old preset'
+        $legacyHash = '07EDF7C994D0CABEED08763F3D169CEE4BBBAC3B95196237090955C146EA5EC9'
+        $ownerStream = 'PreviewGenerator.owner'
+        $ownerHash = (Get-FileHash -LiteralPath "$legacyTarget/PreviewGenerator.owner").Hash
+        Assert-Equal (Get-FileHash -LiteralPath $preset).Hash $legacyHash 'The legacy fixture contains the original chooseLater preset'
+        Assert-Equal (Get-Content -LiteralPath $preset -Stream $ownerStream -Raw) "${ownerHash}:${legacyHash}$([char]0)" 'The legacy installer identifies the preset as owned'
+        $legacyPresetCopy = Join-Path $scratch 'legacy.lrtemplate'
+        Copy-Item -LiteralPath $preset -Destination $legacyPresetCopy
+
+        Assert-Equal (Invoke-Isolated $packagePath "/S /ISOLATED /D=$legacyTarget") 0 'Setup upgrades a plug-in with an unchanged owned preset'
+        $newPreset = Get-Content -LiteralPath $preset -Raw
+        Assert-Equal ($newPreset -match 'export_destinationType\s*=\s*"sourceFolder"') $true 'Upgrade replaces the obsolete chooseLater destination with sourceFolder'
+        Assert-Equal (Get-FileHash -LiteralPath $preset).Hash $presetHash 'The upgraded preset matches the new bundle'
+        Assert-Equal (Get-Content -LiteralPath $preset -Stream $ownerStream -Raw) "${ownerHash}:${presetHash}$([char]0)" 'Upgrade updates the preset ownership stream'
+
+        Copy-Item -LiteralPath $legacyPresetCopy -Destination $preset -Force
+        $options = "/S /ISOLATED /D=$legacyTarget"
+        if ($portableUninstallerPath) {
+            Copy-Item -LiteralPath $portableUninstallerPath -Destination "$legacyTarget/Uninstall-PreviewGenerator.exe" -Force
+            $options = "/S /ISOLATED /COMPLETE /D=$legacyTarget"
+            $legacyParent = Split-Path -Parent $legacyTarget
+            $backupCount = @(Get-ChildItem -LiteralPath $legacyParent -Directory -Filter 'PreviewGenerator-*.previous').Count
+        }
+        $lockedLegacyPreset = [IO.File]::Open($preset, 'Open', 'Read', 'Read')
+        try {
+            Assert-Equal (Invoke-Isolated $packagePath $options) 13 'Setup reports when an old preset cannot be replaced'
+        } finally { $lockedLegacyPreset.Dispose() }
+        Assert-Equal (Get-FileHash -LiteralPath $preset).Hash $legacyHash 'Failed replacement preserves the legacy preset bytes'
+        Assert-Equal (Get-Content -LiteralPath $preset -Stream $ownerStream -Raw) "${ownerHash}:${legacyHash}$([char]0)" 'Failed replacement preserves legacy ownership'
+        Assert-Equal @(Get-ChildItem -LiteralPath $presetDirectory -Force).Count 1 'Failed replacement removes its temporary file'
+        Assert-Equal (Invoke-Isolated $packagePath $options) 0 'Preset replacement succeeds after releasing the lock'
+        Assert-Equal (Get-FileHash -LiteralPath $preset).Hash $presetHash 'Retry publishes the bundled preset'
+        Assert-Equal (Get-Content -LiteralPath $preset -Stream $ownerStream -Raw) "${ownerHash}:${presetHash}$([char]0)" 'Retry publishes the correct ownership stream'
+        if ($portableUninstallerPath) {
+            Assert-Equal @(Get-ChildItem -LiteralPath $legacyParent -Directory -Filter 'PreviewGenerator-*.previous').Count $backupCount 'Finalization leaves the already migrated plug-in in place'
+        }
+        $legacyRunner = Join-Path $scratch 'uninstall-upgraded.exe'
+        Copy-Item -LiteralPath "$legacyTarget/Uninstall-PreviewGenerator.exe" -Destination $legacyRunner
+        Assert-Equal (Invoke-Isolated $legacyRunner "/S /ISOLATED _?=$legacyTarget") 0 'Uninstall removes the upgraded plug-in'
+        Assert-Equal (Test-Path -LiteralPath $preset) $false 'Uninstall removes the upgraded, unmodified preset'
+    }
+
     Assert-Equal (Invoke-Isolated $packagePath '/S /ISOLATED') 10 'Isolated setup requires an explicit destination'
+    $wrongBasename = Join-Path $scratch 'Wrong.lrplugin'
+    Assert-Equal (Invoke-Isolated $packagePath "/S /ISOLATED /D=$wrongBasename") 2 'Setup rejects a plug-in folder with an unexpected name'
+    Assert-Equal (Test-Path -LiteralPath $wrongBasename) $false 'Setup leaves the rejected destination absent'
     Test-Busy $lightroomImage 4
     Test-Busy $workerImage 6
     Assert-Equal (Invoke-Isolated $packagePath "/S /ISOLATED /D=$target") 0 'Setup succeeds after closing both processes'
@@ -170,15 +229,19 @@ try {
     Assert-Equal (Test-Path -LiteralPath $cleanTarget) $false 'Native bootstrap removes the clean plug-in directory'
     Assert-Equal (Test-Path -LiteralPath $preset) $false 'Native bootstrap removes the owned export preset'
 
-    foreach ($case in 'Different', 'Identical', 'Edited') {
+    foreach ($case in 'Different', 'Identical', 'Edited', 'IncompleteMarker', 'OversizedMarker') {
         $caseTarget = Join-Path $scratch "$case/PreviewGenerator.lrplugin"
         if ($case -eq 'Different') {
             Set-Content -LiteralPath $preset -Value 'My private preset' -NoNewline
         } elseif ($case -eq 'Identical') {
             Copy-Item -LiteralPath $presetSource -Destination $preset
         } else {
-            Assert-Equal (Invoke-Isolated $packagePath "/S /ISOLATED /D=$caseTarget") 0 'Setup installs the preset before it is edited'
-            Set-Content -LiteralPath $preset -Value 'My edited preset' -NoNewline
+            Assert-Equal (Invoke-Isolated $packagePath "/S /ISOLATED /D=$caseTarget") 0 'Setup installs the preset before its ownership is changed'
+            switch ($case) {
+                'Edited' { Set-Content -LiteralPath $preset -Value 'My edited preset' -NoNewline }
+                'IncompleteMarker' { Set-Content -LiteralPath $preset -Stream 'PreviewGenerator.owner' -Value 'Incomplete marker' -NoNewline }
+                'OversizedMarker' { Add-Content -LiteralPath $preset -Stream 'PreviewGenerator.owner' -Value 'Extra data' -NoNewline }
+            }
         }
         $before = (Get-FileHash -LiteralPath $preset).Hash
         Assert-Equal (Invoke-Isolated $packagePath "/S /ISOLATED /D=$caseTarget") 0 "$case preset allows plug-in setup"
@@ -211,8 +274,17 @@ try {
     Assert-Equal (Test-Path -LiteralPath "$freshConflictTarget/Info.lua") $true 'A preset conflict still installs the plug-in'
     Assert-Equal (Get-Content -LiteralPath $preset -Raw) 'Preserve the photographer''s export preset' 'Fresh setup does not overwrite the conflicting preset'
 
-    Assert-Equal ((Get-UninstallEntry) -join "`n") $entryBefore 'Isolated test leaves the real registry unchanged'
-    Write-Output 'PASS: isolated setup, process checks, native preset and collisions, retry, uninstall, backups and registry'
+    if (!$SkipRegistrySnapshot) {
+        Assert-Equal ((Get-UninstallEntry) -join "`n") $entryBefore 'Isolated test leaves the real registry unchanged'
+        Write-Output 'PASS: registry snapshot unchanged'
+    }
+    if ($legacyPackagePath) {
+        Write-Output 'PASS: owned preset upgrade, blocked replacement and retry, upgraded preset uninstall'
+    }
+    if ($legacyPackagePath -and $portableUninstallerPath) {
+        Write-Output 'PASS: /COMPLETE updates the owned preset without a second plug-in swap'
+    }
+    Write-Output 'PASS: isolated setup, process checks, native preset and collisions, retry, uninstall and backups'
 } finally {
     $resolvedScratch = (Resolve-Path -LiteralPath $scratch).Path
     if (!$resolvedScratch.StartsWith("$work\setup-test-", [StringComparison]::OrdinalIgnoreCase)) {

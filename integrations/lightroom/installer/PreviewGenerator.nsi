@@ -72,8 +72,8 @@ LangString ConcurrentSetup ${LANG_POLISH} "Instalacja lub odinstalowanie Preview
 LangString ConcurrentSetup ${LANG_ENGLISH} "Preview Generator is already being installed or uninstalled. Finish that operation and try again. LR_SETUP_CONCURRENT"
 LangString PresetConflict ${LANG_POLISH} "Wtyczka jest zainstalowana. Istniejący preset eksportu Oryginały RAW + WebP został zachowany. LR_SETUP_PRESET_CONFLICT"
 LangString PresetConflict ${LANG_ENGLISH} "The plug-in is installed. The existing RAW + WebP Originals export preset was kept. LR_SETUP_PRESET_CONFLICT"
-LangString PresetWrite ${LANG_POLISH} "Wtyczka jest zainstalowana. Nie udało się dodać presetu Oryginały RAW + WebP. Sprawdź dostęp do katalogu $PresetDirectory i uruchom instalator ponownie. LR_SETUP_PRESET_WRITE"
-LangString PresetWrite ${LANG_ENGLISH} "The plug-in is installed. Could not add the RAW + WebP Originals preset. Check access to $PresetDirectory and run setup again. LR_SETUP_PRESET_WRITE"
+LangString PresetWrite ${LANG_POLISH} "Wtyczka jest zainstalowana. Nie udało się dodać lub zaktualizować presetu Oryginały RAW + WebP. Sprawdź dostęp do pliku i katalogu $PresetDirectory, a następnie uruchom instalator ponownie. LR_SETUP_PRESET_WRITE"
+LangString PresetWrite ${LANG_ENGLISH} "The plug-in is installed. Could not add or update the RAW + WebP Originals preset. Check access to the file and to $PresetDirectory, then run setup again. LR_SETUP_PRESET_WRITE"
 LangString PresetUninstall ${LANG_POLISH} "Nie udało się usunąć presetu Oryginały RAW + WebP. Zamknij program używający pliku lub sprawdź dostęp do folderu $PresetDirectory, a następnie ponów odinstalowanie. LR_UNINSTALL_PRESET_WRITE"
 LangString PresetUninstall ${LANG_ENGLISH} "Could not remove the RAW + WebP Originals preset. Close any program using the file or check access to $PresetDirectory, then retry uninstalling. LR_UNINSTALL_PRESET_WRITE"
 Var Stage
@@ -91,6 +91,8 @@ Var PresetDirectory
 Var PresetPath
 Var PresetState
 Var PresetTemporary
+Var PresetCheckedHash
+Var PresetPreviousHash
 Var FreshOnly
 Var CompleteOnly
 
@@ -231,15 +233,16 @@ FunctionEnd
 ; that were already in the photographer's preset folder.
 !macro CheckPreset prefix
 Function ${prefix}CheckPreset
-  StrCpy $PresetPath "$PresetDirectory\${PRESET_FILE}"
+  Pop $R0
+  StrCpy $PresetCheckedHash ""
   StrCpy $PresetState "unsafe"
-  Push "$PresetPath"
+  Push "$R0"
   Call ${prefix}CheckPath
   Pop $0
   StrCmp $0 1 0 done
 
   StrCpy $PresetState "blocked"
-  System::Call 'kernel32::GetFileAttributesW(w "$PresetPath") i.r0 ?e'
+  System::Call 'kernel32::GetFileAttributesW(w R0) i.r0 ?e'
   Pop $1
   ${If} $0 == -1
     ${If} $1 == 2
@@ -254,7 +257,7 @@ Function ${prefix}CheckPreset
     Return
   ${EndIf}
 
-  System::Call 'kernel32::CreateFileW(w "$PresetPath:${PRESET_OWNER_STREAM}", i 0x80000000, i 7, p 0, i 3, i 0x80, p 0) p.r0 ?e'
+  System::Call 'kernel32::CreateFileW(w "$R0:${PRESET_OWNER_STREAM}", i 0x80000000, i 7, p 0, i 3, i 0x80, p 0) p.r0 ?e'
   Pop $1
   ${If} $0 P= -1
     ${If} $1 == 2
@@ -264,7 +267,8 @@ Function ${prefix}CheckPreset
     ${EndIf}
     Return
   ${EndIf}
-  System::Call 'kernel32::ReadFile(p r0, m .r1, i 130, *i .r2, p 0) i.r3'
+  ; Read one byte beyond the expected marker to reject trailing data.
+  System::Call 'kernel32::ReadFile(p r0, m .r1, i 131, *i .r2, p 0) i.r3'
   System::Call 'kernel32::CloseHandle(p r0)'
   StrCmp $3 0 done
   StrCpy $PresetState "occupied"
@@ -276,13 +280,14 @@ Function ${prefix}CheckPreset
   StrCmp $0 64 0 done
   StrCpy $PresetState "blocked"
   Push "SHA2-256"
-  Push "$PresetPath"
+  Push "$R0"
   StdUtils::HashFile /NOUNLOAD
   Pop $0
   StrCmp $0 "error" done
   StrCmp $0 "invalid" done
   StrCpy $PresetState "occupied"
   StrCmp $0 $1 0 done
+  StrCpy $PresetCheckedHash $0
   StrCpy $PresetState "owned"
   done:
 FunctionEnd
@@ -291,10 +296,17 @@ FunctionEnd
 !insertmacro CheckPreset "un."
 
 Function InstallPreset
+  StrCpy $PresetPath "$PresetDirectory\${PRESET_FILE}"
+  StrCpy $PresetPreviousHash ""
+  Push "$PresetPath"
   Call CheckPreset
-  StrCmp $PresetState "owned" done
   StrCmp $PresetState "occupied" conflict
-  StrCmp $PresetState "missing" 0 failed
+  ${If} $PresetState == "owned"
+    StrCmp $PresetCheckedHash "${PRESET_HASH}" done
+    StrCpy $PresetPreviousHash $PresetCheckedHash
+  ${ElseIf} $PresetState != "missing"
+    Goto failed
+  ${EndIf}
 
   ClearErrors
   CreateDirectory "$PresetDirectory"
@@ -303,15 +315,11 @@ Function InstallPreset
   Call CheckPath
   Pop $0
   StrCmp $0 1 0 failed
+  ClearErrors
   GetTempFileName $PresetTemporary "$PresetDirectory"
   IfErrors failed
   System::Call 'kernel32::CopyFileW(w "$INSTDIR\ExportPresets\${PRESET_FILE}", w "$PresetTemporary", i 0) i.r0'
   StrCmp $0 0 clean_failed
-  Push "SHA2-256"
-  Push "$PresetTemporary"
-  StdUtils::HashFile /NOUNLOAD
-  Pop $0
-  StrCmp $0 "${PRESET_HASH}" 0 clean_failed
   System::Call 'kernel32::CreateFileW(w "$PresetTemporary:${PRESET_OWNER_STREAM}", i 0x40000000, i 0, p 0, i 1, i 0x80, p 0) p.r0'
   ${If} $0 P= -1
     Goto clean_failed
@@ -321,15 +329,41 @@ Function InstallPreset
   System::Call 'kernel32::CloseHandle(p r0)'
   StrCmp $2 0 clean_failed
   StrCmp $1 130 0 clean_failed
+  Push "$PresetTemporary"
+  Call CheckPreset
+  StrCmp $PresetState "owned" 0 clean_failed
+  StrCmp $PresetCheckedHash "${PRESET_HASH}" 0 clean_failed
 
-  ; Rename without replacement, even if a preset appeared since the check.
-  System::Call 'kernel32::MoveFileW(w "$PresetTemporary", w "$PresetPath") i.r0'
-  StrCmp $0 0 clean_conflict done
+  ${If} $PresetPreviousHash != ""
+    ; Recheck ownership and bytes after staging and just before replacement.
+    Push "$PresetPath"
+    Call CheckPreset
+    StrCmp $PresetState "occupied" clean_conflict
+    StrCmp $PresetState "owned" 0 clean_failed
+    StrCmp $PresetCheckedHash "${PRESET_HASH}" clean_done
+    StrCmp $PresetCheckedHash $PresetPreviousHash 0 clean_conflict
+    ; Replace by a same-directory rename that carries the verified owner stream.
+    System::Call 'kernel32::MoveFileExW(w "$PresetTemporary", w "$PresetPath", i 9) i.r0'
+  ${Else}
+    ; A new file may have appeared since the initial check.
+    System::Call 'kernel32::MoveFileW(w "$PresetTemporary", w "$PresetPath") i.r0'
+  ${EndIf}
+  StrCmp $0 0 check_move_failed done
+  check_move_failed:
+    Delete "$PresetTemporary"
+    Push "$PresetPath"
+    Call CheckPreset
+    ${If} $PresetState == "owned"
+    ${AndIf} $PresetCheckedHash == "${PRESET_HASH}"
+      Goto done
+    ${EndIf}
+    StrCmp $PresetState "occupied" conflict failed
+  clean_done:
+    Delete "$PresetTemporary"
+    Goto done
   clean_conflict:
     Delete "$PresetTemporary"
-    Call CheckPreset
-    StrCmp $PresetState "owned" done
-    StrCmp $PresetState "occupied" conflict failed
+    Goto conflict
   clean_failed:
     Delete "$PresetTemporary"
   failed:
@@ -345,6 +379,8 @@ Function InstallPreset
 FunctionEnd
 
 Function un.RemovePreset
+  StrCpy $PresetPath "$PresetDirectory\${PRESET_FILE}"
+  Push "$PresetPath"
   Call un.CheckPreset
   StrCmp $PresetState "blocked" failed
   StrCmp $PresetState "owned" 0 done

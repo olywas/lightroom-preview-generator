@@ -773,6 +773,44 @@ fn export_reports_full_progress_only_after_the_set_is_published() {
 }
 
 #[test]
+fn cancel_after_export_publish_still_verifies_and_reports_the_committed_result() {
+    for corrupt in [false, true] {
+        let fixture = Fixture::new();
+        let source = fixture.folder("export");
+        jpeg(&source, "a.jpg", 80);
+        let output = source.join(OUTPUT_DIRECTORY);
+        let cancel = AtomicBool::new(false);
+        let mut completed = false;
+        let result = lightroom(
+            &source,
+            None,
+            80,
+            &[("a.jpg".into(), (1, true))].into(),
+            "export",
+            &cancel,
+            |progress| {
+                if progress.processed == progress.total {
+                    completed = true;
+                } else if output.is_dir() && !cancel.swap(true, Ordering::Relaxed) && corrupt {
+                    let index: serde_json::Value =
+                        serde_json::from_slice(&fs::read(notes(&output)).unwrap()).unwrap();
+                    let path = index["files"]["a.jpg"]["preview"].as_str().unwrap();
+                    fs::write(output.join(path), b"corrupt").unwrap();
+                }
+            },
+        );
+        assert!(cancel.load(Ordering::Relaxed));
+        if corrupt {
+            assert!(result.unwrap_err().contains("LR_OUTPUT_UNVERIFIED"));
+            assert!(!completed);
+        } else {
+            let summary = result.unwrap();
+            assert!(!summary.cancelled && completed && summary.available_output.is_some());
+        }
+    }
+}
+
+#[test]
 fn export_detects_a_changed_webp_after_publishing_the_final_folder() {
     let fixture = Fixture::new();
     let source = fixture.folder("export");
@@ -879,4 +917,92 @@ fn cancelled_generation_does_not_publish_a_set_or_lock_its_quality() {
     let retry = apply(&source, None, "export", &[("a.jpg", 5)]).unwrap();
     assert_eq!(retry.quality, 80);
     assert!(notes(&retry.output_dir).is_file());
+}
+
+#[test]
+fn cancelled_source_update_removes_only_new_previews_owned_by_the_job() {
+    let fixture = Fixture::new();
+    let source = fixture.folder("originals");
+    let cancel = AtomicBool::new(false);
+    let metrics = Metrics::default();
+    let generate = |preview_directory, emit: &mut dyn FnMut(Progress)| {
+        source_folder_export(
+            SourceFolderRequest {
+                folder: &source,
+                preview_directory,
+                quality: 80,
+                full_snapshot: false,
+                photos: BTreeMap::new(),
+                ai_source: None,
+            },
+            &cancel,
+            &metrics,
+            emit,
+        )
+        .unwrap()
+    };
+
+    jpeg(&source, "a-published.jpg", 80);
+    let output = generate(None, &mut |_| {}).output_dir;
+    for (name, red) in [
+        ("b-existing.jpg", 85),
+        ("c-replaced.jpg", 90),
+        ("d-owned.jpg", 95),
+        ("e-unprocessed.jpg", 100),
+    ] {
+        jpeg(&source, name, red);
+    }
+
+    let sample = generate(Some(".previews-local-sample"), &mut |_| {}).output_dir;
+    let sample_index: serde_json::Value =
+        serde_json::from_slice(&fs::read(notes(&sample)).unwrap()).unwrap();
+    let preview = |name: &str| sample_index["files"][name]["preview"].as_str().unwrap();
+    let existing = preview("b-existing.jpg");
+    fs::copy(sample.join(existing), output.join(existing)).unwrap();
+    fs::write(output.join("foreign.txt"), b"foreign").unwrap();
+    let snapshot = || {
+        fs::read_dir(&output)
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                (
+                    path.file_name().unwrap().to_owned(),
+                    fs::read(path).unwrap(),
+                )
+            })
+            .collect::<BTreeMap<_, _>>()
+    };
+    let mut before = snapshot();
+
+    let replaced = preview("c-replaced.jpg");
+    let displaced = fixture.0.join("displaced.webp");
+    let result = generate(None, &mut |progress| match progress.current.as_deref() {
+        Some("c-replaced.jpg") => {
+            fs::rename(output.join(replaced), &displaced).unwrap();
+            fs::write(output.join(replaced), b"replacement").unwrap();
+        }
+        Some("d-owned.jpg") => cancel.store(true, Ordering::Relaxed),
+        _ => {}
+    });
+
+    assert!(result.cancelled);
+    assert!(displaced.is_file());
+    before.insert(replaced.into(), b"replacement".to_vec());
+    let after = snapshot();
+    assert_eq!(
+        after.keys().collect::<Vec<_>>(),
+        before.keys().collect::<Vec<_>>()
+    );
+    assert_eq!(after, before);
+
+    cancel.store(false, Ordering::Relaxed);
+    let retry = generate(None, &mut |_| {});
+    assert!(retry.available_output.is_some());
+    let index: serde_json::Value =
+        serde_json::from_slice(&fs::read(notes(&output)).unwrap()).unwrap();
+    assert_eq!(index["files"].as_object().unwrap().len(), 5);
+    for entry in index["files"].as_object().unwrap().values() {
+        assert!(output.join(entry["preview"].as_str().unwrap()).is_file());
+    }
+    assert_eq!(fs::read(output.join(replaced)).unwrap(), b"replacement");
 }

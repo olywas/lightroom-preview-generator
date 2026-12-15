@@ -1,5 +1,17 @@
 # Historia zmian
 
+## 1.8.7 · 16 grudnia 2026
+
+- Generator ponawia zapis przy przejściowej blokadzie. Przy ponowieniu zmiany nazwy pliku sprawdza jego tożsamość i zawartość. Przy zastępowaniu otwartego indeksu na udziale sieciowym Windows może zwrócić kod 5 zamiast kodu blokady. Generator osobno sprawdza, czy plik jest zablokowany.
+- Seria kolejnych błędów zapisu WebP przerywa zadanie. Potwierdzona odmowa dostępu lub pełny dysk przerywa je wcześniej. Niekompletny zestaw u źródła nie zastępuje poprzedniego indeksu.
+- **Zapisz raport diagnostyczny** w Menedżerze wtyczek zbiera do jednego pliku JSON ostatnie błędy, kody Windows, czasy operacji i ostatni dostępny stan zadań. Program zachowuje do sześciu swoich raportów `Reports/diagnostics-ID.json`, po maksymalnie 4 MiB. Udostępnienie jest ręczne.
+- Lightroom pokazuje, gdy od dłuższego czasu nie ma postępu lub generator nadal zatrzymuje zadanie. W trakcie pracy generator aktualizuje lokalny zapis stanu, który może pozostać dostępny po awarii.
+- Preset **Oryginały RAW + WebP** używa opcji **Ten sam folder co oryginalne zdjęcia**. Także przy ponownym eksporcie u źródła Lightroom otrzymuje folder zdjęć, bez pytania o katalog tymczasowy. Kopie wymagają wyboru trybu z kopiami.
+- Instalator odświeża niezmieniony preset fabryczny. Wtyczka rozpoznaje również stare ustawienie całego folderu z wyborem miejsca później. Po zmianie samych gwiazdek aktualizuje jeden czytelny indeks JSON i zachowuje gotowe WebP.
+- Podczas eksportu generator przekazuje kolejne liczniki WebP i odbiera anulowanie bez czekania na koniec całego zadania.
+- Przy przerwaniu przed zapisem indeksu generator zachowuje poprzedni zestaw i próbuje usunąć nowe pliki tej operacji u źródła. Po zapisaniu indeksu kończy weryfikację wyniku.
+- Indeks Lightrooma zawiera źródło preselekcji `ai_source` oraz liczniki w `summary`. Łączny zakres AI i gwiazdek liczy każde zdjęcie raz. Czytelny JSON ma wcięcia do limitu 8 MiB. Zmiana ocen nie wymaga ponownego kodowania niezmienionych WebP.
+
 ## 1.8.5 · 15 grudnia 2026
 
 - Tryb **U źródła, bez kopii** pokazuje własny postęp. Usunięto przyczynę błędu `configureProgress` przy eksporcie bez renderowania. Zapis kopii nadal korzysta z postępu Lightrooma.
