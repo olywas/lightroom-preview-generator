@@ -2,7 +2,28 @@
 
 [Polski](README.md)
 
-## Public builds starting with 0.1.2
+## Shared setup window in 1.8.0
+
+CMS and offline builds use the same Windows Forms interface. Distribute only the universal EXE from the release directory. A -Local- build embeds a machine-specific folder suggestion. Keep it private. An offline build does not use a feed. Legacy publishing configurations with a different provider retain their earlier installer.
+
+- First installation verifies the embedded NSIS engine and calls it with /S /FRESH while the shared window displays its status. Exit 13 allows retry after rollback. Exit 14 requires a preset check after partial success. Exit 15 means that an existing preset was preserved.
+- Manual upgrades verify the embedded payload. In-app upgrades check the CMS signature, pinned publisher and approved release. Both use the same backup and swap logic. Portable copies remain portable. Cancellation is disabled during replacement.
+- For an interrupted manual swap, reopen the same installer. For an interrupted in-app update, run the recovery executable from the status folder. Recovery waits for Lightroom to exit. If the approved release changed, check for updates and confirm again.
+
+Run TestSetupHost to validate destinations, versions, extraction, busy states and engine errors. TestSetupPackage accepts a finished EXE, an older staged plug-in directory, the new staged directory and optionally the expected suggested path. Run it in an isolated test folder while Lightroom is closed. It verifies cancellation, automatic resume after a short-lived test process exits, upgrade, backup integrity and repair on a copy. Run tests/setup.ps1 for the isolated NSIS scenarios.
+
+## Native updater window in 1.7.0
+
+The updater waits for a successful window handshake before downloading a package. TestAutomaticFlow runs two synthetic releases with a test transport and a simulated window. TestUpdateWindow exercises the form on a separate inactive desktop. TestPortableApply interrupts a swap and checks recovery. TestVisibleUpdate covers cancellation, progress and host repair. TestUpdate checks HTTP, CMS and version handling. The build script lists the required sources and references.
+
+## Automatic channel since 1.6.0
+
+1. Build on Windows with `-ChannelConfig`. Set `automaticPluginUpdate` to true, `deliveryMode` to `download`, an HTTPS `feedUrl` ending in `/latest.p7m`, trusted manifest pins and an empty installer signer list. This only enables the separately signed plug-in package. No downloaded EXE runs. The offline source template has no channel.
+2. Use the exact staged folder printed by the build. Run `Native/TestAutomaticFlow.ps1 -PluginRoot <stage> -TestFolder <scratch>` in Windows PowerShell 5.1. Two synthetic releases must install in sequence. Check setup and uninstall in isolation.
+3. Run `Publisher/New-PortableUpdate.ps1 -PluginRoot <stage> -InstallerPath <setup> -ManifestSigner <cert> -OutputDirectory <out>`. Pass its `Bundle` to `Publisher/New-ReleaseManifest.ps1` with `-PortableBundle`, `-DownloadOnly` and the same certificate. The signed manifest binds the version, lengths and SHA-256 digests of both artifacts.
+4. Publish the EXE and `PreviewGenerator-Update-<version>.p7m` first. Verify both downloads anonymously at the configured origin. Publish `latest.p7m` last. A Git tag alone does not update the channel. Never publish a personalized transition executable. It embeds a local path. Keep the previous version and never reuse a released number.
+
+## Legacy download channel
 
 For `deliveryMode=download` with an empty `installerSignerSha256` list, the build packages `Release.json` and `PreviewGeneratorUpdate.exe` under `bin/updates`. The [Windows client](Native/PreviewGeneratorUpdate.cs) runs on .NET Framework 4.8 x64. It verifies the signed manifest and checks the installer downloaded after confirmation. The user closes Lightroom Classic and runs the installer manually. Checking and downloading updates requires no PowerShell scripts.
 

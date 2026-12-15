@@ -83,7 +83,9 @@ do
     assert(file.body:find('"elapsed_ms":22', 1, true))
     assert(file.body:find('"quality":80', 1, true))
     assert(file.body:find('"exported":8', 1, true))
-    assert(file.body:find('"version":"1.5.0"', 1, true))
+    local manifest = load('Info')
+    local version = manifest.VERSION
+    assert(file.body:find(('"version":"%d.%d.%d"'):format(version.major, version.minor, version.revision), 1, true))
     assert(file.body:sub(-1) == '\n' and not file.body:find('Prywatna', 1, true))
 
     assert(diagnostics.log(private, private, private, -1, { failed = private }))
@@ -91,7 +93,6 @@ do
     assert(not file.body:find('Prywatna', 1, true), 'Untrusted texts must never reach diagnostic files')
     assert(select(2, file.body:gsub('\n', '')) == 2, 'Two events produce two newline-separated JSON records')
 
-    local manifest = load('Info')
     assert(manifest.LrPluginInfoProvider == 'PreviewGeneratorDiagnostics.lua')
     assert(#manifest.LrLibraryMenuItems == 3 and manifest.LrLibraryMenuItems[3].file == 'OpenDiagnostics.lua')
     load('OpenDiagnostics')
@@ -100,6 +101,15 @@ do
     local sections = diagnostics.sectionsForTopOfDialog(view)
     sections[1][2].action()
     assert(revealed[2] == path, 'Plug-in Manager reveals the same diagnostic destination')
+end
+
+do
+    local load, files = sandbox()
+    local diagnostics = load('PreviewGeneratorDiagnostics')
+    assert(diagnostics.log(eventId, 'progress', 'LR_EXPORT_PROGRESS_UNAVAILABLE', 8))
+    local _, file = next(files)
+    assert(file.body:find('"stage":"progress","code":"LR_EXPORT_PROGRESS_UNAVAILABLE"', 1, true))
+    assert(file.body:find('"event_id":"' .. eventId .. '"', 1, true))
 end
 
 do

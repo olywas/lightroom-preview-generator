@@ -94,6 +94,7 @@ try {
     Test-Busy $workerImage 6
     Assert-Equal (Invoke-Isolated $packagePath "/S /ISOLATED /D=$target") 0 'Setup succeeds after closing both processes'
     Assert-Equal (Test-Path -LiteralPath "$target/Info.lua") $true 'Setup installed the plug-in'
+    Assert-Equal (Invoke-Isolated $packagePath "/S /ISOLATED /FRESH /D=$target") 2 'Fresh setup never replaces an existing plug-in'
     Assert-Equal (Test-Path -LiteralPath $preset -PathType Leaf) $true 'Setup installed the native Lightroom export preset'
     Assert-Equal (Get-FileHash -LiteralPath $preset).Hash $presetHash 'The native preset matches the bundled preset'
     $otherPreset = Join-Path $presetDirectory 'Private preset.lrtemplate'
@@ -194,10 +195,21 @@ try {
     Assert-Equal (Invoke-Isolated $packagePath "/S /ISOLATED /D=$blockedTarget") 13 'Setup reports when the preset cannot be written'
     Assert-Equal (Get-Content -LiteralPath $presetDirectory -Raw) 'Private file at the directory path' 'Setup preserves the blocking file'
     Assert-Equal (Test-Path -LiteralPath "$blockedTarget/Info.lua") $true 'A failed preset write leaves the installed plug-in available'
+    $freshBlockedTarget = Join-Path $scratch 'Blocked fresh preset/PreviewGenerator.lrplugin'
+    Assert-Equal (Invoke-Isolated $packagePath "/S /ISOLATED /FRESH /D=$freshBlockedTarget") 13 'Fresh setup reports the blocked preset'
+    Assert-Equal (Test-Path -LiteralPath $freshBlockedTarget) $false 'Fresh setup rolls back the plug-in on preset write failure'
+    Assert-Equal (Get-Content -LiteralPath $presetDirectory -Raw) 'Private file at the directory path' 'Fresh rollback preserves the blocking file'
     Remove-Item -LiteralPath $presetDirectory
     Move-Item -LiteralPath "$presetDirectory.saved" -Destination $presetDirectory
-    Assert-Equal (Invoke-Isolated $packagePath "/S /ISOLATED /D=$blockedTarget") 0 'Setup retries the preset after its directory becomes available'
+    Assert-Equal (Invoke-Isolated $packagePath "/S /ISOLATED /FRESH /D=$freshBlockedTarget") 0 'Fresh setup can retry after the preset folder becomes available'
     Assert-Equal (Get-FileHash -LiteralPath $preset).Hash $presetHash 'Retry installs the complete native preset'
+    Assert-Equal (Invoke-Isolated $packagePath "/S /ISOLATED /D=$blockedTarget") 0 'The previous setup mode can also retry preset installation'
+
+    $freshConflictTarget = Join-Path $scratch 'Conflicting fresh preset/PreviewGenerator.lrplugin'
+    Set-Content -LiteralPath $preset -Value 'Preserve the photographer''s export preset' -NoNewline
+    Assert-Equal (Invoke-Isolated $packagePath "/S /ISOLATED /FRESH /D=$freshConflictTarget") 15 'Fresh setup reports the preserved conflicting preset'
+    Assert-Equal (Test-Path -LiteralPath "$freshConflictTarget/Info.lua") $true 'A preset conflict still installs the plug-in'
+    Assert-Equal (Get-Content -LiteralPath $preset -Raw) 'Preserve the photographer''s export preset' 'Fresh setup does not overwrite the conflicting preset'
 
     Assert-Equal ((Get-UninstallEntry) -join "`n") $entryBefore 'Isolated test leaves the real registry unchanged'
     Write-Output 'PASS: isolated setup, process checks, native preset and collisions, retry, uninstall, backups and registry'

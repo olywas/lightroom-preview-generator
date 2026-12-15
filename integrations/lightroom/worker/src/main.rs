@@ -40,6 +40,8 @@ struct Job {
     mode: String,
     folder: Option<PathBuf>,
     destination: Option<PathBuf>,
+    preview_directory: Option<String>,
+    full_snapshot: Option<bool>,
     quality: Option<u8>,
     #[serde(default)]
     photos: Vec<Photo>,
@@ -66,12 +68,13 @@ fn error(code: &str, en: bool) -> Reply {
             "Nie można odczytać zlecenia. Uruchom polecenie ponownie.",
             "Invalid job. Run the command again.",
         ),
-        "LR_JOB_SELECTION"
-        | "LR_SELECTION_NAMES"
-        | "LR_SELECTION_RATING"
-        | "LR_SELECTION_EMPTY" => (
+        "LR_JOB_SELECTION" | "LR_SELECTION_RATING" | "LR_SELECTION_EMPTY" => (
             "Zaznacz oryginały obsługiwanego typu z jednego folderu. Sprawdź nazwy i oceny.",
             "Select supported originals from one folder and check their names and ratings.",
+        ),
+        "LR_SELECTION_NAMES" => (
+            "Lista zdjęć nie zgadza się z zawartością folderu. Sprawdź nazwy plików i uruchom polecenie ponownie.",
+            "The photo list does not match the folder contents. Check the filenames and run the command again.",
         ),
         "LR_SELECTION_MISSING" => (
             "Brakuje zapisanego zestawu. Najpierw wygeneruj podglądy w Lightroomie.",
@@ -96,6 +99,10 @@ fn error(code: &str, en: bool) -> Reply {
         "LR_OUTPUT_OVERLAP" | "LR_OUTPUT_FOREIGN" | "KADR_OUTPUT_UNSAFE" => (
             "Wybierz osobny, pusty folder docelowy poza katalogiem zdjęć lub użyj zapisu domyślnego.",
             "Choose a separate empty destination outside the source folder or use the default.",
+        ),
+        "LR_OUTPUT_NAME" => (
+            "Użyj .previews-local albo .previews-local- z przyrostkiem do 32 małych liter ASCII, cyfr, łączników i podkreśleń. Zacznij przyrostek od litery lub cyfry.",
+            "Use .previews-local or .previews-local- with a suffix of at most 32 lowercase ASCII letters, digits, hyphens, and underscores. Start the suffix with a letter or digit.",
         ),
         "LR_OUTPUT_UNVERIFIED" => (
             "Nie udało się potwierdzić wszystkich podglądów WebP. Sprawdź dostęp do folderu i ponów generowanie WebP.",
@@ -226,6 +233,12 @@ fn run(j: &Job, progress: &Path, metrics: &Metrics) -> Reply {
     if j.version != 1 || !matches!(j.lang.as_str(), "en" | "pl") {
         return error("LR_JOB_FORMAT", en);
     }
+    let source_export = j.mode == "source_folder";
+    if (source_export && (j.destination.is_some() || j.release.is_some()))
+        || (!source_export && (j.preview_directory.is_some() || j.full_snapshot.is_some()))
+    {
+        return error("LR_JOB_FORMAT", en);
+    }
     match j.mode.as_str() {
         "check" | "install" => {
             if j.mode == "install" && !j.release.as_deref().is_some_and(valid_hash) {
@@ -236,7 +249,7 @@ fn run(j: &Job, progress: &Path, metrics: &Metrics) -> Reply {
             }
             return updater::run(j);
         }
-        "generate" | "ratings" | "replace" | "export" | "folder_export" => {}
+        "generate" | "ratings" | "replace" | "export" | "folder_export" | "source_folder" => {}
         _ => return error("LR_JOB_FORMAT", en),
     }
     let Some(source) = j.folder.as_deref().filter(|p| absolute(p)) else {
@@ -244,6 +257,7 @@ fn run(j: &Job, progress: &Path, metrics: &Metrics) -> Reply {
     };
     let export = j.mode == "export";
     let folder_export = j.mode == "folder_export";
+    let annotated = folder_export || source_export;
     if export && (j.destination.is_some() || j.release.is_some()) {
         return error("LR_JOB_FORMAT", en);
     }
@@ -253,7 +267,7 @@ fn run(j: &Job, progress: &Path, metrics: &Metrics) -> Reply {
     if folder_export && (j.destination.is_none() || j.release.is_some()) {
         return error("LR_JOB_FORMAT", en);
     }
-    if j.photos.is_empty() || j.photos.len() > 50000 {
+    if (!source_export && j.photos.is_empty()) || j.photos.len() > 50000 {
         return error("LR_JOB_SELECTION", en);
     }
     let mut seen = HashSet::new();
@@ -262,14 +276,14 @@ fn run(j: &Job, progress: &Path, metrics: &Metrics) -> Reply {
     for photo in &j.photos {
         if photo.rating.is_some_and(|rating| rating > 5)
             || (export && !photo.selected)
-            || (!folder_export
+            || (!annotated
                 && (photo.rating.is_none()
                     || photo.flag.is_some()
                     || photo.ai.is_some()
                     || photo.rendered_name.is_some()))
-            || (folder_export
+            || (annotated
                 && (photo.flag.is_some_and(|flag| !(-1..=1).contains(&flag))
-                    || (!photo.selected && photo.rendered_name.is_some())))
+                    || ((source_export || !photo.selected) && photo.rendered_name.is_some())))
             || photo.name.is_empty()
             || photo.name.contains(['\\', '/', ':'])
             || photo.name.contains(char::is_control)
@@ -278,7 +292,7 @@ fn run(j: &Job, progress: &Path, metrics: &Metrics) -> Reply {
         {
             return error("LR_JOB_SELECTION", en);
         }
-        if folder_export {
+        if annotated {
             annotations.insert(
                 photo.name.clone(),
                 engine::Annotation {
@@ -308,10 +322,7 @@ fn run(j: &Job, progress: &Path, metrics: &Metrics) -> Reply {
         }
     };
     let cancel = AtomicBool::new(false);
-    let result = if folder_export {
-        let Some(destination) = j.destination.as_deref() else {
-            return error("LR_JOB_FORMAT", en);
-        };
+    if annotated {
         metrics.selection(
             j.photos.iter().filter(|photo| photo.selected).count(),
             j.photos
@@ -320,6 +331,24 @@ fn run(j: &Job, progress: &Path, metrics: &Metrics) -> Reply {
                 .count(),
             j.photos.iter().filter(|photo| photo.ai.is_some()).count(),
         );
+    }
+    let result = if source_export {
+        engine::source_folder_export(
+            engine::SourceFolderRequest {
+                folder: source,
+                preview_directory: j.preview_directory.as_deref(),
+                quality: j.quality.unwrap_or(80),
+                full_snapshot: j.full_snapshot.unwrap_or(false),
+                photos: annotations,
+            },
+            &cancel,
+            metrics,
+            observer,
+        )
+    } else if folder_export {
+        let Some(destination) = j.destination.as_deref() else {
+            return error("LR_JOB_FORMAT", en);
+        };
         engine::folder_export(
             source,
             destination,
@@ -357,8 +386,8 @@ fn run(j: &Job, progress: &Path, metrics: &Metrics) -> Reply {
         || !s.errors.is_empty()
         || s.total == 0
         || s.available_output.is_none()
-        || ((export || folder_export)
-            && (s.total != j.photos.len() || s.generated + s.skipped != s.total));
+        || ((export || folder_export) && s.total != j.photos.len())
+        || ((export || annotated) && s.generated + s.skipped != s.total);
     if !s.failed_files.is_empty()
         && let Ok(mut f) = File::create_new(progress.with_extension("failed"))
     {
@@ -393,11 +422,11 @@ fn run(j: &Job, progress: &Path, metrics: &Metrics) -> Reply {
             "Błędy: {}. Sprawdź raport i ponów generowanie. Nie zmieniono selekcji.",
             s.failed
         ),
-        (false, true, "export" | "folder_export") => format!(
+        (false, true, "export" | "folder_export" | "source_folder") => format!(
             "Previews: {}. Created: {}. Up to date: {}. Quality: {}. Verified: {}.",
             s.total, s.generated, s.skipped, s.quality, s.total
         ),
-        (false, false, "export" | "folder_export") => format!(
+        (false, false, "export" | "folder_export" | "source_folder") => format!(
             "Podglądy: {}. Utworzono: {}. Aktualne: {}. Jakość: {}. Sprawdzono: {}.",
             s.total, s.generated, s.skipped, s.quality, s.total
         ),
@@ -497,6 +526,7 @@ fn bridge(id: &str, direct: Option<(Job, &str)>) -> io::Result<bool> {
                     | "ratings"
                     | "export"
                     | "folder_export"
+                    | "source_folder"
                     | "install"
                     | "check"
             )
@@ -571,6 +601,8 @@ fn call(args: &[&str]) -> io::Result<bool> {
         mode: mode.into(),
         folder: None,
         destination: None,
+        preview_directory: None,
+        full_snapshot: None,
         quality: None,
         photos: Vec::new(),
         release,

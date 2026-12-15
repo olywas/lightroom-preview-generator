@@ -21,6 +21,7 @@ local channelLabels = {
     CURRENT = 'channelCurrent',
     LOCAL_NEWER = 'channelLocalNewer',
     UPDATE = 'channelAvailable',
+    QUEUED = 'channelQueued',
     UNCONFIGURED = 'channelUnconfigured',
     ERROR = 'channelFailed',
 }
@@ -223,6 +224,7 @@ end
 local function rememberCheck(prefs, result)
     local status = result and result.status or 'ERROR'
     if result and result.code == 'LR_UPDATE_LOCAL_NEWER' then status = 'LOCAL_NEWER' end
+    if result and result.code == 'LR_UPDATE_QUEUED' then status = 'QUEUED' end
     prefs.lastCheckVersion = Worker.loadedVersion()
     prefs.lastCheckStatus = status
     prefs.lastCheckDay = status ~= 'ERROR' and os.date('%Y-%m-%d') or nil
@@ -257,10 +259,15 @@ local function manualCheck(context, strings, lang, prefs, id)
     if not checking then rememberCheck(prefs, result) end
     if result.status == 'ERROR' or result.status == 'UNCONFIGURED' then result.updateError = 'check' end
     if result.status ~= 'UPDATE' then return Dialog.showResult(strings, result) end
-    local answer = LrDialogs.confirm(strings.update, result.message .. '\n\n' .. strings.updatePrompt, strings.install, strings.later)
+    local automatic = result.code == 'LR_UPDATE_AUTO_AVAILABLE'
+    local answer = LrDialogs.confirm(strings.update,
+        automatic and result.message or (result.message .. '\n\n' .. strings.updatePrompt),
+        automatic and strings.updateNow or strings.install, strings.later)
     if answer == 'ok' then
         local installed = withProgress(context, strings, lang, Worker.newId(), 'install', nil, nil, result.release)
-        if installed.status == 'CURRENT' or installed.status == 'UNCONFIGURED' then
+        -- The native window owns the remaining progress, cancellation and result.
+        if installed.status == 'OK' and installed.code == 'LR_UPDATE_WINDOW_OPEN' then return end
+        if installed.code == 'LR_UPDATE_QUEUED' or installed.status == 'CURRENT' or installed.status == 'UNCONFIGURED' then
             rememberCheck(prefs, installed)
         elseif installed.status == 'ERROR' then
             installed.updateError = 'install'

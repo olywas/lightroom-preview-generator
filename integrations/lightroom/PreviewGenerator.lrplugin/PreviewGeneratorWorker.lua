@@ -23,16 +23,19 @@ local function jobJson(lang, mode, selection, destination)
     local records = {}
     for _, photo in ipairs(selection.photos) do
         local extra = ''
-        if mode == 'folder_export' then
+        if mode == 'folder_export' or mode == 'source_folder' then
             extra = ',"flag":' .. tostring(photo.flag or 'null')
                 .. ',"ai":' .. (photo.ai == nil and 'null' or tostring(photo.ai))
-            if photo.rendered_name then extra = extra .. ',"rendered_name":' .. jsonString(photo.rendered_name) end
+            if mode == 'folder_export' and photo.rendered_name then
+                extra = extra .. ',"rendered_name":' .. jsonString(photo.rendered_name)
+            end
         end
         records[#records + 1] = string.format('{"name":%s,"rating":%s,"selected":%s%s}',
             jsonString(photo.name), tostring(photo.rating or 'null'), photo.selected and 'true' or 'false', extra)
     end
-    return head .. ',"folder":' .. jsonString(selection.folder)
-        .. ',"destination":' .. (destination and jsonString(destination) or 'null')
+    local output = mode == 'source_folder' and ',"full_snapshot":true,"preview_directory":' .. jsonString(selection.previewDirectory)
+        or ',"destination":' .. (destination and jsonString(destination) or 'null')
+    return head .. ',"folder":' .. jsonString(selection.folder) .. output
         .. ',"quality":' .. tostring(selection.quality or 80) .. ',"photos":[' .. table.concat(records, ',') .. ']}\n'
 end
 
@@ -153,30 +156,65 @@ local function readResult(path, mode, id)
     return result
 end
 
-local function runUpdate(exe, resultPath, id, lang, mode, release)
+-- cmd.exe receives only a validated executable, the SDK temp directory and ASCII tokens.
+-- The two SETs are scoped to this child shell. No change to Windows or Lightroom.
+local function safeUpdateTemp(path)
+    return not path:find('[%z\1-\31\127"%%!&|<>%^]') and #path <= 1800
+end
+
+local function awaitUpdate(path, mode, id, exitCode)
+    -- The worker reserves an empty file before it contacts GitHub. Some launchers
+    -- return 0 immediately. Neither existence alone nor an empty read is completion.
+    local limit = mode == 'install' and 1750 or 400
+    local reserved, lastProblem, stableSince
+    for attempt = 0, limit do
+        local ok, bytes = LrTasks.pcall(LrFileUtils.readFile, path)
+        if ok and type(bytes) == 'string' and #bytes > 0 then
+            if #bytes > 16384 then return nil, 'LR_WORKER_RESULT_INVALID' end
+            local reply = parseResult(bytes, mode, id)
+            local _, lines = bytes:gsub('\n', '')
+            if reply and bytes:sub(-1) == '\n' and lines == (reply.status == 'UPDATE' and 6 or 5) then
+                LrTasks.pcall(LrFileUtils.delete, path)
+                if exitCode == 1 and reply.status ~= 'ERROR' then return nil, 'LR_WORKER_RESULT_INVALID' end
+                return reply
+            end
+            if lastProblem ~= bytes then stableSince = attempt end
+            if attempt - stableSince >= 10 then return nil, 'LR_WORKER_RESULT_INVALID' end
+            reserved, lastProblem = true, bytes
+        elseif LrFileUtils.exists(path) == 'file' then
+            reserved = true
+            if (not ok or type(bytes) ~= 'string') and attempt >= 20 then
+                return nil, 'LR_WORKER_RESULT_UNREADABLE'
+            end
+        end
+        if not reserved then
+            if exitCode == 1 then return nil, 'LR_WORKER_CLI_ERROR_WITHOUT_RESULT' end
+            if attempt >= 50 then break end
+        end
+        if attempt < limit then LrTasks.sleep(0.1) end
+    end
+    return nil, 'LR_UPDATE_RESULT_TIMEOUT'
+end
+
+local function runUpdate(exe, temp, resultPath, id, lang, mode, release)
     if lang ~= 'en' and lang ~= 'pl' then return nil, 'LR_WORKER_CLI_ARGUMENTS_INVALID' end
     if not versionAvailable or not validVersion(pluginVersion) then return nil, 'LR_UPDATE_VERSION_MISMATCH' end
     if mode == 'install' and not validRelease(release) then return nil, 'LR_WORKER_RESULT_INVALID' end
     if LrFileUtils.exists(resultPath) then return nil, 'LR_WORKER_TEMP_COLLISION' end
 
-    -- Quote the complete Windows command. The only operands are validated ASCII tokens.
+    if not safeUpdateTemp(temp) then return nil, 'LR_UPDATE_TEMP_UNSAFE' end
     local args = ' --' .. mode .. ' ' .. id .. ' ' .. lang .. ' ' .. pluginVersion
     if mode == 'install' then args = args .. ' ' .. release end
-    local executed, exitCode = LrTasks.pcall(LrTasks.execute, '""' .. exe .. '"' .. args .. '"')
+    local command = 'set "TMP=' .. temp .. '"&&set "TEMP=' .. temp .. '"&&"' .. exe .. '"' .. args
+    if #command > 8000 then return nil, 'LR_UPDATE_TEMP_UNSAFE' end
+    local executed, exitCode = LrTasks.pcall(LrTasks.execute, command)
     if not executed or type(exitCode) ~= 'number' or exitCode == 9009 then
         return nil, 'LR_WORKER_CLI_START_FAILED'
     end
     -- Exit 2 includes failure to create the result. A file at that path may belong to another invocation.
     if exitCode == 2 then return nil, 'LR_WORKER_CLI_TRANSPORT_FAILED' end
     if exitCode ~= 0 and exitCode ~= 1 then return nil, 'LR_WORKER_CLI_EXIT_FAILED' end
-    if LrFileUtils.exists(resultPath) ~= 'file' then
-        if exitCode == 1 then return nil, 'LR_WORKER_CLI_ERROR_WITHOUT_RESULT' end
-        return nil, 'LR_WORKER_RESULT_MISSING'
-    end
-    local result, code = readResult(resultPath, mode, id)
-    if not result then return nil, code end
-    if (exitCode == 1) ~= (result.status == 'ERROR') then return nil, 'LR_WORKER_RESULT_INVALID' end
-    return result
+    return awaitUpdate(resultPath, mode, id, exitCode)
 end
 
 local function failedNames(path)
@@ -228,7 +266,7 @@ local function run(id, lang, mode, selection, destination, release, updateProgre
     end
     local base = LrPathUtils.child(temp, 'preview-' .. id)
     if mode == 'check' or mode == 'install' then
-        return runUpdate(exe, base .. '.result', id, lang, mode, release)
+        return runUpdate(exe, temp, base .. '.result', id, lang, mode, release)
     end
     if selection and Catalog.pathKey(temp) == Catalog.pathKey(selection.folder) then
         return nil, 'LR_WORKER_TEMP_IS_SOURCE'

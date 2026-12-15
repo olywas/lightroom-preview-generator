@@ -14,7 +14,7 @@ using System.Threading.Tasks;
 using System.Web.Script.Serialization;
 using Microsoft.Win32.SafeHandles;
 
-internal static class PreviewGeneratorUpdate
+internal static partial class PreviewGeneratorUpdate
 {
     private const int ManifestLimit = 64 * 1024;
     private const int PackageLimit = 160 * 1024 * 1024;
@@ -49,6 +49,7 @@ internal static class PreviewGeneratorUpdate
         public Version Installed;
         public Uri Feed;
         public string[] ManifestPins;
+        public bool Automatic;
     }
 
     private class ReleaseState
@@ -64,12 +65,16 @@ internal static class PreviewGeneratorUpdate
         public long Size;
         public DateTimeOffset Expires;
         public string DeliveryMode;
+        public string BundleSha256;
+        public long BundleSize;
         public Dictionary<string, object> Changes;
     }
 
+    [STAThread]
     public static int Main(string[] args)
     {
-        Console.OutputEncoding = Utf8;
+        if (args.Length == 0 && IsRecoveryHost()) return RecoveryMain();
+        if (args.Length > 0 && args[0] == "-Window") return WindowMain(args);
         string language = "pl";
         Dictionary<string, object> result;
         try
@@ -78,14 +83,22 @@ internal static class PreviewGeneratorUpdate
             language = arguments.ContainsKey("-Lang") ? arguments["-Lang"].ToLowerInvariant() : "pl";
             string release;
             arguments.TryGetValue("-Release", out release);
-            result = Run(arguments["-Mode"].ToLowerInvariant(), language, release,
-                Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Release.json"),
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), Receive);
+            string mode = arguments["-Mode"].ToLowerInvariant();
+            string config = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Release.json");
+            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+            var channel = mode == "install" ? ReadConfig(config) : null;
+            result = channel != null && channel.Automatic
+                ? OpenWindow(config, local, language, release)
+                : Run(mode, language, release, config, local, Receive);
         }
         catch (Exception error)
         {
-            string code = error is UpdateFailure ? error.Message : InternalError;
+            string code = error is UpdateFailure || (error is InvalidOperationException &&
+                Regex.IsMatch(error.Message, @"\ALR_UPDATE_[A-Z0-9_]{1,70}\z")) ? error.Message : InternalError;
             string incident = Guid.NewGuid().ToString("N");
+            if (code == WindowError)
+                Record(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "launcher", "launch", code, incident, error);
             result = new Dictionary<string, object>
             {
                 { "status", "ERROR" }, { "code", code }, { "id", incident },
@@ -93,7 +106,9 @@ internal static class PreviewGeneratorUpdate
             };
         }
 
-        Console.WriteLine(Json.Serialize(result));
+        // A Windows GUI process has no console code page, only the worker's stdout pipe.
+        byte[] response = Utf8.GetBytes(Json.Serialize(result) + "\n");
+        using (var output = Console.OpenStandardOutput()) output.Write(response, 0, response.Length);
         return 0;
     }
 
@@ -117,11 +132,17 @@ internal static class PreviewGeneratorUpdate
     }
 
     internal static Dictionary<string, object> Run(string mode, string language, string approved,
-        string configPath, string localAppData, Action<Uri, Stream, long, int> receive)
+        string configPath, string localAppData, Action<Uri, Stream, long, int> receive,
+        Action<string,long,long> report = null, Func<bool> cancel = null)
     {
         if ((mode != "check" && mode != "install") || (language != "pl" && language != "en"))
             throw new UpdateFailure("LR_UPDATE_ARGUMENTS");
+        if (report != null) report("check", 0, 0);
         Channel channel = ReadConfig(configPath);
+#if PG_TRANSITION
+        // Only the one-off, locally initiated bridge reads its payload from assembly resources.
+        if (channel != null) channel.Automatic = true;
+#endif
         if (channel == null)
             return Reply("UNCONFIGURED", "LR_UPDATE_UNCONFIGURED", language);
         if (mode == "install" && !IsHash(approved))
@@ -134,6 +155,24 @@ internal static class PreviewGeneratorUpdate
         string directory = EnsureDirectory(Path.Combine(localAppData, "PreviewGeneratorUpdates"));
         using (AcquireLock(Path.Combine(directory, "update.lock")))
         {
+            Dictionary<string, object> last = null;
+            if (channel.Automatic)
+            {
+                last = PortableApply.ReadApplyStatus(directory);
+                if (last != null && last.ContainsKey("descriptor") && Equals(Property(last, "status"), "ERROR"))
+                    throw new UpdateFailure("LR_UPDATE_APPLY_ROLLBACK");
+                if (last != null)
+                {
+                    var status = Property(last, "status") as string;
+                    if (status == "PENDING" || status == "WAITING" || status == "APPLYING")
+                    {
+                        var pending = Reply(mode == "check" ? "CURRENT" : "OK", "LR_UPDATE_QUEUED", language);
+                        pending["message"] = string.Format(CultureInfo.InvariantCulture, (string)pending["message"],
+                            channel.Installed, ParseVersion(Property(last, "version"), StorageError));
+                        return pending;
+                    }
+                }
+            }
             Release release;
             using (var manifest = new MemoryStream())
             {
@@ -150,31 +189,102 @@ internal static class PreviewGeneratorUpdate
                 throw new UpdateFailure("LR_UPDATE_DOWNGRADE");
             if (previous != null && release.Version == previous.Version && release.Sha256 != previous.Sha256)
                 throw new UpdateFailure("LR_UPDATE_RELEASE_CHANGED");
+#if !PG_TRANSITION
+            // A private transition must not advance the global GitHub high-water mark.
             if (previous == null || release.Version > previous.Version)
                 WriteState(statePath, release);
+#endif
             if (mode == "install" && approved != release.Fingerprint)
                 throw new UpdateFailure("LR_UPDATE_RELEASE_CHANGED");
             if (release.Version == channel.Installed)
                 return VersionReply("CURRENT", "LR_UPDATE_CURRENT", language, channel, release);
             if (release.Version < channel.Installed)
                 return VersionReply("CURRENT", "LR_UPDATE_LOCAL_NEWER", language, channel, release);
+            if (channel.Automatic && !IsHash(release.BundleSha256))
+                throw new UpdateFailure("LR_UPDATE_BUNDLE_MISMATCH");
             if (mode == "check")
             {
-                var result = VersionReply("UPDATE", "LR_UPDATE_AVAILABLE", language, channel, release);
+                var result = VersionReply("UPDATE", channel.Automatic ? "LR_UPDATE_AUTO_AVAILABLE" :
+                    "LR_UPDATE_AVAILABLE", language, channel, release);
                 string message = (string)result["message"];
                 if (release.Changes != null)
                     message += " " + ((string)release.Changes[language]).Trim();
-                result["message"] = message + " " + Message("LR_UPDATE_NEXT_DOWNLOAD", language);
+                if (last != null && Equals(Property(last, "status"), "ERROR") &&
+                    Equals(Property(last, "oldVersion"), channel.Installed.ToString()))
+                {
+                    string code = Property(last, "code") as string;
+                    string id = Property(last, "id") as string;
+                    if (code != null && Regex.IsMatch(code, @"\ALR_UPDATE_APPLY_[A-Z_]{1,48}\z") &&
+                        id != null && Regex.IsMatch(id, @"\A[a-f0-9]{32}\z"))
+                        message += " " + Message(code, language) + " [" + code + " / " + id + "]";
+                }
+                result["message"] = message + " " + Message(channel.Automatic ?
+                    "LR_UPDATE_NEXT_AUTO" : "LR_UPDATE_NEXT_DOWNLOAD", language);
                 result["release"] = release.Fingerprint;
                 result["version"] = release.Version.ToString();
                 return result;
             }
 
+            if (channel.Automatic)
+            {
+                if (report == null || cancel == null)
+                    throw new UpdateFailure("LR_UPDATE_WINDOW_REQUIRED");
+                report("version:" + channel.Installed + ">" + release.Version, 0, 0);
+                InstallSignedPlugin(configPath, directory, channel, release, receive, report, cancel);
+                var installed = VersionReply("OK", "LR_UPDATE_INSTALLED", language, channel, release);
+                installed["version"] = release.Version.ToString();
+                return installed;
+            }
             string downloads = EnsureDirectory(Path.Combine(directory, "downloads"));
             SaveInstaller(channel, release, downloads, receive);
             var downloaded = VersionReply("OK", "LR_UPDATE_DOWNLOADED", language, channel, release);
             downloaded["output"] = downloads;
             return downloaded;
+        }
+    }
+
+    // The CMS covers the complete payload. Never execute a downloaded setup or fall back
+    // to the legacy download channel when the signature or the approved release disagrees.
+    private static void InstallSignedPlugin(string configPath, string stateDirectory, Channel channel,
+        Release release, Action<Uri, Stream, long, int> receive, Action<string,long,long> report, Func<bool> cancel)
+    {
+        var address = new Uri(channel.Feed, "PreviewGenerator-Update-" + release.Version + ".p7m");
+        byte[] zip;
+#if PG_TRANSITION
+        const string transfer = "read";
+#else
+        const string transfer = "download";
+#endif
+        using (var signed = new ProgressBuffer(transfer, release.BundleSize, report, cancel))
+        {
+            receive(address, signed, release.BundleSize, 120000);
+            if (signed.Length != release.BundleSize) throw new UpdateFailure(DownloadSizeError);
+            report("verify", 0, 0);
+            var bytes = signed.ToArray();
+            if (Hash(bytes) != release.BundleSha256) throw new UpdateFailure("LR_UPDATE_BUNDLE_MISMATCH");
+            try { zip = VerifyCms(bytes, channel.ManifestPins, DateTimeOffset.UtcNow); }
+            catch (UpdateFailure) { throw new UpdateFailure("LR_UPDATE_BUNDLE_SIGNATURE"); }
+        }
+        if (DateTimeOffset.UtcNow >= release.Expires) throw new UpdateFailure("LR_UPDATE_FEED_EXPIRED");
+        var updates = new FileInfo(configPath).Directory;
+        if (updates == null || updates.Name != "updates" || updates.Parent == null || updates.Parent.Name != "bin" ||
+            updates.Parent.Parent == null || updates.Parent.Parent.Name != "PreviewGenerator.lrplugin" ||
+            updates.Parent.Parent.Parent == null) throw new UpdateFailure("LR_UPDATE_APPLY_PATH");
+        var plugin = updates.Parent.Parent;
+        string stage = Path.Combine(plugin.Parent.FullName, ".pg-stage-" + Guid.NewGuid().ToString("N"));
+        report("extract", 0, 0);
+        string hash = PortableBundle.Extract(zip, stage, release.Version.ToString(), release.Sha256,
+            channel.Feed.AbsoluteUri, channel.ManifestPins);
+        try
+        {
+            if (cancel()) throw new OperationCanceledException();
+            PortableApply.ApplyVisible(plugin.FullName, stage, channel.Installed.ToString(),
+                release.Version.ToString(), hash, stateDirectory, report, cancel);
+        }
+        catch (Exception failure)
+        {
+            if (!Equals(failure.Data["preserveStage"], true)) PortableApply.DiscardStage(stage, hash);
+            throw;
         }
     }
 
@@ -255,7 +365,9 @@ internal static class PreviewGeneratorUpdate
                 !Uri.TryCreate(address, UriKind.Absolute, out uri) ||
                 uri.HostNameType != UriHostNameType.Dns || uri.IsLoopback)
                 throw new UpdateFailure(ConfigError);
-            return new Channel { Installed = installed, Feed = uri, ManifestPins = pins };
+            object automatic = Property(config, "automaticPluginUpdate");
+            if (config.ContainsKey("automaticPluginUpdate") && !(automatic is bool)) throw new UpdateFailure(ConfigError);
+            return new Channel { Installed = installed, Feed = uri, ManifestPins = pins, Automatic = Equals(automatic, true) };
         }
         catch (Exception)
         {
@@ -317,6 +429,14 @@ internal static class PreviewGeneratorUpdate
             release.DeliveryMode = data.ContainsKey("deliveryMode") ? data["deliveryMode"] as string : "install";
             if (release.DeliveryMode != "download" && release.DeliveryMode != "install")
                 throw new UpdateFailure(ManifestError);
+            if (data.ContainsKey("bundleSha256") || data.ContainsKey("bundleSize"))
+            {
+                release.BundleSha256 = Property(data, "bundleSha256") as string;
+                object length = Property(data, "bundleSize");
+                if (!IsHash(release.BundleSha256) || !(length is int) || (int)length <= 0 ||
+                    (int)length > PackageLimit + ManifestLimit) throw new UpdateFailure(ManifestError);
+                release.BundleSize = (int)length;
+            }
             if (data.ContainsKey("changes"))
             {
                 release.Changes = data["changes"] as Dictionary<string, object>;
@@ -679,9 +799,13 @@ internal static class PreviewGeneratorUpdate
         };
     }
 
-    private static string Message(string code, string language)
+    internal static string Message(string code, string language)
     {
-        return Messages[code][language == "en" ? 1 : 0];
+        string[] pair;
+        if (!Messages.TryGetValue(code, out pair))
+            pair = Messages[code.StartsWith("LR_UPDATE_APPLY_", StringComparison.Ordinal)
+                ? "LR_UPDATE_APPLY_FAILED" : InternalError];
+        return pair[language == "en" ? 1 : 0];
     }
 
     private static Dictionary<string, object> VersionReply(string status, string code, string language,
@@ -723,6 +847,171 @@ internal static class PreviewGeneratorUpdate
             {
                 "Używasz Preview Generator {0}. To wersja nowsza niż {1} dostępna {2}.",
                 "You are using Preview Generator {0}. This is newer than version {1} available {2}."
+            }
+        },
+        { "LR_UPDATE_AUTO_AVAILABLE", new[]
+            {
+                "Używasz Preview Generator {0}. Dostępna wersja {2} to {1}.",
+                "You are using Preview Generator {0}. Version {1} is available {2}."
+            }
+        },
+        { "LR_UPDATE_RECOVERY_CLOSE", new[] {
+            "Zamknij Lightroom Classic i poczekaj na zakończenie generowania podglądów.",
+            "Close Lightroom Classic and wait for preview generation to finish." } },
+        { "LR_UPDATE_SETUP_STORAGE", new[] {
+            "Sprawdź wolne miejsce i dostęp do folderu tymczasowego oraz folderu wtyczki. Spróbuj ponownie.",
+            "Check free space and access to the temporary and plug-in folders. Try again." } },
+        { "LR_UPDATE_SETUP_RESOURCES", new[] {
+            "Brakuje składnika instalatora. Pobierz pełny plik instalacyjny ponownie.",
+            "A setup component is missing. Download the full installer again." } },
+        { "LR_UPDATE_SETUP_HASH", new[] {
+            "Zawartość pakietu nie zgadza się z sumą kontrolną. Pobierz ponownie instalator od wydawcy.",
+            "The package checksum does not match. Download the installer again from the publisher." } },
+        { "LR_UPDATE_SETUP_FINISH", new[] {
+            "Pliki wtyczki zaktualizowano. Nie udało się dokończyć rejestracji lub dodania presetu. Zamknij Lightroom i uruchom Napraw.",
+            "Plug-in files were updated. Registration or preset setup did not finish. Close Lightroom and run Repair." } },
+        { "LR_UPDATE_SETUP_LEGACY_CONFLICT", new[] {
+            "Obok HayFoto jest już PreviewGenerator.lrplugin. Wskaż bieżącą wtyczkę w Menedżerze wtyczek.",
+            "PreviewGenerator.lrplugin already exists next to HayFoto. Check the active location in Plug-in Manager." } },
+        { "LR_UPDATE_SETUP_LEGACY_MISSING", new[] {
+            "Nie znaleziono starego folderu HayFoto.lrplugin.",
+            "The previous HayFoto.lrplugin folder was not found." } },
+        { "LR_UPDATE_SETUP_PATH", new[] {
+            "Wybierz folder PreviewGenerator.lrplugin w dostępnej lokalizacji. Sprawdź, czy nie należy do innej wtyczki.",
+            "Choose an accessible PreviewGenerator.lrplugin folder. Make sure it does not belong to another plug-in." } },
+        { "LR_UPDATE_SETUP_CHANGED", new[] {
+            "Folder zmienił się po wybraniu. Sprawdź lokalizację i wersję przed ponowieniem.",
+            "The destination changed after selection. Check the path and version before trying again." } },
+        { "LR_UPDATE_SETUP_DOWNGRADE", new[] {
+            "W tym folderze jest nowsza wersja. Zachowaj ją lub pobierz aktualny instalator.",
+            "This folder contains a newer version. Keep it or download the latest installer." } },
+        { "LR_UPDATE_SETUP_ENGINE", new[] {
+            "Instalator nie zakończył pracy poprawnie. Sprawdź dostęp do folderu tymczasowego i spróbuj ponownie.",
+            "Setup did not finish normally. Check access to your temporary folder and try again." } },
+        { "LR_UPDATE_SETUP_PRESET", new[] {
+            "Instalator wycofał pliki wtyczki po błędzie zapisu presetu „Oryginały RAW + WebP”. Sprawdź dostęp do folderu presetów eksportu Lightroom Classic i wybierz „Ponów”.",
+            "Setup removed the newly installed plug-in after it could not save the RAW + WebP Originals preset. Check access to the Lightroom Classic export presets folder and select Retry." } },
+        { "LR_UPDATE_SETUP_PRESET_RETAINED", new[] {
+            "Wtyczka jest zainstalowana. Nie udało się dodać presetu „Oryginały RAW + WebP”. Możesz zaimportować go ręcznie w Lightroom Classic z folderu ExportPresets wewnątrz folderu wtyczki.",
+            "The plug-in is installed. Setup could not add the RAW + WebP Originals preset. You can import it manually into Lightroom Classic from the ExportPresets folder inside the plug-in folder." } },
+        { "LR_UPDATE_SETUP_VALIDATION", new[] {
+            "Nie udało się potwierdzić kompletności plików po instalacji. Zachowaj kopię i ponów instalację.",
+            "The installed files could not be verified. Keep the backup and retry setup." } },
+        { "LR_UPDATE_SETUP_ARCHIVE", new[] {
+            "Pakiet wtyczki ma nieprawidłową strukturę. Pobierz instalator ponownie.",
+            "The plug-in package structure is invalid. Download the installer again." } },
+        { "LR_UPDATE_WINDOW_OPEN", new[] { "Otwarto okno aktualizacji.", "The update window is open." } },
+        { "LR_UPDATE_WINDOW_REQUIRED", new[] { "Uruchom aktualizację z menu wtyczki.", "Start the update from the plug-in menu." } },
+        { "LR_UPDATE_WINDOW_START", new[] {
+            "Nie udało się otworzyć okna aktualizacji. Sprawdź dostęp do folderu lokalnego i ponów próbę.",
+            "Could not open the updater. Check access to your local data folder and retry." } },
+        { "LR_UPDATE_INSTALLED", new[] { "Zainstalowano Preview Generator {1}.", "Installed Preview Generator {1}." } },
+        { "LR_UPDATE_NEXT_AUTO", new[]
+            {
+                "W osobnym oknie zobaczysz postęp pobierania i weryfikacji. Zamknij Lightroom Classic, gdy okno o to poprosi. Instalacja zakończy się automatycznie.",
+                "A separate window will show the download and verification progress. Close Lightroom Classic when prompted. Installation will finish automatically."
+            }
+        },
+        { "LR_UPDATE_QUEUED", new[]
+            {
+                "Teraz działa Preview Generator {0}. Wersja {1} jest pobrana i sprawdzona. Możesz pracować dalej. Zainstaluje się automatycznie po zamknięciu Lightroom Classic.",
+                "Preview Generator {0} is running. Version {1} is downloaded and verified. Keep working. It will install automatically when Lightroom Classic closes."
+            }
+        },
+        { "LR_UPDATE_BUNDLE_SIGNATURE", new[]
+            {
+                "Nie udało się potwierdzić podpisu aktualizacji. Pliki wtyczki pozostały bez zmian. Spróbuj ponownie później.",
+                "The update signature could not be verified. Your plug-in was not changed. Try again later."
+            }
+        },
+        { "LR_UPDATE_BUNDLE_FORMAT", new[]
+            {
+                "Paczka aktualizacji jest niekompletna lub ma nieprawidłową strukturę. Zgłoś błąd wydawcy.",
+                "The update package is incomplete or malformed. Contact the publisher."
+            }
+        },
+        { "LR_UPDATE_BUNDLE_MISMATCH", new[]
+            {
+                "Pobrana wtyczka nie pasuje do zatwierdzonego wydania. Sprawdź aktualizacje ponownie.",
+                "The plug-in does not match the approved release. Check for updates again."
+            }
+        },
+        { "LR_UPDATE_APPLY_FAILED", new[]
+            {
+                "Nie udało się zakończyć instalacji. Sprawdź dostęp do folderu wtyczki i ponów aktualizację.",
+                "Installation could not finish. Check access to the plug-in folder and retry."
+            }
+        },
+        { "LR_UPDATE_APPLY_INTERRUPTED", new[]
+            {
+                "Poprzednia instalacja została przerwana. Ponów aktualizację.",
+                "The previous installation was interrupted. Retry the update."
+            }
+        },
+        { "LR_UPDATE_APPLY_OWNER", new[]
+            {
+                "Nie potwierdzono, że folder należy do Preview Generator. Sprawdź ścieżkę w Menedżerze wtyczek.",
+                "The plug-in folder ownership check failed. Check its location in Plug-in Manager."
+            }
+        },
+        { "LR_UPDATE_APPLY_VERSION", new[]
+            {
+                "Nie można potwierdzić wersji wtyczki. Sprawdź jej ścieżkę w Menedżerze wtyczek.",
+                "Setup cannot verify the plug-in version. Check its location in Plug-in Manager."
+            }
+        },
+        { "LR_UPDATE_APPLY_HASH", new[]
+            {
+                "Wykryto zmianę pobranych plików. Pobierz aktualizację ponownie.",
+                "The downloaded files changed. Download the update again."
+            }
+        },
+        { "LR_UPDATE_APPLY_PATH", new[]
+            {
+                "Nie można bezpiecznie zapisać wtyczki w tym miejscu. Sprawdź ścieżkę w Menedżerze wtyczek.",
+                "Cannot safely update the plug-in here. Check its location in Plug-in Manager."
+            }
+        },
+        { "LR_UPDATE_APPLY_START", new[]
+            {
+                "Nie udało się uruchomić instalacji w tle. Sprawdź uprawnienia do folderu aplikacji i ponów próbę.",
+                "The background installer could not start. Check app folder permissions and try again."
+            }
+        },
+        { "LR_UPDATE_APPLY_BUSY", new[]
+            {
+                "Inna aktualizacja już trwa. Poczekaj na jej zakończenie.",
+                "Another update is already running. Wait for it to finish."
+            }
+        },
+        { "LR_UPDATE_APPLY_ROLLBACK", new[]
+            {
+                "Zamknij Lightroom. Jeśli brakuje menu wtyczki, uruchom %LOCALAPPDATA%\\PreviewGeneratorUpdates\\PreviewGenerator-Recovery.exe. Zachowaj kopię zapasową.",
+                "Close Lightroom. If the plug-in menu is missing, run %LOCALAPPDATA%\\PreviewGeneratorUpdates\\PreviewGenerator-Recovery.exe. Keep the backup."
+            }
+        },
+        { "LR_UPDATE_APPLY_TIMEOUT", new[]
+            {
+                "Po 24 godzinach Lightroom nadal działał. Ponów aktualizację, kiedy będziesz kończyć pracę.",
+                "Lightroom was still running after 24 hours. Retry the update when finishing your work."
+            }
+        },
+        { "LR_UPDATE_APPLY_REGISTRY", new[]
+            {
+                "Nie udało się zapisać numeru wersji w Windows. Sprawdź uprawnienia bieżącego konta i ponów próbę.",
+                "Could not register the version in Windows. Check your account permissions and retry."
+            }
+        },
+        { "LR_UPDATE_APPLY_SWAP", new[]
+            {
+                "Nie można było podmienić wtyczki. Zamknij programy używające jej plików i ponów aktualizację.",
+                "Could not replace the plug-in. Close applications using its files and retry."
+            }
+        },
+        { "LR_UPDATE_APPLY_PROCESS", new[]
+            {
+                "Nie udało się sprawdzić, czy Lightroom zakończył pracę. Ponów aktualizację.",
+                "Could not tell whether Lightroom had closed. Retry the update."
             }
         },
         { "LR_UPDATE_NEXT_DOWNLOAD", new[]

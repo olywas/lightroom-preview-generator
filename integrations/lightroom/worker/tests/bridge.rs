@@ -260,13 +260,23 @@ fn native_update_error_uses_the_lightroom_job_id_in_the_report() {
     let compiled = Command::new(compiler)
         .args([
             "/nologo",
-            "/target:exe",
+            "/target:winexe",
             "/platform:x64",
             "/codepage:65001",
             "/reference:System.Security.dll",
             "/reference:System.Web.Extensions.dll",
+            "/reference:System.IO.Compression.dll",
+            "/reference:System.Windows.Forms.dll",
+            "/reference:System.Drawing.dll",
         ])
         .arg(format!("/out:{}", client.display()))
+        .arg(source.with_file_name("PortableApply.cs"))
+        .arg(source.with_file_name("PortableBundle.cs"))
+        .arg(source.with_file_name("WindowHost.cs"))
+        .arg(source.with_file_name("UpdateWindow.cs"))
+        .arg(source.with_file_name("WindowChrome.cs"))
+        .arg(source.with_file_name("WindowsFolderPicker.cs"))
+        .arg(source.with_file_name("FluentControls.cs"))
         .arg(source)
         .output()
         .unwrap();
@@ -509,6 +519,356 @@ fn folder_export_includes_unselected_and_uncatalogued_photos_and_tracks_the_rena
     assert_eq!(reply[0], "OK", "{reply:?}");
     assert!(reply[2].contains("Utworzono: 1. Aktualne: 2."));
     assert!(missing.is_file());
+}
+
+#[test]
+fn source_folder_indexes_all_originals_and_refreshes_only_their_annotations() {
+    let profile = tempfile::tempdir().unwrap();
+    let source = profile.path().join("source");
+    fs::create_dir(&source).unwrap();
+    let fixture = include_bytes!("../../../../tests/fixtures/gradient-landscape.jpg");
+    for name in [
+        "chosen.jpg",
+        "chosen.jpeg",
+        "rejected.jpg",
+        "uncatalogued.jpg",
+    ] {
+        fs::write(source.join(name), fixture).unwrap();
+    }
+    fs::write(source.join("sidecar.xmp"), b"not a photo").unwrap();
+    let originals = || {
+        [
+            "chosen.jpg",
+            "chosen.jpeg",
+            "rejected.jpg",
+            "uncatalogued.jpg",
+            "sidecar.xmp",
+        ]
+        .map(|name| {
+            let file = source.join(name);
+            (
+                fs::read(&file).unwrap(),
+                fs::metadata(file).unwrap().modified().unwrap(),
+            )
+        })
+    };
+    let original_state = originals();
+    let mut job = json!({
+        "version":1,"lang":"pl","mode":"source_folder","folder":source,
+        "preview_directory":".previews-local-sesja_2","quality":73,"photos":[
+            {"name":"chosen.jpg","rating":3,"selected":true,"flag":1,"ai":true},
+            {"name":"chosen.jpeg","rating":3,"selected":true,"flag":1,"ai":true},
+            {"name":"rejected.jpg","rating":2,"selected":false,"flag":-1,"ai":false}
+        ]
+    });
+    let reply = call_in(profile.path(), ID, job.clone());
+    assert_eq!(
+        (&reply[0][..], &reply[1][..]),
+        ("OK", "LR_JOB_DONE"),
+        "{reply:?}"
+    );
+    assert!(reply[2].contains("Utworzono: 4. Aktualne: 0."));
+    let output = source.join(".previews-local-sesja_2");
+    assert_eq!(Path::new(&reply[3]), output);
+    assert!(!source.join(".previews-local").exists());
+    let index = || -> Value {
+        serde_json::from_slice(
+            &fs::read(output.join("manifest-00000000000000000001.json")).unwrap(),
+        )
+        .unwrap()
+    };
+    let saved = index();
+    assert_eq!(saved["schema"], "kadrproof-manifest");
+    assert_eq!(saved["version"], 3);
+    assert_eq!(saved["quality"], 73);
+    assert!(saved["lightroom"].get("rendered").is_none());
+    assert_eq!(
+        saved["lightroom"]["files"]["chosen.jpg"],
+        json!({"rating":3,"selected":true,"flag":1,"ai":true})
+    );
+    assert_eq!(
+        saved["lightroom"]["files"]["rejected.jpg"],
+        json!({"rating":2,"selected":false,"flag":-1,"ai":false})
+    );
+    assert_eq!(
+        saved["lightroom"]["files"]["uncatalogued.jpg"],
+        json!({"rating":null,"selected":false,"flag":null,"ai":null})
+    );
+    assert_eq!(
+        saved["display_names"],
+        json!({
+            "chosen.jpg":"chosen.jpg__AI__3gw.webp",
+            "chosen.jpeg":"chosen.jpeg__AI__3gw.webp",
+            "rejected.jpg":"rejected.jpg__POZA_AI__ODRZUCONE__2gw.webp",
+            "uncatalogued.jpg":"uncatalogued.jpg__AI_NIEZNANE__OCENA_NIEZNANA.webp"
+        })
+    );
+    let files = saved["files"].as_object().unwrap();
+    assert_eq!(files.len(), 4);
+    let previews = || {
+        files
+            .values()
+            .map(|record| {
+                let file = output.join(record["preview"].as_str().unwrap());
+                let body = fs::read(&file).unwrap();
+                assert_eq!(&body[8..12], b"WEBP");
+                (body, fs::metadata(file).unwrap().modified().unwrap())
+            })
+            .collect::<Vec<_>>()
+    };
+    let preview_state = previews();
+    job["quality"] = json!(90);
+    job["photos"] = json!([
+        {"name":"chosen.jpg","rating":1,"selected":false,"flag":-1,"ai":false},
+        {"name":"chosen.jpeg","rating":0,"selected":false,"flag":-1,"ai":true},
+        {"name":"uncatalogued.jpg","rating":5,"selected":true,"flag":1,"ai":true}
+    ]);
+    let reply = call_in(profile.path(), "39268601-ff1a-4984-adb2-543b967df841", job);
+    assert_eq!(
+        (&reply[0][..], &reply[1][..]),
+        ("OK", "LR_JOB_DONE"),
+        "{reply:?}"
+    );
+    assert!(reply[2].contains("Utworzono: 0. Aktualne: 4."));
+    assert!(reply[2].contains("Jakość: 73. Sprawdzono: 4."));
+    let refreshed = index();
+    assert_eq!(refreshed["quality"], 73);
+    assert_eq!(refreshed["files"], saved["files"]);
+    assert_eq!(
+        refreshed["lightroom"]["files"]["uncatalogued.jpg"],
+        json!({"rating":5,"selected":true,"flag":1,"ai":true})
+    );
+    assert_eq!(
+        refreshed["lightroom"]["files"]["chosen.jpg"],
+        json!({"rating":1,"selected":false,"flag":-1,"ai":false})
+    );
+    assert_eq!(
+        refreshed["lightroom"]["files"]["rejected.jpg"],
+        json!({"rating":2,"selected":false,"flag":-1,"ai":false})
+    );
+    assert_eq!(
+        refreshed["display_names"],
+        json!({
+            "chosen.jpg":"chosen.jpg__POZA_AI__ODRZUCONE__1gw.webp",
+            "chosen.jpeg":"chosen.jpeg__AI__ODRZUCONE__0gw.webp",
+            "rejected.jpg":"rejected.jpg__POZA_AI__ODRZUCONE__2gw.webp",
+            "uncatalogued.jpg":"uncatalogued.jpg__AI__5gw.webp"
+        })
+    );
+    assert_eq!(fs::read_dir(&output).unwrap().count(), 5);
+    assert_eq!(fs::read_dir(&source).unwrap().count(), 6);
+    assert_eq!(previews(), preview_state);
+    assert_eq!(originals(), original_state);
+}
+
+#[test]
+fn source_folder_keeps_known_ai_when_refreshing_ratings_without_an_ai_source() {
+    let profile = tempfile::tempdir().unwrap();
+    let source = profile.path().join("source");
+    fs::create_dir(&source).unwrap();
+    let landscape = include_bytes!("../../../../tests/fixtures/gradient-landscape.jpg");
+    for name in ["ai.jpg", "non-ai.jpg", "replaced.jpg"] {
+        fs::write(source.join(name), landscape).unwrap();
+    }
+    let mut job = json!({
+        "version":1,"lang":"en","mode":"source_folder","folder":source,"photos":[
+            {"name":"ai.jpg","rating":3,"selected":true,"ai":true},
+            {"name":"non-ai.jpg","rating":2,"selected":false,"ai":false},
+            {"name":"replaced.jpg","rating":1,"selected":false,"ai":true}
+        ]
+    });
+    let reply = call_in(profile.path(), ID, job.clone());
+    assert_eq!(reply[0], "OK", "{reply:?}");
+
+    let replacement = source.join("replacement.tmp");
+    fs::write(
+        &replacement,
+        include_bytes!("../../../../tests/fixtures/gradient-portrait.jpg"),
+    )
+    .unwrap();
+    fs::rename(replacement, source.join("replaced.jpg")).unwrap();
+    job["photos"] = json!([
+        {"name":"ai.jpg","rating":5,"selected":true,"ai":null},
+        {"name":"non-ai.jpg","rating":4,"selected":false,"ai":null},
+        {"name":"replaced.jpg","rating":3,"selected":false,"ai":null}
+    ]);
+    let reply = call_in(profile.path(), "39268601-ff1a-4984-adb2-543b967df841", job);
+    assert_eq!(reply[0], "OK", "{reply:?}");
+    let index: Value = serde_json::from_slice(
+        &fs::read(source.join(".previews-local/manifest-00000000000000000001.json")).unwrap(),
+    )
+    .unwrap();
+    let photos = &index["lightroom"]["files"];
+    assert_eq!(photos["ai.jpg"]["ai"], true);
+    assert_eq!(photos["ai.jpg"]["rating"], 5);
+    assert_eq!(photos["non-ai.jpg"]["ai"], false);
+    assert_eq!(photos["non-ai.jpg"]["rating"], 4);
+    assert!(photos["replaced.jpg"]["ai"].is_null());
+    assert_eq!(photos["replaced.jpg"]["rating"], 3);
+    assert_eq!(
+        index["display_names"],
+        json!({
+            "ai.jpg":"ai.jpg__AI__5gw.webp",
+            "non-ai.jpg":"non-ai.jpg__POZA_AI__4gw.webp",
+            "replaced.jpg":"replaced.jpg__AI_NIEZNANE__3gw.webp"
+        })
+    );
+}
+
+#[test]
+fn source_folder_rejects_an_extra_original_when_lightroom_supplies_a_full_snapshot() {
+    let profile = tempfile::tempdir().unwrap();
+    let source = profile.path().join("source");
+    fs::create_dir(&source).unwrap();
+    let fixture = include_bytes!("../../../../tests/fixtures/gradient-landscape.jpg");
+    fs::write(source.join("original.jpg"), fixture).unwrap();
+    let mut job = json!({
+        "version":1,"lang":"en","mode":"source_folder","folder":source,"full_snapshot":true,
+        "photos":[{"name":"original.jpg","rating":2,"selected":true,"ai":true}]
+    });
+    let reply = call_in(profile.path(), ID, job.clone());
+    assert_eq!(reply[0], "OK", "{reply:?}");
+    let output = source.join(".previews-local");
+    let manifest = output.join("manifest-00000000000000000001.json");
+    let published = fs::read(&manifest).unwrap();
+
+    fs::write(source.join("added.jpg"), fixture).unwrap();
+    job["photos"][0]["rating"] = json!(5);
+    let reply = call_in(profile.path(), "39268601-ff1a-4984-adb2-543b967df841", job);
+    assert_eq!(
+        (&reply[0][..], &reply[1][..]),
+        ("ERROR", "LR_SELECTION_NAMES"),
+        "{reply:?}"
+    );
+    assert_eq!(fs::read(manifest).unwrap(), published);
+    assert_eq!(fs::read_dir(output).unwrap().count(), 2);
+}
+
+#[test]
+fn source_folder_uses_the_default_without_catalog_annotations() {
+    let profile = tempfile::tempdir().unwrap();
+    let source = profile.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(
+        source.join("original.jpg"),
+        include_bytes!("../../../../tests/fixtures/gradient-landscape.jpg"),
+    )
+    .unwrap();
+    let reply = call_in(
+        profile.path(),
+        ID,
+        json!({
+            "version":1,"lang":"en","mode":"source_folder","folder":source,"photos":[]
+        }),
+    );
+    assert_eq!(
+        (&reply[0][..], &reply[1][..]),
+        ("OK", "LR_JOB_DONE"),
+        "{reply:?}"
+    );
+    assert_eq!(Path::new(&reply[3]), source.join(".previews-local"));
+}
+
+#[test]
+fn classic_ratings_refresh_preserves_ai_and_flags_from_a_source_folder() {
+    let profile = tempfile::tempdir().unwrap();
+    let source = profile.path().join("source");
+    fs::create_dir(&source).unwrap();
+    fs::write(
+        source.join("chosen.jpg"),
+        include_bytes!("../../../../tests/fixtures/gradient-landscape.jpg"),
+    )
+    .unwrap();
+    let reply = call_in(
+        profile.path(),
+        ID,
+        json!({
+            "version":1,"lang":"pl","mode":"source_folder","folder":source,
+            "photos":[{"name":"chosen.jpg","rating":3,"selected":true,"flag":1,"ai":true}]
+        }),
+    );
+    assert_eq!(reply[0], "OK", "{reply:?}");
+    let output = source.join(".previews-local");
+    let manifest = output.join("manifest-00000000000000000001.json");
+    let mut legacy: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    legacy.as_object_mut().unwrap().remove("display_names");
+    fs::write(&manifest, serde_json::to_vec(&legacy).unwrap()).unwrap();
+
+    let preview = output.join(legacy["files"]["chosen.jpg"]["preview"].as_str().unwrap());
+    let before = fs::read(&preview).unwrap();
+    let modified = fs::metadata(&preview).unwrap().modified().unwrap();
+    let ratings_job = json!({
+        "version":1,"lang":"pl","mode":"ratings","folder":source,
+        "photos":[{"name":"chosen.jpg","rating":3,"selected":true}]
+    });
+    let reply = call_in(
+        profile.path(),
+        "39268601-ff1a-4984-adb2-543b967df841",
+        ratings_job.clone(),
+    );
+    assert_eq!(reply[0], "OK", "{reply:?}");
+    let index: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    assert_eq!(index["lightroom"], legacy["lightroom"]);
+    assert_eq!(
+        index["display_names"],
+        json!({"chosen.jpg":"chosen.jpg__AI__3gw.webp"})
+    );
+
+    let mut ratings_job = ratings_job;
+    ratings_job["photos"][0]["rating"] = json!(4);
+    let reply = call_in(
+        profile.path(),
+        "4f463170-fac9-4478-b587-4d024394c029",
+        ratings_job,
+    );
+    assert_eq!(reply[0], "OK", "{reply:?}");
+    let index: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    assert_eq!(
+        index["lightroom"]["files"]["chosen.jpg"],
+        json!({"rating":4,"selected":true,"flag":1,"ai":true})
+    );
+    assert_eq!(
+        index["display_names"],
+        json!({"chosen.jpg":"chosen.jpg__AI__4gw.webp"})
+    );
+    assert_eq!(index["files"], legacy["files"]);
+    assert_eq!(fs::read(&preview).unwrap(), before);
+    assert_eq!(
+        fs::metadata(&preview).unwrap().modified().unwrap(),
+        modified
+    );
+    assert_eq!(fs::read_dir(&output).unwrap().count(), 2);
+}
+
+#[test]
+fn source_folder_rejects_names_outside_the_preview_directory_contract() {
+    for name in [
+        ".previews-local-../sibling",
+        ".previews-local-",
+        ".previews-local-_name",
+        ".previews-local-UPPER",
+        ".previews-local-123456789012345678901234567890123",
+        "..\\originals",
+    ] {
+        let profile = tempfile::tempdir().unwrap();
+        let source = profile.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("original.jpg"), b"unused").unwrap();
+        let reply = call_in(
+            profile.path(),
+            ID,
+            json!({
+                "version":1,"lang":"pl","mode":"source_folder","folder":source,
+                "preview_directory":name,"photos":[{"name":"original.jpg","selected":true}]
+            }),
+        );
+        assert_eq!(
+            (&reply[0][..], &reply[1][..]),
+            ("ERROR", "LR_OUTPUT_NAME"),
+            "{reply:?}"
+        );
+        assert_eq!(fs::read_dir(&source).unwrap().count(), 1);
+    }
 }
 
 #[test]

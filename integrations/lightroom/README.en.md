@@ -1,8 +1,40 @@
 # Preview Generator for Lightroom Classic
 
-[Polski](README.md) · **English** · Preview build 1.5.0 for Windows x64 and Lightroom Classic 15
+[Polski](README.md) · **English** · 1.8.5 for Windows x64 and Lightroom Classic 15
 
 Preview Generator creates WebP previews of exported photos or a complete folder. It records the current selection and star ratings separately. Files stay on the drive you choose. You can work offline without a website account.
+
+[Download version 1.8.5 for Windows x64](https://github.com/olywas/lightroom-preview-generator/releases/tag/v1.8.5)
+
+## Shared setup window in 1.8.5
+
+Run **PreviewGenerator-Setup-1.8.5-x64.exe** from the release page to install, upgrade or repair the plug-in. It supports a direct upgrade from the original HayFoto 0.1.0 and Preview Generator 0.1.1 and 0.1.2 releases, even when their built-in updater fails.
+
+On first use, the export destination defaults to **At source, no copies**. Check this setting if Lightroom restores an older choice. The bundled **Oryginały RAW + WebP** preset explicitly requests copies.
+
+1. Start the 1.8.5 installer. Check the detected folder and version. If you added the plug-in manually, choose the same folder shown in **File → Plug-in Manager**. A new destination creates a separate installation.
+2. Choose **Update**. The same version offers **Repair**. A new installation offers **Install**. For later signed updates, choose **Library → Plug-in Extras → Preview Generator – Check for updates → Update**. The window downloads and verifies the package after that one confirmation.
+3. When prompted, save your work, allow preview generation to finish and close Lightroom Classic. Leave the installer open. It resumes automatically. You can cancel before files are replaced. Once it confirms success, reopen Lightroom Classic and check the version in Plug-in Manager.
+
+If a swap is interrupted, run the same installer again. For an interrupted in-app update, you can also use the recovery program described below. Keep the backup beside the plug-in and the code and incident ID from the window. If the release has changed, check for updates again. This test installer has no Authenticode signature. Automatic updates use CMS-signed packages.
+
+## Previews alongside originals
+
+In Export, choose **Preview Generator → At source, no copies**. The generator processes every supported photo in one folder, including those outside the Lightroom catalog. Originals remain unchanged. Leave **WebP folder** at `.previews-local` or choose a name such as `.previews-local-studio`. Changing the name creates a separate set.
+
+### Checking counts after Assisted Culling
+
+**Photos on disk** counts supported RAW and JPEG files directly in the folder. **Details** breaks down files, folders, XMP and other extensions. Windows may hide some items. **In Lightroom** counts original photos matched to that folder. **Starred** counts matched photos rated from one to five stars. The current export selection and the Lightroom reject flag have separate counts.
+
+**AI selection → Auto from catalog** is the default. When the folder scan is complete and Lightroom contains only some of its supported photos, the plug-in marks every matching original in the catalog as an AI pick, including unrated photos and photos outside the current selection. Each remaining photo gets `ai: false`. Lightroom's reject flag remains a separate field. If Lightroom contains all supported originals in the folder, the plug-in keeps previous AI marks for unchanged originals. The older **Not specified** setting now opens as **Auto from catalog**.
+
+If you imported only some photos for a reason other than AI culling, choose **Keep existing marks** to turn off automatic marking. Choose **Only AI picks imported** to explicitly treat the photos cataloged from this folder as keepers, or **Flags set by AI culling** if the Lightroom pick and reject flags record the culling decisions. With **Keep existing marks**, the AI counter can display a dash while the index retains earlier marks for unchanged originals.
+
+For example, a folder has 998 supported photos and the catalog contains 707 keepers from culling. Of these, 334 have stars and one is currently selected for export. With those counts, **Auto from catalog** marks 707 as AI picks and the at-source export prepares 998 WebP previews.
+
+On network storage, let copying finish and click **Refresh** to recalculate the counts. If you see `LR_EXPORT_FOLDER_PATH_MISMATCH`, make sure Lightroom and the original files use the same drive letter or the same network path. After changing only ratings, click **Export** with the same WebP folder. The plug-in updates the JSON and reuses the existing previews. Choose **Keep existing marks** if you also want to retain the previous AI classification.
+
+In the index, `files.<original>.preview` points to the physical WebP file. `display_names.<original>` is a label, such as `IMG_0001.CR3__AI__3gw.webp`. Labels use `AI`, `POZA_AI` (outside the AI picks) or `AI_NIEZNANE` (unknown) and can also reflect the reject flag and rating. Changing stars updates the JSON label while the existing file keeps its physical name.
 
 ## Add the plug-in without an installer
 
@@ -15,7 +47,7 @@ Use one installation method. When updating a manually added plug-in, keep the sa
 ## Install with the EXE
 
 1. Close Lightroom Classic and wait for any active generation to finish.
-2. Run `PreviewGenerator-Setup-1.5.0-x64.exe`. The installer includes the plug-in, generator and codecs. This preview build is unsigned. If Windows blocks it, leave your security settings in place.
+2. Run `PreviewGenerator-Setup-1.8.5-x64.exe`. The installer includes the plug-in, generator and codecs. This preview build is unsigned. If Windows blocks it, leave your security settings in place.
 3. Open **File → Export**. Setup installs the preset in your Windows profile.
 
 Setup installs the plug-in for the current user at `%APPDATA%\Adobe\Lightroom\Modules\PreviewGenerator.lrplugin`. If the menu is missing, open **File → Plug-in Manager** and check whether Preview Generator is enabled. If it is missing, click **Add** and select the entire `PreviewGenerator.lrplugin` folder. [Adobe instructions](https://helpx.adobe.com/lightroom-classic/desktop/export-photos/export-presets-settings-plug-ins.html)
@@ -23,8 +55,8 @@ Setup installs the plug-in for the current user at `%APPDATA%\Adobe\Lightroom\Mo
 ## Export originals and WebP previews
 
 1. Start with a separate source folder containing four test RAW or JPEG files. Select two originals in Library. Open **File → Export** and choose **Export To → Preview Generator** at the top. Alternatively click the **Oryginały RAW + WebP** preset name, leaving the batch checkbox clear.
-2. Choose **Entire folder** (default) for four WebP previews or **Selected only** for two. Both export two originals. **Entire folder includes rejected and uncatalogued photos**. Check before sharing. Enable the rejection check to stop before copying if rejects occur in scope.
-3. Set **AI selection** only when you know how culling was applied. Select **Only AI picks imported** when all imported originals from this folder are AI picks, or **Flags set by AI culling** if the current flags represent the AI results. The counter does not change the selection. Manual changes can replace previous flags. Use **Details** for file types, catalog coverage and star ratings.
+2. Choose **Entire folder + copies** for four WebP previews or **Selected + copies** for two. Both export two originals. **Entire folder + copies** includes rejected and uncatalogued photos. Check before sharing. Enable the rejection check to stop before copying if rejects occur in scope.
+3. In **Entire folder + copies**, set **AI selection** based on how you imported the photos, as described above. **Auto from catalog** uses folder matches, while Lightroom copies the current selection.
 4. Set WebP quality (1–100, default 80). Click **Export** and choose a new empty folder. Check the completion dialog. In Explorer turn on **View → Show → Hidden items**. Look for the WebP files and one JSON index under `.previews-local`. Lightroom may write its own XMP sidecars. Use **Retry WebP only** if preview generation failed after copying all originals.
 
 In entire-folder exports `lightroom.files` records selection, ratings and known values of `flag` (1, 0, −1) and `ai`. Missing fields mean unknown. Selected-only exports store selection and ratings.
@@ -60,25 +92,37 @@ In the index, `selected` records membership in the saved selection. A `rating` o
 - If a set is damaged or belongs to another session, select a new, empty parent folder. Keep the old files.
 - When reporting a problem, include the error code and incident ID. If available, use **Show report** to locate the diagnostic file. Check its contents before sharing.
 
-## Upgrading from 0.1.1 or 0.1.2
+## Upgrading older releases and recovering a swap
 
-If an older version reports `LR_UPDATE_CLIENT` or `LR_WORKER_WRITE_FAILED`, [download 1.5.0](https://github.com/olywas/lightroom-preview-generator/releases/download/v1.5.0/PreviewGenerator-Setup-1.5.0-x64.exe) manually. Close any previous installer. Check the current location in Plug-in Manager, finish generating previews and close Lightroom Classic.
-
-Choose **the same folder** ending in `PreviewGenerator.lrplugin` in the installer. A different location can create a second copy of a manually added plug-in. If the installer reports an active process, wait for it to close and click **Retry**. **Cancel** exits setup. Reopen Lightroom and check the version in Plug-in Manager.
+- If the detected version is correct, choose **Update** once. If you already have the plug-in and see **Install**, use **Browse** to select its existing directory as shown in Plug-in Manager. Close any older installer before starting 1.8.5.
+- The 0.1.0 folder was named **HayFoto.lrplugin**. Setup detects it beside the suggested **PreviewGenerator.lrplugin** destination. If both exist, check the active path in Lightroom. Setup keeps the two copies separate.
+- Setup checks the previous plug-in, moves the directory to a sibling **PreviewGenerator-….previous** folder and verifies the backup before installing the new files. Select **Open backup** after the upgrade. This backup covers the plug-in only. Photos, the Lightroom catalog and external presets are outside its scope.
+- If the swap was interrupted, close Lightroom, run the same installer again and use the proposed path. Setup restores the previous plug-in and resumes the upgrade or verifies the completed swap. If files changed and verification fails, keep both folders, the recovery journal and the error code and incident ID.
+- In the standard Modules directory, setup restores missing Windows registration and the export preset. Manually added copies elsewhere remain portable. If the renamed plug-in is missing, use **File → Plug-in Manager → Add** to select **PreviewGenerator.lrplugin**. Select **Preview Generator** under **Export To**. The preset is also available in the **ExportPresets** directory.
 
 ## Future updates
 
-Open **Library → Plug-in Extras → Preview Generator – Check for updates (1.5.0)**. The menu shows the loaded version. A successful check also shows the version available on GitHub. For `LR_UPDATE_VERSION_MISMATCH`, restart Lightroom and check the plug-in path in Plug-in Manager. A connection error leaves the online version unknown. Copy the code and incident ID and open the report when available.
+Open **Library → Plug-in Extras → Preview Generator – Check for updates (1.8.5)**. The menu shows the loaded version. A successful check also shows the version available on the public GitHub channel. For `LR_UPDATE_VERSION_MISMATCH`, restart Lightroom and check the plug-in path in Plug-in Manager. A connection error leaves the online version unknown. Copy the code and incident ID and open the report when available.
 
 Checks no longer require Lightroom to write a request file. The worker still needs an accessible temporary directory to respond and to process preview jobs. You can retry failed checks on the same day.
 
-Daily checks while using the plug-in are optional. The public 1.5.0 build checks for updates without running PowerShell scripts. Confirm to download the installer verified against a signed manifest. Close Lightroom and run the downloaded EXE manually. Local source builds default to offline mode. [Publisher configuration](updates/README.en.md)
+### Update window
+
+Choose **Library → Plug-in Extras → Preview Generator – Check for updates (1.8.5)**. If a newer release is available, choose **Update**. The Windows window shows bytes downloaded, signature verification, extraction and installation. The optional daily check only notifies you.
+
+When prompted, save your work and close Lightroom Classic. Let any preview jobs finish. The updater waits for up to 24 hours. You can cancel until the file swap starts. Reopen Lightroom after the success message. Windows can stay running.
+
+- After a network error, choose **Retry**. If the swap fails, check whether the window confirms restoration. Keep the `PreviewGenerator-….previous` directory beside the plug-in.
+- If the menu disappears after an interrupted swap, close Lightroom. Open `%LOCALAPPDATA%\PreviewGeneratorUpdates` in Explorer and double-click **PreviewGenerator-Recovery.exe**. It checks the interrupted swap journal and recovers files offline. If you were using a one-time transition tool, run that same tool again.
+- If recovery cannot be confirmed, keep the backup and the error code and ID. The status folder contains `apply-status.json`, `apply.log` and `update-events.jsonl`. Review the local logs before sharing them.
+
+
 
 ## Removal and recovery
 
 - **Installed via EXE from version 0.1.2**. Close Lightroom, then choose **Preview Generator → Uninstall** in Windows Installed apps. Modified files, personal files and older backups stay on disk.
 - **Manually added folder**. Remove the entry in Plug-in Manager and move the folder outside Modules after closing Lightroom. Adding a folder manually creates no Windows uninstall entry.
-- **Restoring 0.1.1**. Verify that the previous `PreviewGenerator-….previous` backup is available next to the plug-in. Uninstall the current 1.5.0 through Windows to clear its registration first. Place a copy of the previous version in a separate empty directory as `PreviewGenerator.lrplugin` and add it manually. Preserve any remaining files.
+- **Restoring 0.1.1**. Verify that the previous `PreviewGenerator-….previous` backup is available next to the plug-in. If Windows lists the plug-in as an installed app, uninstall it there to clear its registration first. Place a copy of the previous version in a separate empty directory as `PreviewGenerator.lrplugin` and add it manually. Preserve any remaining files.
 
 Version 0.1.0 appears separately as **HayFoto**. For a manually added copy, select that entry only in Plug-in Manager and choose **Remove**. If the folder is already gone from Modules, restart Lightroom and check again.
 

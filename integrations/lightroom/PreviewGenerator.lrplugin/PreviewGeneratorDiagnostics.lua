@@ -12,14 +12,16 @@ local segmentBytes = 64 * 1024
 local segmentCount = 4
 local segment, writing
 local stages = {
-    catalog = true, export = true, generate = true, render = true, retry = true,
+    catalog = true, export = true, generate = true, progress = true, render = true, retry = true,
     statistics = true, updates = true, worker = true,
 }
 local counterKeys = {
-    'total', 'exported', 'failed', 'skipped', 'quality', 'fileCount', 'originalCount',
+    'total', 'exported', 'failed', 'skipped', 'quality', 'entryCount', 'fileCount', 'folderCount', 'originalCount',
     'rawCount', 'jpegCount', 'xmpCount', 'otherCount', 'catalogCount', 'pickedCount',
     'rejectedCount', 'ratedCount', 'selectedCount', 'selectedRatedCount', 'selectedVirtualCount', 'selectedUnknownCount',
 }
+local statusKeys = { 'entryStatus', 'diskStatus', 'catalogStatus', 'membershipStatus', 'ratingsStatus', 'flagsStatus', 'selectionStatus' }
+local knownStatuses = { complete = true, partial = true, unavailable = true }
 local function uuid(id)
     return type(id) == 'string' and id:match('^%x%x%x%x%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%-%x%x%x%x%x%x%x%x%x%x%x%x$')
 end
@@ -48,6 +50,12 @@ local function record(id, stage, code, elapsedMs, counts, unixTime)
             if value then numericFields[#numericFields + 1] = string.format('"%s":%d', name, value) end
         end
         if #numericFields > 0 then fields[#fields + 1] = '"counts":{' .. table.concat(numericFields, ',') .. '}' end
+        local statusFields = {}
+        for _, name in ipairs(statusKeys) do
+            local value = rawget(counts, name)
+            if knownStatuses[value] then statusFields[#statusFields + 1] = string.format('"%s":"%s"', name, value) end
+        end
+        if #statusFields > 0 then fields[#fields + 1] = '"statuses":{' .. table.concat(statusFields, ',') .. '}' end
     end
     return table.concat(fields, ',') .. '}\n'
 end

@@ -13,6 +13,11 @@ async function main() {
   const fs = lua.luaApi.module.FS
 
   try {
+    lua.global.set('decodeTestJob', body => {
+      const job = JSON.parse(body)
+      // JavaScript arrays reach Lua with zero-based indices.
+      return { ...job, photos: [null, ...job.photos] }
+    })
     if (installed) {
       const cwd = process.cwd()
       assert.equal(dirname(cwd), join(root, 'work'))

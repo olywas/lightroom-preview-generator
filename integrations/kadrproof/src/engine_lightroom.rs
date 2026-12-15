@@ -144,21 +144,91 @@ pub fn folder_export(
         exported: Some(&source_stamps),
         ratings: &BTreeMap::new(),
         folder_selection: Some(&scope),
+        source_annotations: None,
         mode: Mode::Export,
         cancel,
         metrics,
     };
-    let output = Directory::open_optional(&summary.output_dir)
-        .map_err(|error| output_problem(&error).display())?;
-    if let Some(output) = output {
-        if !compact::is_compact(&output)? {
-            return Err(foreign_output());
-        }
-        batch.update(&output, summary, &mut emit)
-    } else {
-        let parent = Directory::open(&parent).map_err(|error| output_problem(&error).display())?;
-        batch.create(&parent, summary, &mut emit)
+    batch.open_or_create(&parent, summary, &mut emit)
+}
+
+pub struct SourceFolderRequest<'a> {
+    pub folder: &'a Path,
+    pub preview_directory: Option<&'a str>,
+    pub quality: u8,
+    pub full_snapshot: bool,
+    pub photos: BTreeMap<String, Annotation>,
+}
+
+pub fn source_folder_export(
+    request: SourceFolderRequest<'_>,
+    cancel: &AtomicBool,
+    metrics: &Metrics,
+    mut emit: impl FnMut(Progress),
+) -> Result<Summary, String> {
+    let SourceFolderRequest {
+        folder,
+        preview_directory,
+        quality,
+        full_snapshot,
+        photos,
+    } = request;
+    validate_export_quality(quality)?;
+    let preview_directory = preview_directory.unwrap_or(OUTPUT_DIRECTORY);
+    if !valid_source_output_name(preview_directory) {
+        return Err(lr_error(
+            "LR_OUTPUT_NAME",
+            "Użyj .previews-local albo .previews-local- z przyrostkiem do 32 znaków.",
+        ));
     }
+    let (source, _source_guards) = source_folder(folder)?;
+    let canonical = canonical_path(&source)?;
+    if managed_folder(&path_comparison(&canonical)) {
+        return Err(overlapping_output());
+    }
+    let sources = metrics.measure("inspect_sources", || discover(&source, cancel))?;
+    let summary = Summary {
+        total: sources.len(),
+        generated: 0,
+        skipped: 0,
+        failed: 0,
+        quality,
+        cancelled: cancel.load(Ordering::Relaxed),
+        output_dir: source.join(preview_directory),
+        available_output: None,
+        errors: Vec::new(),
+        failed_files: Vec::new(),
+        report_path: None,
+    };
+    if summary.cancelled {
+        return Ok(summary);
+    }
+
+    let names = source_names(&sources)?;
+    if (full_snapshot && photos.len() != names.len())
+        || photos.iter().any(|(name, annotation)| {
+            !names.contains(name.as_str())
+                || !valid_source_name(name)
+                || !valid_annotation(annotation)
+                || annotation.rendered_name.is_some()
+        })
+    {
+        return Err(unmatched_names());
+    }
+    let batch = compact::Batch {
+        source: &source,
+        canonical: &canonical,
+        sources: &sources,
+        names: &names,
+        exported: None,
+        ratings: &BTreeMap::new(),
+        folder_selection: None,
+        source_annotations: Some(&photos),
+        mode: Mode::Generate,
+        cancel,
+        metrics,
+    };
+    batch.open_or_create(&source, summary, &mut emit)
 }
 
 fn validate_export_quality(quality: u8) -> Result<(), String> {
@@ -301,6 +371,7 @@ pub fn lightroom_observed(
         exported: exported.as_ref(),
         ratings,
         folder_selection: None,
+        source_annotations: None,
         mode,
         cancel,
         metrics,
@@ -568,6 +639,24 @@ fn path_comparison(path: &Path) -> PathBuf {
     PathBuf::from(path.to_string_lossy().to_lowercase())
 }
 
+fn valid_source_output_name(name: &str) -> bool {
+    let is_ascii_lower_alphanumeric = |byte: u8| byte.is_ascii_digit() || byte.is_ascii_lowercase();
+    name == OUTPUT_DIRECTORY
+        || name
+            .strip_prefix(OUTPUT_DIRECTORY)
+            .and_then(|suffix| suffix.strip_prefix('-'))
+            .is_some_and(|suffix| {
+                suffix.len() <= 32
+                    && suffix
+                        .bytes()
+                        .next()
+                        .is_some_and(is_ascii_lower_alphanumeric)
+                    && suffix.bytes().all(|byte| {
+                        is_ascii_lower_alphanumeric(byte) || matches!(byte, b'-' | b'_')
+                    })
+            })
+}
+
 fn managed_folder(path: &Path) -> bool {
     path.components().any(|component| {
         component.as_os_str().to_str().is_some_and(|name| {
@@ -579,6 +668,7 @@ fn managed_folder(path: &Path) -> bool {
             ]
             .iter()
             .any(|entry| name.eq_ignore_ascii_case(entry))
+                || valid_source_output_name(name)
         })
     })
 }
@@ -900,8 +990,8 @@ fn updated_selection(
                 },
                 rating: catalog_rating
                     .or_else(|| existing.and_then(|annotation| annotation.rating)),
-                flag: None,
-                ai: None,
+                flag: existing.and_then(|annotation| annotation.flag),
+                ai: existing.and_then(|annotation| annotation.ai),
                 rendered_name: None,
             };
             (name.clone(), annotation)

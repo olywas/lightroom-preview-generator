@@ -1,5 +1,57 @@
 # Historia zmian
 
+## 1.8.5 · 15 grudnia 2026
+
+- Tryb **U źródła, bez kopii** pokazuje własny postęp. Usunięto przyczynę błędu `configureProgress` przy eksporcie bez renderowania. Zapis kopii nadal korzysta z postępu Lightrooma.
+- **W katalogu** i **Preselekcja AI** mają osobne znaczenia. Przy preselekcji na podstawie importu panel wskazuje źródło liczby. Nazwy angielskie to **In catalog** i **AI shortlist**.
+- Pierwsze wydanie ogólne po wersjach próbnych zawiera także opisane niżej zmiany dotyczące eksportu, odświeżania ocen, instalatora i aktualizacji.
+
+
+## 1.8.4 · Kandydat lokalny
+
+- **Selekcja AI → Auto z katalogu** przy kompletnym odczycie częściowego importu oznacza jako wybrane wszystkie dopasowane zdjęcia z folderu obecne w Lightroomie. Przy pełnym imporcie zachowuje wcześniejsze oznaczenia AI dla niezmienionych oryginałów. Opcja **Zachowaj oznaczenia** wyłącza automatyczne przypisywanie także przy częściowym imporcie.
+- **U źródła, bez kopii** tworzy WebP dla wszystkich obsługiwanych zdjęć w folderze. Indeks oddzielnie przechowuje wybór AI, gwiazdki, flagi Lightrooma i zaznaczenie do eksportu.
+- Indeks ma mapę `display_names` z czytelnymi nazwami podglądów, np. `IMG_0001.CR3__AI__3gw.webp`. Fizyczne nazwy z `files.<oryginał>.preview` są nadal odnośnikami do plików. Po zmianie samych ocen ponowny zapis uaktualnia indeks i wykorzystuje istniejące WebP.
+
+## 1.8.3 · Kandydat lokalny
+
+- Okno eksportu rozdziela elementy folderu, obsługiwane zdjęcia, dopasowania w Lightroomie, zaznaczenie, gwiazdki i odrzucenia.
+- Po imporcie tylko wybranych kadrów można jednym kliknięciem potwierdzić ich liczbę jako selekcję AI. Ponowne generowanie u źródła z opcją **Zachowaj oznaczenia** utrzymuje poprzednie oznaczenia dla niezmienionych oryginałów.
+- Przy zmianie zawartości folderu podczas odczytu wtyczka prosi o odświeżenie. Rozbieżne ścieżki do katalogu i oryginałów mają osobny komunikat.
+
+## 1.8.2 · Kandydat lokalny
+
+- Instalator obsługuje pierwsze wydanie HayFoto 0.1.0 i wersje 0.1.1 oraz 0.1.2 bez osobnego pliku wersji.
+- Przed podmianą instalator zapisuje stan operacji i sprawdza poprzednią zawartość. Po aktualizacji przycisk **Otwórz kopię** prowadzi do zachowanego katalogu.
+- Przy przerwaniu podmiany można ponowić próbę lub uruchomić ten sam EXE. Instalator rozpoznaje również stary folder chwilowo przeniesiony do kopii. Jeśli pliki się zmieniły, zachowuje je do sprawdzenia.
+- Po migracji w standardowym folderze Modules instalator uzupełnia brakujący wpis Windows i preset eksportu. Zachowuje własny preset użytkownika.
+
+## 1.8.1 · Kandydat lokalny
+
+- Instalator rozpoznaje 0.1.1 oraz 0.1.2 z oryginalnym `Info.lua`. W starszych wydaniach brakowało osobnego pliku z numerem wersji. Instalator weryfikuje tożsamość wtyczki przed aktualizacją i przed przywróceniem kopii.
+- Okno instalacji, naprawy i aktualizacji ma wygląd Windows 11. Długa ścieżka zawija się, a wybór katalogu korzysta z systemowego okna Windows.
+- W nowej konfiguracji eksportu domyślną opcją jest **U źródła, bez kopii**. Podglądy i jeden indeks powstają w `.previews-local` przy oryginałach. Istniejące ustawienia użytkownika pozostają bez zmian. Dołączony preset **Oryginały RAW + WebP** służy do eksportu kopii.
+
+## 1.8.0 · Kandydat lokalny
+
+- Jedno okno Windows do pierwszej instalacji, aktualizacji i naprawy. Pokazuje wersje, folder wtyczki, postęp i wynik.
+- Po zakończeniu Lightrooma i generatora okno automatycznie wznawia pracę. Podczas pobierania i rozpakowywania pasek pokazuje postęp w bajtach.
+- Instalator sprawdza pakiet przed podmianą, zachowuje poprzednią wersję i rozpoznaje przerwaną operację. Po zmianie wydania wymaga nowej zgody.
+- Pierwsza instalacja informuje o zachowaniu istniejącego presetu. Błąd zapisu presetu pozwala ponowić próbę po bezpiecznym wycofaniu zmian.
+
+## 1.7.0 · Kandydat lokalny
+
+- Natywne okno aktualizacji pokazuje postęp pobierania w bajtach, weryfikację i oczekiwanie na zamknięcie Lightrooma. Można anulować do podmiany oraz ponowić próbę po błędzie.
+- Po przerwaniu podmiany dostępne jest odzyskiwanie offline poza folderem wtyczki. Osobny dziennik aktualizacji zapisuje kod i ID błędu. Okno potwierdza przywrócenie dopiero po weryfikacji.
+- Bez automatycznego zamykania Lightrooma, usługi w tle i restartu systemu.
+
+## 1.6.0 · Kandydat lokalny
+
+- Jedno potwierdzenie w Lightroomie pobiera i weryfikuje pełną paczkę. Podmiana odbywa się po zwykłym zamknięciu programu.
+- Poprzedni folder zostaje jako kopia. Wtyczka rozróżnia instalację oczekującą, aktualną wersję i błąd. Ponowna kontrola podczas oczekiwania nie pobiera plików po raz drugi.
+- Naprawa komunikacji z procesem Windows przy różnych ścieżkach TEMP. Przejście ze starszego klienta wymaga jednokrotnego uruchomienia wersji przejściowej lub instalacji pełnego wydania.
+- Podglądy przy oryginałach i oznaczenia selekcji zgodnie z opisem w dokumentacji wtyczki.
+
 ## 1.5.0 · Wydanie testowe
 
 - Panel w górnej części okna Eksportuj, osobne liczniki i regulacja jakości WebP.

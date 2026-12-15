@@ -3,6 +3,7 @@ local LrDate = import 'LrDate'
 local Diagnostics = require 'PreviewGeneratorDiagnostics'
 local LrFileUtils = import 'LrFileUtils'
 local LrPathUtils = import 'LrPathUtils'
+local LrProgressScope = import 'LrProgressScope'
 local LrStringUtils = import 'LrStringUtils'
 local LrTasks = import 'LrTasks'
 local Catalog = require 'PreviewGeneratorCatalog'
@@ -13,7 +14,8 @@ local Worker = require 'PreviewGeneratorWorker'
 local Export = {
     exportPresetFields = {
         { key = 'previewQuality', default = 80 }, { key = 'stopOnReject', default = false },
-        { key = 'previewScope', default = 'folder' }, { key = 'pgAI', default = 'unknown' },
+        { key = 'previewScope', default = Panel.defaultScope }, { key = 'pgAI', default = 'auto' },
+        { key = 'previewDirectory', default = '.previews-local' },
     },
     showSections = { 'exportLocation', 'fileSettings' },
     allowFileFormats = { 'ORIGINAL' },
@@ -30,7 +32,7 @@ local managedFolders = {
     ['.hayfoto-previews'] = true,
 }
 
-function Export.updateExportSettings(settings)
+local function setExportFormat(settings)
     settings.LR_format = 'ORIGINAL'
     settings.LR_renamingTokensOn = false
     settings.LR_collisionHandling = 'skip'
@@ -42,9 +44,14 @@ function Export.updateExportSettings(settings)
     settings.LR_removeLocationMetadata = false
 end
 
+function Export.updateExportSettings(settings)
+    setExportFormat(settings)
+    if Panel.isSource(settings) then Panel.redirectSourceDestination(settings) end
+end
+
 function Export.startDialog(settings)
     local _, strings = Strings.current()
-    Export.updateExportSettings(settings)
+    setExportFormat(settings)
     if not WIN_ENV then settings.LR_cantExportBecause = strings.LR_WORKER_WINDOWS_REQUIRED end
     Panel.start(settings)
 end
@@ -60,15 +67,72 @@ end
 
 local function managedFolder(folderKey)
     for component in folderKey:gmatch('[^\\]+') do
-        if managedFolders[component] then return true end
+        if managedFolders[component] or (component:match('^%.previews%-local%-')
+            and Panel.previewDirectory({ previewDirectory = component })) then return true end
     end
     return false
+end
+
+local function sourcePhotos(session)
+    -- Access the export session directly. The iterator on LrExportContext would start rendering.
+    local photos, seen = {}, {}
+    local issue
+    for _, rendition in session:renditions() do
+        local skipped = LrTasks.pcall(rendition.skipRender, rendition)
+        if not skipped or not rendition.wasSkipped then issue = 'LR_EXPORT_SKIP_RENDER_FAILED' end
+        local photo = rendition.photo
+        if photo and not seen[photo] then
+            seen[photo] = true
+            photos[#photos + 1] = photo
+        else
+            issue = issue or 'LR_EXPORT_SOURCE_SELECTION_INCOMPLETE'
+        end
+    end
+    if issue then return nil, issue end
+    if #photos ~= session:countRenditions() then return nil, 'LR_EXPORT_SOURCE_SELECTION_INCOMPLETE' end
+    for photo in session:photosToExport() do
+        if not seen[photo] then return nil, 'LR_EXPORT_SOURCE_SELECTION_INCOMPLETE' end
+    end
+    if #photos == 0 then return nil, 'LR_SELECTION_EMPTY' end
+    return photos
+end
+
+local function planSource(session, settings, photos)
+    local directory = Panel.previewDirectory(settings)
+    if not directory then return nil, 'LR_EXPORT_PREVIEW_DIRECTORY_INVALID' end
+    local read, metadata = LrTasks.pcall(session.catalog.batchGetRawMetadata, session.catalog, photos,
+        { 'path', 'rating', 'isVirtualCopy', 'pickStatus' })
+    if not read or type(metadata) ~= 'table' then return nil, 'LR_EXPORT_METADATA_UNAVAILABLE' end
+
+    local folder, folderKey
+    for _, photo in ipairs(photos) do
+        local item = metadata[photo]
+        if type(item) ~= 'table' or type(item.isVirtualCopy) ~= 'boolean' then return nil, 'LR_EXPORT_METADATA_UNAVAILABLE' end
+        if item.isVirtualCopy then return nil, 'LR_SELECTION_VIRTUAL_COPY' end
+        local parent = Catalog.photoPath(absolutePath(item.path))
+        if not parent then return nil, 'LR_SELECTION_INVALID_PATH' end
+        local key = Catalog.pathKey(parent)
+        if folderKey and key ~= folderKey then return nil, 'LR_SELECTION_MIXED_FOLDERS' end
+        folder, folderKey = folder or parent, key
+    end
+    if managedFolder(folderKey) then return nil, 'LR_OUTPUT_OVERLAP' end
+    local all, code = Catalog.folderExport(session.catalog, folder, photos, settings.pgAI, metadata)
+    if not all then return nil, code end
+    for _, photo in ipairs(all) do
+        if settings.pgAI == 'flags' then
+            if photo.rating ~= nil and photo.flag == nil then return nil, 'LR_EXPORT_FLAGS_UNKNOWN' end
+            photo.ai = photo.flag == 1
+        elseif settings.pgAI == 'import' then
+            photo.ai = photo.rating ~= nil
+        end
+    end
+    return { mode = 'source_folder', folder = folder, previewDirectory = directory, photos = all }
 end
 
 local function planRenditions(session, settings)
     local stopOnReject = settings.stopOnReject
     local entireFolder = settings.previewScope == 'folder'
-    if not entireFolder and settings.previewScope ~= 'selected' and settings.previewScope ~= nil then
+    if not entireFolder and settings.previewScope ~= 'selected' then
         return nil, 'LR_EXPORT_SCOPE_INVALID'
     end
     local plan = { total = 0, entries = {} }
@@ -204,6 +268,47 @@ end
 
 local renderPortion = 0.65
 
+local function reserveFolder(functionContext, key)
+    if activeFolders[key] then return false end
+    functionContext:addCleanupHandler(function() activeFolders[key] = nil end)
+    activeFolders[key] = true
+    return true
+end
+
+local function generatePreviews(progress, id, lang, strings, state, selection, counts, quality, offset)
+    -- LrTasks.execute cannot safely stop a running worker.
+    progress:setCancelable(false)
+    if progress:isCanceled() then return nil, nil, nil, true end
+    progress:setCaption(strings.exportGenerating)
+    selection.quality = quality
+    state.selection = selection
+    state.counts = counts
+    local result, workerError = Worker.run(id, lang, selection.mode, selection, selection.destination, nil, function(done, total)
+        progress:setPortionComplete(offset + (1 - offset) * done / total, 1)
+        progress:setCaption(strings.countProgress:format(done, total))
+    end)
+    return result, workerError, counts
+end
+
+local function runSource(functionContext, context, progress, id, lang, strings, state)
+    local session, settings = context.exportSession, context.propertyTable
+    progress:setCancelable(true)
+    local photos, skipError = sourcePhotos(session)
+    if progress:isCanceled() then return nil, nil, nil, true end
+    if not photos then return nil, skipError end
+    local quality = Panel.quality(settings)
+    if not quality then return nil, 'LR_EXPORT_QUALITY_INVALID' end
+    local selection, planError = planSource(session, settings, photos)
+    if progress:isCanceled() then return nil, nil, nil, true end
+    if not selection then return nil, planError end
+    if not reserveFolder(functionContext, Catalog.pathKey(selection.folder)) then
+        return nil, 'LR_EXPORT_DESTINATION_BUSY'
+    end
+    local counts = { total = #selection.photos, quality = quality }
+    Diagnostics.log(id, 'catalog', 'LR_EXPORT_PLAN_READY', (LrDate.currentTime() - state.start) * 1000, counts)
+    return generatePreviews(progress, id, lang, strings, state, selection, counts, quality, 0)
+end
+
 local function runExport(functionContext, context, progress, id, lang, strings, state)
     if context.propertyTable.LR_export_destinationType == 'tempFolder' then
         return nil, 'LR_EXPORT_INVALID_DESTINATION'
@@ -215,9 +320,7 @@ local function runExport(functionContext, context, progress, id, lang, strings, 
     if not plan then return nil, planError end
     local folderKey = plan.folderKey
     if folderKey then
-        if activeFolders[folderKey] then return nil, 'LR_EXPORT_DESTINATION_BUSY' end
-        functionContext:addCleanupHandler(function() activeFolders[folderKey] = nil end)
-        activeFolders[folderKey] = true
+        if not reserveFolder(functionContext, folderKey) then return nil, 'LR_EXPORT_DESTINATION_BUSY' end
         if LrFileUtils.exists(LrPathUtils.child(plan.folder, outputDirectory)) then
             return nil, 'LR_EXPORT_PREVIEWS_EXISTS'
         end
@@ -237,18 +340,7 @@ local function runExport(functionContext, context, progress, id, lang, strings, 
         (LrDate.currentTime() - renderStart) * 1000, counts)
     if not selection then return nil, renderError, counts, canceled end
 
-    -- LrTasks.execute cannot safely stop a running worker. Cancellation remains available for the Adobe phase.
-    progress:setCancelable(false)
-    if progress:isCanceled() then return nil, nil, nil, true end
-    progress:setCaption(strings.exportGenerating)
-    selection.quality = quality
-    state.selection = selection
-    state.counts = counts
-    local result, workerError = Worker.run(id, lang, selection.mode, selection, selection.destination, nil, function(done, total)
-        progress:setPortionComplete(renderPortion + (1 - renderPortion) * done / total, 1)
-        progress:setCaption(strings.countProgress:format(done, total))
-    end)
-    return result, workerError, counts
+    return generatePreviews(progress, id, lang, strings, state, selection, counts, quality, renderPortion)
 end
 
 function Export.processRenderedPhotos(functionContext, context)
@@ -260,11 +352,23 @@ function Export.processRenderedPhotos(functionContext, context)
             code = WIN_ENV and 'LR_WORKER_INVALID_ID' or 'LR_WORKER_WINDOWS_REQUIRED',
         })
     end
-    local progress = context:configureProgress { title = strings.exportProgress, renderPortion = renderPortion }
+    local atSource = Panel.isSource(context.propertyTable)
     local state = { start = LrDate.currentTime() }
     Diagnostics.log(id, 'export', 'LR_EXPORT_STARTED', 0)
+    local progressReady, progress = LrTasks.pcall(function()
+        if atSource then
+            -- The independent WebP job never enters Lightroom's rendering pipeline.
+            return LrProgressScope { title = strings.exportGenerating, functionContext = functionContext }
+        end
+        return context:configureProgress { title = strings.exportProgress, renderPortion = renderPortion }
+    end)
+    if not progressReady or not progress then
+        local code = 'LR_EXPORT_PROGRESS_UNAVAILABLE'
+        Diagnostics.log(id, 'progress', code, (LrDate.currentTime() - state.start) * 1000)
+        return Dialog.showResult(strings, { status = 'ERROR', id = id, code = code })
+    end
     local ok, result, code, counts, canceled =
-        LrTasks.pcall(runExport, functionContext, context, progress, id, lang, strings, state)
+        LrTasks.pcall(atSource and runSource or runExport, functionContext, context, progress, id, lang, strings, state)
     canceled = canceled or progress:isCanceled()
     progress:done()
     if canceled then
@@ -275,14 +379,17 @@ function Export.processRenderedPhotos(functionContext, context)
     counts = counts or state.counts
     while true do
         if result and result.status == 'OK' then
-            local expected = LrPathUtils.child(state.selection.destination or state.selection.folder, outputDirectory)
+            local directory = atSource and state.selection.previewDirectory or outputDirectory
+            local expected = LrPathUtils.child(state.selection.destination or state.selection.folder, directory)
             if result.code == 'LR_JOB_DONE' and absolutePath(result.folder)
                 and Catalog.pathKey(result.folder) == Catalog.pathKey(expected) then
                 Diagnostics.log(id, 'export', result.code, (LrDate.currentTime() - state.start) * 1000, counts)
                 Dialog.afterExport(lang, strings)
-                result.title = strings.exportSuccess
-                result.message = strings.exportCounts:format(counts.exported, counts.total, counts.skipped, counts.failed)
-                    .. '\n\n' .. result.message
+                result.title = atSource and strings.sourceSuccess or strings.exportSuccess
+                if not atSource then
+                    result.message = strings.exportCounts:format(counts.exported, counts.total, counts.skipped, counts.failed)
+                        .. '\n\n' .. result.message
+                end
                 return Dialog.showResult(strings, result)
             end
             result, code = nil, 'LR_WORKER_RESULT_INVALID'
@@ -292,19 +399,21 @@ function Export.processRenderedPhotos(functionContext, context)
         Diagnostics.log(id, 'export', result.code, (LrDate.currentTime() - state.start) * 1000, counts)
         -- Only a fully rendered, verified selection can be retried. Keep the folder
         -- reserved until the dialog closes. Never enter Lightroom's render loop again.
-        if state.selection then
+        if atSource and state.selection then
+            result.retryHint = result.code == 'LR_OUTPUT_FOREIGN' and strings.retrySourceForeignHint or strings.retrySourceHint
+        elseif state.selection then
             result.allowPreviewRetry = true
             result.retryHint = strings.retryPreviewsHint
         elseif state.renderStarted then
             result.retryHint = strings.exportRetry
         end
         local message = result.message or strings[result.code] or strings.LR_EXPORT_UNEXPECTED
-        if counts then
+        if counts and not atSource then
             local summary = strings.exportCounts:format(counts.exported, counts.total, counts.skipped, counts.failed)
             if not state.selection then summary = summary .. '\n' .. strings.exportNoPreviews end
             result.message = summary .. '\n\n' .. message
         end
-        if Dialog.showResult(strings, result) ~= 'other' or not state.selection then return end
+        if Dialog.showResult(strings, result) ~= 'other' or atSource or not state.selection then return end
         id = Worker.newId()
         if not id then
             return Dialog.showResult(strings, { status = 'ERROR', code = 'LR_WORKER_INVALID_ID' })

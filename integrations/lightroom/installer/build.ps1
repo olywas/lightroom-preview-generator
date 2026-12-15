@@ -44,10 +44,15 @@ Copy-Item -LiteralPath "$plugin/$preset" -Destination "$stage/ExportPresets"
 $presetHash = (Get-FileHash -LiteralPath "$stage/$preset").Hash
 Copy-Item -LiteralPath $ChannelConfig -Destination "$bin/updates/Release.json"
 # Public HTTPS builds do not need a script host on the photographer's PC.
-if ($update.deliveryMode -ceq 'download' -and !$update.installerSignerSha256.Count) {
-    $source = Join-Path $app 'updates\Native\PreviewGeneratorUpdate.cs'
+$offline = !$update.feedUrl -and !$update.githubRepository -and !$update.manifestSignerSha256.Count -and !$update.installerSignerSha256.Count
+$native = $offline -or ($update.deliveryMode -ceq 'download' -and !$update.installerSignerSha256.Count)
+if ($native) {
+    $appManifest = Join-Path $work 'interface.manifest'
+    $uiXml = [IO.File]::ReadAllText("$generator/kadrproof.manifest").Replace('KadrProof.Desktop','PreviewGenerator.Setup').Replace('@APP_VERSION@',"$version.0")
+    [IO.File]::WriteAllText($appManifest,$uiXml,[Text.UTF8Encoding]::new($false))
+    $source = 'PreviewGeneratorUpdate.cs','PortableApply.cs','PortableBundle.cs','WindowHost.cs','UpdateWindow.cs','WindowChrome.cs','WindowsFolderPicker.cs','FluentControls.cs' | ForEach-Object {Join-Path $app "updates\Native\$_"}
     $target = Join-Path $bin 'updates\PreviewGeneratorUpdate.exe'
-    & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:exe /platform:x64 /optimize+ /warnaserror+ /codepage:65001 /reference:System.Security.dll /reference:System.Web.Extensions.dll "/out:$target" $source
+    & "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe" /nologo /target:winexe /platform:x64 /optimize+ /warnaserror+ /codepage:65001 /reference:System.Security.dll /reference:System.Web.Extensions.dll /reference:System.IO.Compression.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll "/win32icon:$generator/assets/generator.ico" "/win32manifest:$appManifest" "/out:$target" @source
     if ($LASTEXITCODE -or !(Test-Path -LiteralPath $target)) { throw 'Updater compilation failed' }
 } else {
     foreach ($client in 'Update.ps1','UpdateCore.psm1') {
@@ -109,10 +114,32 @@ $removal.Add('!macroend')
 $include.AddRange($removal)
 [IO.File]::WriteAllLines($inc,$include,[Text.UTF8Encoding]::new($true))
 $out=Join-Path $work $setupName
-& "$env:NSISDIR/makensis.exe" /V2 /WX /INPUTCHARSET UTF8 "/DSETUP_PATH=$out" "/DPAYLOAD_INCLUDE=$inc" "/DAPP_ICON=$generator/assets/generator.ico" "/DVERSION=$version" "/DOWNER_HASH=$ownerHash" "/DPRESET_HASH=$presetHash" "$PSScriptRoot/PreviewGenerator.nsi"
+if ($native -or $update.automaticPluginUpdate -eq $true) {
+    # Generate the matching uninstaller from the same inventory, without running setup
+    # against Lightroom, registering a product or copying a global preset on the build PC.
+    if (!(Test-Path -LiteralPath "$stage/bin/updates/PreviewGeneratorUpdate.exe")) { throw 'Automatic updates require the native CMS client' }
+    $helper=Join-Path $work 'BuildUninstaller.exe'
+    & "$env:NSISDIR/makensis.exe" /V2 /WX /INPUTCHARSET UTF8 "/DSETUP_PATH=$helper" /DBUILD_PORTABLE_UNINSTALLER "/DPAYLOAD_INCLUDE=$inc" "/DAPP_ICON=$generator/assets/generator.ico" "/DVERSION=$version" "/DOWNER_HASH=$ownerHash" "/DPRESET_HASH=$presetHash" "$PSScriptRoot/PreviewGenerator.nsi"
+    if ($LASTEXITCODE -ne 0) {throw 'Failed to build the uninstaller helper'}
+    $process=Start-Process -FilePath $helper -ArgumentList '/S' -WorkingDirectory $work -WindowStyle Hidden -PassThru -Wait
+    if ($process.ExitCode -ne 0) {throw 'Failed to write the portable uninstaller'}
+    Copy-Item -LiteralPath "$work/Uninstall-PreviewGenerator.exe" -Destination $stage
+}
+$finalize = @()
+if ($native) {
+    $finalize = @("/DPORTABLE_UNINSTALL_HASH=$((Get-FileHash -LiteralPath "$stage/Uninstall-PreviewGenerator.exe").Hash)")
+}
+& "$env:NSISDIR/makensis.exe" /V2 /WX /INPUTCHARSET UTF8 @finalize "/DSETUP_PATH=$out" "/DPAYLOAD_INCLUDE=$inc" "/DAPP_ICON=$generator/assets/generator.ico" "/DVERSION=$version" "/DOWNER_HASH=$ownerHash" "/DPRESET_HASH=$presetHash" "$PSScriptRoot/PreviewGenerator.nsi"
 if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $out)) {throw 'NSIS failed'}
 $info=[Diagnostics.FileVersionInfo]::GetVersionInfo($out)
 if ($info.ProductName -cne 'Preview Generator' -or $info.ProductVersion -cne $version -or $info.FileVersion -cne "$version.0") {throw 'Invalid Windows release information'}
+if ($native) {
+    $wrapper = Join-Path $work 'Setup'
+    $null = New-Item -ItemType Directory -Path $wrapper
+    $setupPath = Join-Path $wrapper $setupName
+    & "$PSScriptRoot/Build-SetupWindow.ps1" -Stage $stage -Engine $out -Version $version -Destination $setupPath
+    $out = $setupPath
+}
 Copy-Item -LiteralPath $out -Destination $release -Force
 Write-Output "Staged $stage"
 Get-FileHash -LiteralPath (Join-Path $release $setupName) | Format-List Path,Hash

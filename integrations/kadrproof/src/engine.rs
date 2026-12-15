@@ -1399,4 +1399,7 @@ mod tests;
 #[path = "engine_lightroom.rs"]
 mod lightroom_engine;
 #[allow(unused_imports)]
-pub use lightroom_engine::{Annotation, LightroomRequest, folder_export, lightroom_observed};
+pub use lightroom_engine::{
+    Annotation, LightroomRequest, SourceFolderRequest, folder_export, lightroom_observed,
+    source_folder_export,
+};

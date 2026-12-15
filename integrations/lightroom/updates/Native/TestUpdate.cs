@@ -54,6 +54,7 @@ internal static class TestUpdate
                     VerifyVersionMessages();
                     VerifyInstallRules();
                     VerifyTransportRules();
+                    VerifyAutomaticUpdateRules();
                 }
             }
             Console.WriteLine("Native updater offline tests passed.");
@@ -214,6 +215,38 @@ internal static class TestUpdate
         RequireVersions(Run("install", release, "en"), "0.1.1", "0.2.0", "en", "Downloaded installer");
         Equal("[ZoneTransfer]\r\nZoneId=3\r\n", PreviewGeneratorUpdate.ReadZoneIdentifier(installerPath),
             "Internet zone persists after file replacement");
+    }
+
+    private static void VerifyAutomaticUpdateRules()
+    {
+        string pin = Hash(certificate.RawData);
+        File.Delete(StatePath());
+        File.WriteAllText(config, Json.Serialize(new {
+            installedVersion = "0.1.1", feedUrl = Feed, deliveryMode = "download", automaticPluginUpdate = true,
+            manifestSignerSha256 = new[] { pin }, installerSignerSha256 = new string[0]
+        }));
+        var portable = Manifest();
+        Sign(portable);
+        Require("Missing signed bundle metadata", "LR_UPDATE_BUNDLE_MISMATCH", () => Run("check", null));
+        portable["bundleSha256"] = Hash(package);
+        portable["bundleSize"] = package.Length;
+        var approval = Sign(portable);
+        var available = Run("check", null);
+        Equal("LR_UPDATE_AUTO_AVAILABLE", available["code"], "Automatic channel");
+        Equal(approval, available["release"], "Approved manifest");
+        if (((string)available["message"]).Contains("ręczn")) throw new Exception("Manual setup in auto prompt");
+        Require("Reject a stale portable approval", "LR_UPDATE_RELEASE_CHANGED", () => Run("install", Sha256));
+        var received = 0;
+        Require("No automatic EXE fallback", "LR_UPDATE_BUNDLE_SIGNATURE", () =>
+            PreviewGeneratorUpdate.Run("install", "en", approval, config, local, (uri, output, limit, timeout) => {
+                if (uri.AbsoluteUri == Feed) output.Write(signed, 0, signed.Length);
+                else {
+                    Equal(new Uri(new Uri(Feed), "PreviewGenerator-Update-0.2.0.p7m"), uri, "Signed portable location");
+                    received++;
+                    output.Write(package, 0, package.Length);
+                }
+            }, (stage, done, total) => {}, () => false));
+        Equal(1, received, "Exactly one update package");
     }
 
     private static void VerifyTransportRules()

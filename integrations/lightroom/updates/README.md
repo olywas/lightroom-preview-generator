@@ -2,7 +2,28 @@
 
 [English](README.en.md)
 
-## Publiczne wydanie od 0.1.2
+## Wspólny instalator 1.8.0
+
+Kompilacje CMS i offline mają jeden formularz Windows Forms. Do dystrybucji służy wyłącznie uniwersalny EXE z katalogu wydania. Wariant -Local- podpowiada folder na konkretnym komputerze i nie jest przeznaczony do publikacji. Wariant offline nie kontaktuje się z kanałem. Starsze konfiguracje publikacyjne z innym dostawcą zachowują poprzedni instalator.
+
+- Przy pierwszej instalacji program weryfikuje osadzony silnik NSIS i uruchamia go w trybie /S /FRESH pod kontrolą widocznego okna. Kod 13 pozwala ponowić próbę po wycofaniu zmian. Kod 14 wymaga sprawdzenia presetu po częściowym sukcesie. Kod 15 oznacza zachowanie obcego presetu.
+- Przy aktualizacji ręcznej instalator sprawdza osadzoną paczkę. Automatyczna aktualizacja sprawdza podpis CMS, wydawcę i zatwierdzone wydanie. Oba tryby korzystają z PortableApply, zachowują kopię i blokują anulowanie na czas podmiany. Instalacja przenośna pozostaje przenośna.
+- W razie przerwania uruchom ponownie ten sam instalator. Przy aktualizacji z menu użyj PreviewGenerator-Recovery.exe z folderu stanu. Odzyskiwanie poczeka na zamknięcie Lightrooma. Po zmianie podpisanego wydania potrzebne jest ponowne sprawdzenie i akceptacja.
+
+TestSetupHost sprawdza ścieżki, wybór wersji, integralność, stany zajętości i błędy instalatora. TestSetupPackage przyjmuje gotowy EXE, drzewo starszej wersji, drzewo nowej wersji i opcjonalnie oczekiwaną podpowiedź ścieżki. Uruchom go w pustym katalogu testów na komputerze z zamkniętym Lightroomem. Na kopii sprawdza anulowanie, rzeczywiste oczekiwanie na zakończenie krótkiego procesu testowego, podmianę, naprawę i skróty kopii. tests/setup.ps1 testuje NSIS w trybie izolowanym.
+
+## Natywne okno aktualizacji w 1.7.0
+
+Uruchomienie wymaga potwierdzenia otwarcia okna przed pobraniem paczki. TestAutomaticFlow sprawdza dwie aktualizacje na syntetycznym kanale z zastąpionym transportem i powierzchnią okna. TestUpdateWindow osobno uruchamia formularz na nieaktywnym pulpicie. TestPortableApply przerywa proces w trakcie podmiany i sprawdza odzyskiwanie. TestVisibleUpdate kontroluje anulowanie, postęp i naprawę kopii programu. Połączenie HTTP, CMS i wersjonowanie sprawdza TestUpdate. Pliki źródłowe klienta oraz wymagane biblioteki podaje skrypt budowania.
+
+## Kanał automatycznej instalacji od 1.6.0
+
+1. Buduj w Windows z `-ChannelConfig`. Ustaw `automaticPluginUpdate` na true, `deliveryMode` na `download`, adres HTTPS `feedUrl` zakończony `/latest.p7m`, zaufane odciski certyfikatów manifestu i pustą listę podpisów EXE. Ten tryb instaluje osobno podpisaną paczkę. Nie uruchamia pobranego EXE. Szablon źródłowy działa offline.
+2. Użyj dokładnie katalogu podanego przez skrypt budowania. Uruchom `Native/TestAutomaticFlow.ps1 -PluginRoot <stage> -TestFolder <scratch>` w Windows PowerShell 5.1. Dwie próbne aktualizacje muszą przejść po kolei. Sprawdź także instalację i odinstalowanie w izolacji.
+3. Uruchom `Publisher/New-PortableUpdate.ps1 -PluginRoot <stage> -InstallerPath <setup> -ManifestSigner <cert> -OutputDirectory <out>`. Przekaż otrzymane `Bundle` do `Publisher/New-ReleaseManifest.ps1` przez `-PortableBundle`, z `-DownloadOnly` i tym samym certyfikatem. Podpisany manifest obejmuje wersję, rozmiary i skróty SHA-256 obu plików.
+4. Najpierw udostępnij EXE oraz `PreviewGenerator-Update-<wersja>.p7m`. Sprawdź oba pliki bez logowania pod skonfigurowanym adresem. Na końcu udostępnij `latest.p7m`. Sam tag Git nie aktualizuje kanału. Indywidualnego narzędzia przejściowego nie publikuj, ponieważ zawiera lokalną ścieżkę. Zachowaj poprzednią wersję i nie używaj ponownie jej numeru.
+
+## Starszy tryb pobierania
 
 W trybie `deliveryMode=download` z pustą listą `installerSignerSha256` skrypt budowania umieszcza w `bin/updates` pliki `Release.json` i `PreviewGeneratorUpdate.exe`. [Klient dla Windows](Native/PreviewGeneratorUpdate.cs) działa w .NET Framework 4.8 x64. Sprawdza podpis manifestu oraz zgodność instalatora i pobiera go po potwierdzeniu. Użytkownik zamyka Lightroom Classic i sam uruchamia pobrany plik. Do sprawdzania i pobierania nie potrzeba PowerShella.
 

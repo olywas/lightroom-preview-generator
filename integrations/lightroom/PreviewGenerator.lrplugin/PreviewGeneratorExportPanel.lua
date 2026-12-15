@@ -1,4 +1,4 @@
--- The export plan is advisory. Only the rendered files determine the actual job.
+-- The dialog's counters are advisory. Each export reads the current catalog and files.
 local LrDate = import 'LrDate'
 local LrDialogs = import 'LrDialogs'
 local LrPathUtils = import 'LrPathUtils'
@@ -8,53 +8,87 @@ local Catalog = require 'PreviewGeneratorCatalog'
 local Diagnostics = require 'PreviewGeneratorDiagnostics'
 local Strings = require 'PreviewGeneratorStrings'
 local Worker = require 'PreviewGeneratorWorker'
-local Panel = {}
+local Panel = { defaultScope = 'source' }
 local sessions = setmetatable({}, { __mode = 'k' })
 local bind = LrView.bind
 
 local copy = {
     pl = {
-        titles = { 'W folderze', 'Po selekcji AI', 'Z gwiazdkami', 'Odrzucone', 'Powstanie WebP' },
-        scope = 'Podglądy WebP', all = 'Cały folder', only = 'Tylko zaznaczone',
+        titles = { 'Zdjęcia na dysku', 'W katalogu', 'Z gwiazdkami', 'Preselekcja AI', 'Podglądy WebP' },
+        inventory = 'Elementy: %s    Foldery: %s    XMP: %s    Inne pliki: %s',
+        context = 'Zaznaczone w Lightroomie: %s    Poza katalogiem: %s    Odrzucone: %s',
+        rejected = 'Flaga odrzucenia', automatic = 'Auto z katalogu',
+        importNote = 'AI według importu do katalogu',
+        fullNote = 'Pełny import. Zachowuję oznaczenia.',
+        partial = 'Niepełny odczyt folderu. Sprawdź połączenie i kliknij „Odśwież”.',
+        scope = 'Podglądy WebP', all = 'Cały folder z kopiami', only = 'Zaznaczone z kopiami',
+        atSource = 'U źródła, bez kopii', directory = 'Folder WebP',
+        sourceMessage = 'WebP dla wszystkich zdjęć z tego folderu. Oryginały pozostają na miejscu.',
+        sourceMixed = 'Zaznacz zdjęcia tylko z jednego folderu.',
+        sourceOutputHint = 'Ustawienia lokalizacji są pomijane. Istniejący zestaw zachowuje jakość.',
         folderMessage = 'Kopie oryginałów: %d. WebP także dla niezaznaczonych i odrzuconych.',
         folderBlocked = 'W folderze są odrzucone zdjęcia. Wybierz inny zakres lub wyłącz blokadę.',
-        mixed = 'Wybierz jeden folder albo zakres „Tylko zaznaczone”.',
+        mixed = 'Wybierz jeden folder albo tryb „Zaznaczone z kopiami”.',
         loading = 'Liczę zdjęcia…', readError = 'Brak pełnych danych. Sprawdź dostęp i odśwież.',
         selected = 'Zaznaczono do eksportu: %d', invalid = 'Sprawdź formaty i kopie wirtualne w zaznaczeniu.',
         blocked = 'Eksport zatrzymany. W zaznaczeniu są odrzucone zdjęcia.',
         flagsMissing = 'Nie można sprawdzić wszystkich flag w zaznaczeniu.',
         quality = 'Jakość WebP', protection = 'Zatrzymaj przy odrzuconych',
-        source = 'Selekcja AI', unknown = 'Nie określono', flags = 'Flagi po selekcji AI',
-        imported = 'Import tylko po selekcji AI',
-        sourceHint = 'Wskaż, jak zapisano wybór AI. Ta informacja służy wyłącznie do liczenia.',
+        source = 'Źródło AI', keep = 'Zachowaj oznaczenia', flags = 'Użyj flag wyboru',
+        imported = 'Import po preselekcji AI',
+        sourceHint = 'Wybierz źródło preselekcji zapisywanej w indeksie.',
+        aiHints = {
+            auto = 'Przy częściowym imporcie zakładam, że zdjęcia z tego folderu w katalogu przeszły preselekcję AI. Przy pełnym imporcie zachowuję zapisane oznaczenia.',
+            import = 'Preselekcja obejmuje wszystkie zdjęcia z tego folderu w katalogu, niezależnie od bieżącego zaznaczenia.',
+            flags = 'Preselekcja obejmuje zdjęcia z flagą wyboru w Lightroomie.',
+            keep = 'Zachowuję zapisane oznaczenia AI dla tych samych plików.',
+        },
         details = 'Szczegóły', refresh = 'Odśwież', logs = 'Otwórz logi',
         output = 'Zapis', later = 'Folder wybierzesz po kliknięciu „Eksportuj”', original = 'Folder źródłowy',
         hint = 'Jeden plik JSON. Bez nadpisywania oryginałów.',
-        files = 'Wszystkie pliki bez podfolderów', other = 'Inne', catalog = 'W Lightroomie / zdjęcia na dysku',
+        files = 'Wszystkie pliki bez podfolderów', other = 'Inne', catalog = 'W katalogu / zdjęcia na dysku',
         folder = 'Źródło', selectedStars = 'Z gwiazdkami w zaznaczeniu', picks = 'Z flagą wyboru',
         info = 'Gwiazdki i odrzucenia dotyczą zdjęć w Lightroomie. Liczba WebP zależy od zaznaczenia.',
+        sourceInfo = 'Gwiazdki i odrzucenia dotyczą zdjęć w Lightroomie. WebP obejmuje wszystkie obsługiwane pliki z folderu.',
         incomplete = '≥ oznacza dolną granicę, a — brak danych.',
     },
     en = {
-        titles = { 'In folder', 'AI selection', 'Starred', 'Rejected', 'WebP to create' },
-        scope = 'WebP previews', all = 'Entire folder', only = 'Selected only',
+        titles = { 'Photos on disk', 'In catalog', 'Starred', 'AI shortlist', 'WebP previews' },
+        inventory = 'Items: %s    Folders: %s    XMP: %s    Other files: %s',
+        context = 'Selected in Lightroom: %s    Outside catalog: %s    Rejected: %s',
+        rejected = 'Rejected flag', automatic = 'Auto from catalog',
+        importNote = 'AI based on catalog import',
+        fullNote = 'Full import. Keeping existing marks.',
+        partial = 'Incomplete folder listing. Check your connection and click Refresh.',
+        scope = 'WebP previews', all = 'Entire folder + copies', only = 'Selected + copies',
+        atSource = 'At source, no copies', directory = 'WebP folder',
+        sourceMessage = 'WebP for all photos in this folder. Your originals stay in place.',
+        sourceMixed = 'Select photos from one folder.',
+        sourceOutputHint = 'Export Location is bypassed. Existing sets keep their quality.',
         folderMessage = 'Original copies: %d. WebP includes unselected and rejected photos.',
         folderBlocked = 'Folder contains rejected photos. Change the scope or disable the check.',
-        mixed = 'Choose one folder or switch to Selected only.',
+        mixed = 'Choose one folder or switch to Selected + copies.',
         loading = 'Counting photos…', readError = 'Incomplete counts. Check access and refresh.',
         selected = 'Selected for export: %d', invalid = 'Check file types and virtual copies in your selection.',
         blocked = 'Export stopped. Your selection includes rejected photos.',
         flagsMissing = 'Some flags are unavailable for this selection.',
         quality = 'WebP quality', protection = 'Stop if rejected photos are selected',
-        source = 'AI selection', unknown = 'Not specified', flags = 'Flags set by AI culling',
-        imported = 'Only AI picks imported',
-        sourceHint = 'Indicate how AI picks were recorded. This only affects the counter.',
+        source = 'AI source', keep = 'Keep existing marks', flags = 'Use pick flags',
+        imported = 'AI shortlist imported',
+        sourceHint = 'Choose the source of the shortlist saved in the index.',
+        aiHints = {
+            auto = 'For a partial import, photos from this folder in the catalog are assumed to be AI picks. A full import keeps existing marks.',
+            import = 'The shortlist includes all photos from this folder in the catalog, regardless of the current selection.',
+            flags = 'The shortlist includes photos flagged as picks in Lightroom.',
+            keep = 'Keep existing AI marks for the same files.',
+        },
         details = 'Details', refresh = 'Refresh', logs = 'Open logs',
         output = 'Save to', later = 'Choose a folder after clicking Export', original = 'Source folder',
         hint = 'One JSON file. Originals are never overwritten.',
-        files = 'All files excluding subfolders', other = 'Other', catalog = 'In Lightroom / photos on disk',
+        files = 'All files excluding subfolders', other = 'Other', catalog = 'In catalog / photos on disk',
         folder = 'Source', selectedStars = 'Starred in selection', picks = 'Flagged picks',
         info = 'Stars and rejects refer to photos in Lightroom. The selection determines the WebP count.',
+        sourceInfo = 'Stars and rejects refer to photos in Lightroom. WebP previews cover all supported files in the folder.',
         incomplete = '≥ indicates a lower bound. — means unavailable.',
     },
 }
@@ -65,14 +99,32 @@ function Panel.quality(s)
     if q and q >= 1 and q <= 100 and q % 1 == 0 then return q end
 end
 
-local function destination(s, t)
+local defaultDirectory = '.previews-local'
+function Panel.isSource(s)
+    return s.previewScope == nil or s.previewScope == Panel.defaultScope
+end
+
+function Panel.previewDirectory(s)
+    local name = s.previewDirectory
+    if name == nil or name == '' or name == defaultDirectory then return defaultDirectory end
+    if type(name) ~= 'string' then return nil end
+    local suffix = name:match('^%.previews%-local%-([a-z0-9][a-z0-9_%-]*)$')
+    if suffix and #suffix <= 32 then return name end
+end
+
+local function destination(s, t, stats)
+    if Panel.isSource(s) then
+        local source = stats and #stats.folders == 1 and stats.folders[1] or t.original
+        local name = Panel.previewDirectory(s)
+        return name and LrPathUtils.child(source, name) or '—'
+    end
     local mode = s.LR_export_destinationType
     local base = mode == 'specificFolder' and s.LR_export_destinationPathPrefix
     if mode == 'sourceFolder' then base = t.original end
     if not base or base == '' then base = t.later end
     local sub = s.LR_export_destinationPathSuffix
     if s.LR_export_useSubfolder and sub and sub ~= '' then base = LrPathUtils.child(base, sub) end
-    return LrPathUtils.child(base, '.previews-local')
+    return LrPathUtils.child(base, defaultDirectory)
 end
 
 local function count(n, status)
@@ -88,51 +140,105 @@ local function details(s, t, a)
     end
     table.sort(other)
     local function disk(n) return count(n, a.diskStatus) end
-    local function library(n) return count(n, a.catalogStatus) end
+    local function library(n) return count(n, a.ratingsStatus or a.catalogStatus) end
     local stars = {}
     for i, n in ipairs(a.ratings) do stars[i] = i .. '★  ' .. library(n) end
     return table.concat({
         t.folder .. '\n' .. table.concat(a.folders, '\n'),
-        t.files .. '  ' .. disk(a.fileCount),
+        s.pgInventory, t.files .. '  ' .. disk(a.fileCount),
         'RAW  ' .. disk(a.rawCount) .. '     JPEG  ' .. disk(a.jpegCount) .. '     XMP  ' .. disk(a.xmpCount)
             .. '     ' .. t.other .. '  ' .. disk(a.otherCount),
         table.concat(other, '    '),
-        t.catalog .. '  ' .. library(a.catalogCount) .. ' / ' .. disk(a.originalCount),
-        t.picks .. '  ' .. library(a.pickedCount) .. '     ' .. t.titles[4] .. '  ' .. library(a.rejectedCount),
+        t.catalog .. '  ' .. s.pgCatalog .. ' / ' .. disk(a.originalCount),
+        t.picks .. '  ' .. count(a.pickedCount, a.flagsStatus or a.catalogStatus)
+            .. '     ' .. t.rejected .. '  ' .. s.pgRejected,
+        s.pgContext,
         table.concat(stars, '     '),
         t.selected:format(a.selectedCount) .. '     ' .. t.selectedStars .. '  ' .. count(a.selectedRatedCount, a.selectionStatus),
-        t.info, t.incomplete, t.output .. '  ' .. s.pgPath,
+        Panel.isSource(s) and t.sourceInfo or t.info, t.incomplete, t.output .. '  ' .. s.pgPath,
     }, '\n')
 end
 
 local function update(s, state)
     local t, a = state.text, state.stats
+    local atSource = Panel.isSource(s)
+    local validation = atSource and not Panel.previewDirectory(s) and state.strings.LR_EXPORT_PREVIEW_DIRECTORY_INVALID
+    s.pgAtSource = atSource
+    s.pgCopies = not atSource
+    local pathIssue = a and (atSource or s.previewScope == 'folder')
+        and a.catalogError == 'LR_EXPORT_FOLDER_PATH_MISMATCH'
+    if pathIssue then validation = state.strings[a.catalogError] end
+    if WIN_ENV then s.LR_cantExportBecause = validation or nil end
+    s.pgHint = atSource and t.sourceOutputHint or t.hint
+    local ai = Catalog.aiMode(s.pgAI)
+    s.pgAIHint = t.aiHints[ai] or t.sourceHint
     local q = Panel.quality(s)
     s.pgPercent = q and q .. '%' or '—'
-    s.pgPath = destination(s, t)
+    s.pgPath = destination(s, t, a)
     s.pgPhotos, s.pgPicked, s.pgRated, s.pgRejected, s.pgWebP = '—', '—', '—', '—', '—'
     s.pgMessage = state.loading and t.loading or t.readError
     s.pgDetails = s.pgMessage
-    if not a then return end
+    s.pgCatalog, s.pgInventory, s.pgContext = '—', '', ''
+    s.pgAINote = ''
+    s.pgAIEnabled = not pathIssue and (atSource or s.previewScope == 'folder')
+    if not a then
+        if not state.loading and state.issue then
+            s.pgDetails = s.pgDetails .. '\n\n' .. state.issue .. '  ' .. (state.incident or '—')
+        end
+        return
+    end
     s.pgPhotos = count(a.originalCount, a.diskStatus)
-    if s.pgAI == 'flags' then s.pgPicked = count(a.pickedCount, a.catalogStatus)
-    elseif s.pgAI == 'import' then s.pgPicked = count(a.catalogCount, a.catalogStatus) end
-    s.pgRated = count(a.ratedCount, a.catalogStatus)
-    s.pgRejected = count(a.rejectedCount, a.catalogStatus)
+    local membership = a.membershipStatus or a.catalogStatus
+    local flags = a.flagsStatus or a.catalogStatus
+    s.pgCatalog = count(a.catalogCount, membership)
+    s.pgRated = count(a.ratedCount, a.ratingsStatus or a.catalogStatus)
+    s.pgRejected = count(a.rejectedCount, flags)
+    local comparable = a.diskStatus == 'complete' and membership == 'complete'
+    local outside = comparable and a.originalCount - a.catalogCount
+    s.pgContext = t.context:format(a.selectedCount, outside or '—', s.pgRejected)
+    s.pgInventory = (a.entryError or a.diskStatus ~= 'complete') and t.partial or t.inventory:format(
+        count(a.entryCount, a.entryStatus), count(a.folderCount, a.entryStatus),
+        count(a.xmpCount, a.diskStatus), count(a.otherCount, a.diskStatus))
+    -- In the partial-import workflow catalog membership defines the AI set.
+    -- This is independent of the filmstrip selection, stars and pick flags.
+    if s.pgAIEnabled and #a.folders == 1 then
+        if ai == 'flags' then
+            s.pgPicked = count(a.pickedCount, flags)
+        elseif ai == 'import' then
+            s.pgPicked = s.pgCatalog
+            if s.pgPicked ~= '—' then s.pgAINote = t.importNote end
+        elseif ai == 'auto' and comparable and a.entryStatus == 'complete' and a.selectionStatus == 'complete'
+            and not a.entryError and a.catalogCount > 0
+            and a.selectedVirtualCount + a.selectedUnknownCount == 0 then
+            if Catalog.partialImport(a.catalogCount, a.originalCount) then
+                s.pgPicked = s.pgCatalog
+                s.pgAINote = t.importNote
+            elseif outside == 0 then
+                s.pgAINote = t.fullNote
+            end
+        end
+    end
     s.pgDetails = details(s, t, a)
-    if s.previewScope == 'folder' then
-        if #a.folders > 1 then
-            s.pgMessage, s.pgWebP = t.mixed, '0'
+    if state.issue then
+        local explanation = state.strings[state.issue] or t.readError
+        s.pgDetails = s.pgDetails .. '\n\n' .. explanation .. '\n' .. state.issue .. '  ' .. (state.incident or '—')
+    end
+    if s.previewScope == 'folder' or atSource then
+        if validation then
+            s.pgMessage, s.pgWebP = validation, '0'
+        elseif #a.folders > 1 then
+            s.pgMessage, s.pgWebP = atSource and t.sourceMixed or t.mixed, '0'
         elseif a.diskStatus ~= 'complete' or a.selectionStatus ~= 'complete' then
             s.pgMessage = t.readError
         elseif a.selectedVirtualCount + a.selectedUnknownCount > 0 then
             s.pgMessage, s.pgWebP = t.invalid, '0'
-        elseif s.stopOnReject and a.rejectedCount > 0 then
+        elseif not atSource and s.stopOnReject and a.rejectedCount > 0 then
             s.pgMessage, s.pgWebP = t.folderBlocked, '0'
-        elseif s.stopOnReject and (a.catalogStatus ~= 'complete' or a.unknownFlags) then
+        elseif not atSource and s.stopOnReject and (flags ~= 'complete' or a.unknownFlags) then
             s.pgMessage = t.flagsMissing
         else
-            s.pgMessage, s.pgWebP = t.folderMessage:format(a.selectedCount), tostring(a.originalCount)
+            s.pgMessage, s.pgWebP = atSource and t.sourceMessage or t.folderMessage:format(a.selectedCount),
+                tostring(a.originalCount)
         end
     elseif s.stopOnReject and (a.selectedRejectedCount or 0) > 0 then
         s.pgMessage, s.pgWebP = t.blocked, '0'
@@ -156,39 +262,83 @@ local function refresh(s, state)
         local ok, a, code = LrTasks.pcall(Catalog.exportStats)
         if not ok then a, code = nil, 'LR_EXPORT_STATS_SELECTION_READ_FAILED' end
         local elapsed = (LrDate.currentTime() - start) * 1000
-        Diagnostics.log(id, 'statistics', code or (a and (a.selectionError or a.diskError or a.catalogError))
-            or 'LR_EXPORT_STATS_DONE', elapsed, a)
+        local issue = code or (a and (a.selectionError or a.diskError or a.entryError or a.catalogError))
+        Diagnostics.log(id, 'statistics', issue or 'LR_EXPORT_STATS_DONE', elapsed, a)
         if sessions[s] ~= state then return end
         state.loading, state.stats, s.pgReady = false, a, true
+        state.issue, state.incident = issue, id
         update(s, state)
-        local issue = code or (a and (a.selectionError or a.diskError or a.catalogError))
-        if issue then s.pgDetails = s.pgDetails .. '\n\n' .. issue .. '  ' .. (id or '—') end
     end, 'Preview Generator statistics')
 end
 
-local observed = { 'pgAI', 'previewScope', 'stopOnReject', 'previewQuality', 'LR_export_destinationType',
-    'LR_export_destinationPathPrefix', 'LR_export_useSubfolder', 'LR_export_destinationPathSuffix' }
+local destinationFields = {
+    'LR_export_destinationType', 'LR_export_destinationPathPrefix', 'LR_export_useSubfolder', 'LR_export_destinationPathSuffix',
+}
+local observed = { 'pgAI', 'previewScope', 'stopOnReject', 'previewQuality', 'previewDirectory', unpack(destinationFields) }
+
+function Panel.redirectSourceDestination(s)
+    -- Lightroom still prepares an export session. A local temporary path prevents
+    -- its destination chooser from opening even though no rendition will be produced.
+    local temporary = LrPathUtils.getStandardFilePath('temp')
+    if s.LR_export_destinationPathPrefix ~= temporary then s.LR_export_destinationPathPrefix = temporary end
+    if s.LR_export_useSubfolder then s.LR_export_useSubfolder = false end
+    if s.LR_export_destinationType ~= 'specificFolder' then s.LR_export_destinationType = 'specificFolder' end
+end
+
+local function syncDestination(s, state)
+    if state.syncing then return end
+    state.syncing = true
+    if Panel.isSource(s) then
+        if not state.copyDestination then
+            state.copyDestination = {}
+            for _, key in ipairs(destinationFields) do state.copyDestination[key] = s[key] end
+            local path = s.LR_export_destinationPathPrefix
+            local temporary = LrPathUtils.getStandardFilePath('temp')
+            -- A preset saved while using source mode may contain the technical destination.
+            if s.LR_export_destinationType == 'specificFolder' and type(path) == 'string' and temporary
+                and Catalog.pathKey(path) == Catalog.pathKey(temporary) then
+                state.copyDestination = { LR_export_destinationType = 'chooseLater' }
+            end
+        end
+        Panel.redirectSourceDestination(s)
+    elseif state.copyDestination then
+        local previous = state.copyDestination
+        state.copyDestination = nil
+        for _, key in ipairs(destinationFields) do s[key] = previous[key] end
+    end
+    state.syncing = false
+end
 
 function Panel.finish(s)
     local state = sessions[s]
     sessions[s] = nil
     if state then
         for _, name in ipairs(observed) do s:removeObserver(name, state) end
+        if state.copyDestination then
+            for _, key in ipairs(destinationFields) do s[key] = state.copyDestination[key] end
+        end
     end
 end
 
 function Panel.start(s)
     Panel.finish(s)
-    local lang = Strings.current()
-    local state = { text = copy[lang] }
+    local lang, strings = Strings.current()
+    local state = { text = copy[lang], strings = strings }
     sessions[s] = state
     if s.previewQuality == nil then s.previewQuality = 80 end
-    if s.previewScope == nil then s.previewScope = 'folder' end
+    if s.previewScope == nil then s.previewScope = Panel.defaultScope end
     if s.stopOnReject == nil then s.stopOnReject = false end
-    s.pgAI = 'unknown' -- Do not carry assumptions about one shoot into the next.
+    if s.previewDirectory == nil then s.previewDirectory = defaultDirectory end
+    s.pgAI = Catalog.aiMode(s.pgAI)
+    syncDestination(s, state)
     for _, name in ipairs(observed) do
         s:addObserver(name, state, function()
-            if sessions[s] == state then update(s, state) end
+            if sessions[s] == state and not state.syncing then
+                -- Lightroom may load a legacy preset after opening the dialog.
+                if s.pgAI ~= Catalog.aiMode(s.pgAI) then s.pgAI = Catalog.aiMode(s.pgAI) end
+                syncDestination(s, state)
+                update(s, state)
+            end
         end)
     end
     refresh(s, state)
@@ -209,12 +359,12 @@ function Panel.sections(f, s)
         f:column {
             bind_to_object = s, spacing = f:control_spacing(),
             f:row {
-                spacing = 8,
-                metric(1, 'pgPhotos', 78), metric(2, 'pgPicked', 95),
-                metric(3, 'pgRated', 94),
-                metric(4, 'pgRejected', 82),
-                metric(5, 'pgWebP', 109),
+                spacing = 3,
+                metric(1, 'pgPhotos', 112), metric(2, 'pgCatalog', 80),
+                metric(3, 'pgRated', 94), metric(4, 'pgPicked', 95), metric(5, 'pgWebP', 107),
             },
+            f:static_text { title = bind('pgInventory'), width = 498 },
+            f:static_text { title = bind('pgContext'), width = 498 },
             f:row {
                 spacing = f:control_spacing(),
                 f:static_text { title = bind('pgMessage'), width = 384, height_in_lines = 2 },
@@ -227,15 +377,25 @@ function Panel.sections(f, s)
                 spacing = f:control_spacing(),
                 f:static_text { title = t.scope, width = 90 },
                 f:popup_menu { value = bind('previewScope'), width = 160,
-                    items = { { title = t.all, value = 'folder' }, { title = t.only, value = 'selected' } } },
-                f:checkbox { title = t.protection, value = bind('stopOnReject') },
+                    items = { { title = t.atSource, value = 'source' }, { title = t.all, value = 'folder' },
+                        { title = t.only, value = 'selected' } } },
+                f:checkbox { title = t.protection, value = bind('stopOnReject'), enabled = bind('pgCopies') },
+            },
+            f:row {
+                spacing = f:control_spacing(),
+                visible = bind('pgAtSource'),
+                f:static_text { title = t.directory, width = 90 },
+                f:edit_field { value = bind('previewDirectory'), enabled = bind('pgAtSource'), width_in_chars = 38,
+                    immediate = true, tooltip = state.strings.LR_EXPORT_PREVIEW_DIRECTORY_INVALID },
             },
             f:row {
                 spacing = f:control_spacing(),
                 f:static_text { title = t.source, width = 90 },
-                f:popup_menu { value = bind('pgAI'), width = 183, tooltip = t.sourceHint,
-                    items = { { title = t.unknown, value = 'unknown' }, { title = t.imported, value = 'import' },
+                f:popup_menu { value = bind('pgAI'), width = 171, enabled = bind('pgAIEnabled'), tooltip = bind('pgAIHint'),
+                    items = { { title = t.automatic, value = 'auto' }, { title = t.keep, value = 'keep' },
+                        { title = t.imported, value = 'import' },
                         { title = t.flags, value = 'flags' } } },
+                f:static_text { title = bind('pgAINote'), width = 220, tooltip = bind('pgAIHint') },
             },
             f:row {
                 spacing = f:control_spacing(),
@@ -250,7 +410,7 @@ function Panel.sections(f, s)
             },
             f:row {
                 spacing = f:control_spacing(),
-                f:static_text { title = t.hint, width = 284 },
+                f:static_text { title = bind('pgHint'), width = 284, height_in_lines = 2 },
                 f:push_button { title = t.refresh, enabled = bind('pgReady'), action = function() refresh(s, state) end },
                 f:push_button { title = t.logs, action = Diagnostics.open },
             },

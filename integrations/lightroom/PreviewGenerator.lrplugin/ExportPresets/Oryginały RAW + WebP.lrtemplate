@@ -6,6 +6,7 @@ s = {
     value = {
         exportServiceProvider = "com.previewgenerator.lightroom",
         exportServiceProviderTitle = "Preview Generator",
+        previewScope = "folder",
         export_destinationType = "chooseLater",
         export_useSubfolder = false,
         format = "ORIGINAL",

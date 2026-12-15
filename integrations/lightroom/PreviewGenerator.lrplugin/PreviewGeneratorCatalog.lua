@@ -5,6 +5,8 @@ local LrStringUtils = import 'LrStringUtils'
 local LrTasks = import 'LrTasks'
 
 local Catalog = {}
+local folderPathMismatch = 'LR_EXPORT_FOLDER_PATH_MISMATCH'
+local incompleteCatalogMetadata = 'LR_EXPORT_STATS_CATALOG_METADATA_INCOMPLETE'
 local supported = {}
 -- Keep this list aligned with integrations/kadrproof/src/codec.rs. The worker validates the files again.
 for extension in ([=[
@@ -20,6 +22,10 @@ end
 
 function Catalog.pathKey(path)
     return LrStringUtils.lower((path:gsub('/', '\\'):gsub('\\+$', '')))
+end
+
+local function isSubfolder(parentKey, folderKey)
+    return parentKey:sub(1, #folderKey + 1) == folderKey .. '\\'
 end
 
 local function validName(name)
@@ -41,9 +47,11 @@ end
 
 local metadataKeys = { 'path', 'rating', 'isVirtualCopy' }
 
-local function scanFolder(folder, yieldDuringScan)
+local function scanFolder(folder, yieldDuringScan, verifyEntries)
     local scan = { count = 0, unsupported = 0, names = {}, paths = {} }
+    if verifyEntries then scan.filePaths = {} end
     for path in LrFileUtils.files(folder) do
+        if verifyEntries then scan.filePaths[path] = true end
         local name = LrPathUtils.leafName(path)
         if Catalog.supportedFile(name) then
             local key = LrStringUtils.lower(name)
@@ -65,7 +73,8 @@ local function entryForPath(scan, path, folderKey)
     if original then return original, true end
     local parent, name = Catalog.photoPath(path)
     if not parent then return nil, false end
-    if Catalog.pathKey(parent) ~= folderKey then return nil, true end
+    local parentKey = Catalog.pathKey(parent)
+    if parentKey ~= folderKey then return nil, true, parentKey end
     return scan.names[LrStringUtils.lower(name)], true
 end
 
@@ -182,33 +191,79 @@ end
 local exportMetadataKeys = { 'path', 'rating', 'isVirtualCopy', 'pickStatus' }
 local diskCountKeys = { 'rawCount', 'jpegCount', 'xmpCount', 'otherCount' }
 
-local function scanExportFolder(folder)
+local function scanExportFiles(folder)
     if LrFileUtils.exists(folder) ~= 'directory' then return nil, 'LR_EXPORT_STATS_FOLDER_UNAVAILABLE' end
-    local scan = { exact = {}, folded = {}, otherExtensions = {} }
+    local scan = { exact = {}, folded = {}, otherExtensions = {}, filePaths = {}, fileCount = 0 }
     for _, key in ipairs(diskCountKeys) do scan[key] = 0 end
-    local filesSeen = 0
+    local scanned = 0
     for path in LrFileUtils.files(folder) do
-        local name = LrPathUtils.leafName(path)
-        local extension = LrPathUtils.extension(name):lower()
-        if supported[extension] then
-            local key = (extension == 'jpg' or extension == 'jpeg') and 'jpegCount' or 'rawCount'
-            scan[key] = scan[key] + 1
-            local original = {}
-            local folded = LrStringUtils.lower(name)
-            scan.exact[name] = original
-            if scan.folded[folded] == nil then
-                scan.folded[folded] = original
-            else
-                scan.folded[folded] = false -- A case-insensitive lookup would be ambiguous.
-            end
-        elseif extension == 'xmp' then
-            scan.xmpCount = scan.xmpCount + 1
+        if scan.filePaths[path] then
+            scan.duplicateFile = true
         else
-            scan.otherCount = scan.otherCount + 1
-            scan.otherExtensions[extension] = (scan.otherExtensions[extension] or 0) + 1
+            scan.filePaths[path] = true
+            scan.fileCount = scan.fileCount + 1
+            local name = LrPathUtils.leafName(path)
+            local extension = LrPathUtils.extension(name):lower()
+            if supported[extension] then
+                local key = (extension == 'jpg' or extension == 'jpeg') and 'jpegCount' or 'rawCount'
+                scan[key] = scan[key] + 1
+                local original = {}
+                local folded = LrStringUtils.lower(name)
+                scan.exact[name] = original
+                if scan.folded[folded] == nil then
+                    scan.folded[folded] = original
+                else
+                    scan.folded[folded] = false -- A case-insensitive lookup would be ambiguous.
+                end
+            elseif extension == 'xmp' then
+                scan.xmpCount = scan.xmpCount + 1
+            else
+                scan.otherCount = scan.otherCount + 1
+                scan.otherExtensions[extension] = (scan.otherExtensions[extension] or 0) + 1
+            end
         end
-        filesSeen = filesSeen + 1
-        if filesSeen % 256 == 0 then LrTasks.yield() end
+        scanned = scanned + 1
+        if scanned % 256 == 0 then LrTasks.yield() end
+    end
+    return scan
+end
+
+local function countFolderEntries(folder, scan)
+    local seen, matchedFiles, folders, entries = {}, 0, 0, 0
+    local complete = not scan.duplicateFile
+    for path in LrFileUtils.directoryEntries(folder) do
+        if seen[path] then
+            complete = false
+        else
+            seen[path] = true
+            if scan.filePaths[path] then
+                matchedFiles = matchedFiles + 1
+            elseif LrFileUtils.exists(path) == 'directory' then
+                folders = folders + 1
+            else
+                -- The listing may have changed between scans. Unmatched files are not folders.
+                complete = false
+            end
+        end
+        entries = entries + 1
+        if entries % 256 == 0 then LrTasks.yield() end
+    end
+    return folders, complete and matchedFiles == scan.fileCount
+end
+
+local function scanExportFolder(folder)
+    local scan, code = scanExportFiles(folder)
+    if not scan then return nil, code end
+    local observed, folderCount, complete = LrTasks.pcall(countFolderEntries, folder, scan)
+    scan.filePaths = nil
+    local available, kind = LrTasks.pcall(LrFileUtils.exists, folder)
+    if not available or kind ~= 'directory' then return nil, 'LR_EXPORT_STATS_FOLDER_UNAVAILABLE' end
+    scan.folderCount = observed and folderCount or 0
+    if not observed then
+        scan.entryError = 'LR_EXPORT_STATS_ENTRIES_SCAN_FAILED'
+    elseif not complete then
+        scan.entryError = 'LR_EXPORT_STATS_ENTRIES_CHANGED'
+        scan.diskError = scan.entryError
     end
     return scan
 end
@@ -251,13 +306,16 @@ local function selectionSources(stats, selection, metadata)
     return folders, records, missingPath
 end
 
-local function countCatalogOriginal(stats, scan, item, name)
-    if type(item) ~= 'table' or type(item.isVirtualCopy) ~= 'boolean' then return false end
-    if item.isVirtualCopy then return true end
-    if not name then return false end
+local function countCatalogOriginal(stats, scan, item, name, coverage)
+    if type(item) ~= 'table' or type(item.isVirtualCopy) ~= 'boolean' then return incompleteCatalogMetadata end
+    if item.isVirtualCopy then return end
+    if not name then return incompleteCatalogMetadata end
     local original = scan.exact[name] or scan.folded[LrStringUtils.lower(name)]
-    if original == nil then return true end -- Offline or unsupported catalog entry.
-    if original == false then return false end
+    if original == nil then
+        if Catalog.supportedFile(name) then return 'LR_EXPORT_STATS_CATALOG_FILE_MISSING' end
+        return
+    end
+    if original == false then return incompleteCatalogMetadata end
 
     if not original.inCatalog then
         original.inCatalog = true
@@ -266,52 +324,71 @@ local function countCatalogOriginal(stats, scan, item, name)
     local flag = item.pickStatus
     local flagValid = flag == 1 or flag == -1 or flag == 0
     if flagValid and original.flag == nil then
+        coverage.knownFlag = true
         original.flag = flag
         if flag == 1 then stats.pickedCount = stats.pickedCount + 1 end
         if flag == -1 then stats.rejectedCount = stats.rejectedCount + 1 end
     end
     local rating = Catalog.photoRating(item)
     if rating and original.rating == nil then
+        coverage.knownRating = true
         original.rating = rating
         if rating > 0 then
             stats.ratings[rating] = stats.ratings[rating] + 1
             stats.ratedCount = stats.ratedCount + 1
         end
     end
-    return flagValid and flag == original.flag and rating ~= nil and rating == original.rating
+    coverage.missingFlag = coverage.missingFlag or not flagValid or flag ~= original.flag
+    coverage.missingRating = coverage.missingRating or rating == nil or rating ~= original.rating
 end
 
 local function exportFolderPhotos(catalog, path)
     local folder = catalog:getFolderByPath(path)
-    if folder then return folder:getPhotos(false) end
+    if not folder then return end
+    if type(folder.getPath) == 'function' then
+        local actual = folder:getPath()
+        if type(actual) ~= 'string' or not LrPathUtils.isAbsolute(actual) or Catalog.pathKey(actual) ~= Catalog.pathKey(path) then
+            return nil, folderPathMismatch
+        end
+    end
+    return folder:getPhotos(false)
 end
 
-local function countFolderCatalog(stats, catalog, folder, scan, processed)
-    local read, photos = LrTasks.pcall(exportFolderPhotos, catalog, folder.path)
-    if not read or type(photos) ~= 'table' then return false, 'LR_EXPORT_STATS_CATALOG_FOLDER_FAILED' end
+local function keepCatalogError(current, observed)
+    if observed == folderPathMismatch then return observed end
+    return current or observed
+end
+
+local function countFolderCatalog(stats, catalog, folder, scan, cached, coverage)
+    local read, photos, folderError = LrTasks.pcall(exportFolderPhotos, catalog, folder.path)
+    if not read or type(photos) ~= 'table' then
+        return false, folderError or 'LR_EXPORT_STATS_CATALOG_FOLDER_FAILED'
+    end
     local remaining = {}
     for _, photo in ipairs(photos) do
-        if not processed[photo] then
-            processed[photo] = true
+        if cached[photo] == nil then
+            cached[photo] = false
             remaining[#remaining + 1] = photo
         end
     end
-    if #remaining == 0 then return true end
-
-    local loaded, metadata = LrTasks.pcall(catalog.batchGetRawMetadata, catalog, remaining, exportMetadataKeys)
-    if not loaded or type(metadata) ~= 'table' then return false, 'LR_EXPORT_STATS_CATALOG_METADATA_FAILED' end
+    if #remaining > 0 then
+        local loaded, metadata = LrTasks.pcall(catalog.batchGetRawMetadata, catalog, remaining, exportMetadataKeys)
+        if not loaded or type(metadata) ~= 'table' then return false, 'LR_EXPORT_STATS_CATALOG_METADATA_FAILED' end
+        for _, photo in ipairs(remaining) do cached[photo] = metadata[photo] or false end
+    end
     local code
-    for _, photo in ipairs(remaining) do
-        local item = metadata[photo]
-        if type(item) == 'table' then
+    for _, photo in ipairs(photos) do
+        local item = cached[photo]
+        if type(item) ~= 'table' then
+            code = keepCatalogError(code, incompleteCatalogMetadata)
+        elseif item.isVirtualCopy ~= true then
             local parent, name = Catalog.photoPath(item.path)
-            if not parent or Catalog.pathKey(parent) == folder.key then
-                if not countCatalogOriginal(stats, scan, item, name) then
-                    code = 'LR_EXPORT_STATS_CATALOG_METADATA_INCOMPLETE'
-                end
+            local parentKey = parent and Catalog.pathKey(parent)
+            if not parentKey or parentKey == folder.key then
+                code = keepCatalogError(code, countCatalogOriginal(stats, scan, item, name, coverage))
+            elseif not isSubfolder(parentKey, folder.key) then
+                code = folderPathMismatch
             end
-        else
-            code = 'LR_EXPORT_STATS_CATALOG_METADATA_INCOMPLETE'
         end
     end
     return true, code
@@ -329,16 +406,17 @@ local function collectExportStats()
     local selection = catalog:getTargetPhotos()
     if type(selection) ~= 'table' then return nil, 'LR_EXPORT_STATS_SELECTION_READ_FAILED' end
     if #selection == 0 then return nil, 'LR_SELECTION_EMPTY' end
-    local processed = {}
-    for _, photo in ipairs(selection) do processed[photo] = true end
-    if not processed[active] or catalog:getTargetPhoto() ~= active then return nil, 'LR_SELECTION_CHANGED' end
+    local cached = {}
+    for _, photo in ipairs(selection) do cached[photo] = false end
+    if cached[active] == nil or catalog:getTargetPhoto() ~= active then return nil, 'LR_SELECTION_CHANGED' end
     local metadata = catalog:batchGetRawMetadata(selection, exportMetadataKeys)
     if catalog:getTargetPhoto() ~= active then return nil, 'LR_SELECTION_CHANGED' end
     if type(metadata) ~= 'table' then return nil, 'LR_EXPORT_STATS_SELECTION_READ_FAILED' end
+    for _, photo in ipairs(selection) do cached[photo] = metadata[photo] or false end
 
     local stats = {
         folders = {}, otherExtensions = {}, ratings = { 0, 0, 0, 0, 0 },
-        rawCount = 0, jpegCount = 0, xmpCount = 0, otherCount = 0, catalogCount = 0,
+        rawCount = 0, jpegCount = 0, xmpCount = 0, otherCount = 0, folderCount = 0, catalogCount = 0,
         pickedCount = 0, rejectedCount = 0, ratedCount = 0,
         selectedCount = #selection, selectedRejectedCount = 0, selectedRatedCount = 0, selectedVirtualCount = 0, selectedUnknownCount = 0,
     }
@@ -349,6 +427,9 @@ local function collectExportStats()
         if ok and scan then
             scans[folder.key] = scan
             scanned = scanned + 1
+            stats.folderCount = stats.folderCount + scan.folderCount
+            stats.entryError = stats.entryError or scan.entryError
+            stats.diskError = stats.diskError or scan.diskError
             for _, key in ipairs(diskCountKeys) do stats[key] = stats[key] + scan[key] end
             for extension, count in pairs(scan.otherExtensions) do
                 stats.otherExtensions[extension] = (stats.otherExtensions[extension] or 0) + count
@@ -359,27 +440,38 @@ local function collectExportStats()
     end
     stats.originalCount = stats.rawCount + stats.jpegCount
     stats.fileCount = stats.originalCount + stats.xmpCount + stats.otherCount
-    stats.diskStatus = statsStatus(scanned > 0, not missingPath and scanned == #folders)
+    stats.entryCount = stats.fileCount + stats.folderCount
+    stats.diskStatus = statsStatus(scanned > 0, not missingPath and scanned == #folders and not stats.diskError)
+    stats.entryStatus = statsStatus(scanned > 0, stats.diskStatus == 'complete' and stats.entryError == nil)
     stats.selectionStatus = stats.selectionError and 'partial' or 'complete'
 
     -- Selected rows still provide a lower bound if the full folder metadata cannot be read.
+    local coverage = {}
     for _, record in ipairs(records) do
         local scan = scans[record.key]
-        if scan and not countCatalogOriginal(stats, scan, record.item, record.name) then
-            stats.catalogError = 'LR_EXPORT_STATS_CATALOG_METADATA_INCOMPLETE'
+        if scan then
+            local issue = countCatalogOriginal(stats, scan, record.item, record.name, coverage)
+            stats.catalogError = keepCatalogError(stats.catalogError, issue)
         end
     end
     local catalogFoldersRead = 0
     for _, folder in ipairs(folders) do
         local scan = scans[folder.key]
         if scan then
-            local read, code = countFolderCatalog(stats, catalog, folder, scan, processed)
+            local read, code = countFolderCatalog(stats, catalog, folder, scan, cached, coverage)
             if read then catalogFoldersRead = catalogFoldersRead + 1 end
-            stats.catalogError = stats.catalogError or code
+            stats.catalogError = keepCatalogError(stats.catalogError, code)
         end
     end
-    stats.catalogStatus = statsStatus(catalogFoldersRead > 0 or stats.catalogCount > 0,
-        stats.diskStatus == 'complete' and stats.catalogError == nil)
+    local catalogData = catalogFoldersRead > 0 or stats.catalogCount > 0
+    local membershipComplete = stats.diskStatus == 'complete' and stats.catalogError == nil
+    stats.membershipStatus = statsStatus(catalogData, membershipComplete)
+    stats.ratingsStatus = statsStatus(coverage.knownRating, membershipComplete and not coverage.missingRating)
+    stats.flagsStatus = statsStatus(coverage.knownFlag, membershipComplete and not coverage.missingFlag)
+    if coverage.missingRating or coverage.missingFlag then
+        stats.catalogError = stats.catalogError or incompleteCatalogMetadata
+    end
+    stats.catalogStatus = statsStatus(catalogData, membershipComplete and stats.catalogError == nil)
     return stats
 end
 
@@ -390,14 +482,34 @@ function Catalog.exportStats()
     return nil, 'LR_EXPORT_STATS_SELECTION_READ_FAILED'
 end
 
-local function scanFolderForExport(folder)
+-- Older presets store "unknown" even when the user has never chosen a source.
+-- "keep" is an explicit choice and must survive subsequent exports.
+function Catalog.aiMode(value)
+    if value == nil or value == 'unknown' then return 'auto' end
+    return value
+end
+
+function Catalog.partialImport(matched, total)
+    return matched > 0 and matched < total
+end
+
+local function scanFolderForExport(folder, verifyEntries)
     if LrFileUtils.exists(folder) ~= 'directory' then return nil, 'LR_SELECTION_FOLDER_UNAVAILABLE' end
-    return scanFolder(folder, true)
+    local scan = scanFolder(folder, true, verifyEntries)
+    if verifyEntries then
+        scan.fileCount = scan.count + scan.unsupported
+        local ok, _, complete = LrTasks.pcall(countFolderEntries, folder, scan)
+        if not ok then return nil, 'LR_EXPORT_STATS_ENTRIES_SCAN_FAILED' end
+        if not complete then return nil, 'LR_EXPORT_STATS_ENTRIES_CHANGED' end
+        scan.filePaths = nil
+        if LrFileUtils.exists(folder) ~= 'directory' then return nil, 'LR_SELECTION_FOLDER_UNAVAILABLE' end
+    end
+    return scan
 end
 
 local function exportPhotoMetadata(catalog, folder, selection, selected, selectedMetadata)
-    local photos = exportFolderPhotos(catalog, folder)
-    if type(photos) ~= 'table' then return nil end
+    local photos, code = exportFolderPhotos(catalog, folder)
+    if type(photos) ~= 'table' then return nil, code end
     local ordered, known, remaining = {}, {}, {}
     for _, photo in ipairs(selection) do
         ordered[#ordered + 1], known[photo] = photo, true
@@ -420,19 +532,24 @@ local function exportPhotoMetadata(catalog, folder, selection, selected, selecte
     return entries
 end
 
-local function applyExportMetadata(scan, folderKey, entries)
+local function applyExportMetadata(scan, folderKey, entries, auto)
+    local matched = 0
     for _, entry in ipairs(entries) do
         local item, selected = entry.item, entry.selected
         if item.isVirtualCopy then
             if selected then return nil, 'LR_SELECTION_VIRTUAL_COPY' end
         else
-            local original, valid = entryForPath(scan, item.path, folderKey)
+            local original, valid, parentKey = entryForPath(scan, item.path, folderKey)
             if not valid then return nil, 'LR_SELECTION_INVALID_PATH' end
             if not original and selected then
-                local parent, name = Catalog.photoPath(item.path)
-                if Catalog.pathKey(parent) ~= folderKey then return nil, 'LR_SELECTION_MIXED_FOLDERS' end
+                if parentKey then return nil, 'LR_SELECTION_MIXED_FOLDERS' end
+                local name = LrPathUtils.leafName(item.path)
                 if not Catalog.supportedFile(name) then return nil, 'LR_SELECTION_SOURCE_UNSUPPORTED' end
                 return nil, 'LR_SELECTION_SOURCE_MISSING'
+            end
+            if parentKey and not isSubfolder(parentKey, folderKey) then return nil, folderPathMismatch end
+            if auto and not original and not parentKey and Catalog.supportedFile(LrPathUtils.leafName(item.path)) then
+                return nil, 'LR_EXPORT_STATS_CATALOG_FILE_MISSING'
             end
             if original then
                 if original.selected and selected then return nil, 'LR_SELECTION_DUPLICATE_NAME' end
@@ -444,12 +561,13 @@ local function applyExportMetadata(scan, folderKey, entries)
                     or (original.flag ~= nil and flag ~= nil and original.flag ~= flag) then
                     return nil, 'LR_EXPORT_FOLDER_METADATA_FAILED'
                 end
+                if original.rating == nil then matched = matched + 1 end
                 original.rating, original.selected = rating, original.selected or selected
                 original.flag = original.flag or flag
             end
         end
     end
-    return true
+    return matched
 end
 
 -- Uses the render plan's selection, never the active filmstrip. Optional metadata is from that same plan.
@@ -463,15 +581,17 @@ function Catalog.folderExport(catalog, sourceFolder, selectedPhotos, aiSource, s
         if selected[photo] then return nil, 'LR_SELECTION_DUPLICATE_NAME' end
         selected[photo] = true
     end
-    local scanned, scan, scanError = LrTasks.pcall(scanFolderForExport, sourceFolder)
+    local auto = Catalog.aiMode(aiSource) == 'auto'
+    local scanned, scan, scanError = LrTasks.pcall(scanFolderForExport, sourceFolder, auto)
     if not scanned then return nil, 'LR_SELECTION_FOLDER_SCAN_FAILED' end
     if not scan then return nil, scanError end
     if scan.duplicate then return nil, 'LR_SELECTION_DUPLICATE_NAME' end
 
-    local read, entries = LrTasks.pcall(exportPhotoMetadata, catalog, sourceFolder, selectedPhotos, selected, selectedMetadata)
-    if not read or not entries then return nil, 'LR_EXPORT_FOLDER_METADATA_FAILED' end
-    local applied, metadataError = applyExportMetadata(scan, Catalog.pathKey(sourceFolder), entries)
-    if not applied then return nil, metadataError end
+    local read, entries, metadataCode = LrTasks.pcall(exportPhotoMetadata, catalog, sourceFolder, selectedPhotos, selected, selectedMetadata)
+    if not read or not entries then return nil, metadataCode or 'LR_EXPORT_FOLDER_METADATA_FAILED' end
+    local matched, metadataError = applyExportMetadata(scan, Catalog.pathKey(sourceFolder), entries, auto)
+    if not matched then return nil, metadataError end
+    local inferImport = auto and Catalog.partialImport(matched, scan.count)
 
     local keys = {}
     for key in pairs(scan.names) do keys[#keys + 1] = key end
@@ -481,7 +601,11 @@ function Catalog.folderExport(catalog, sourceFolder, selectedPhotos, aiSource, s
         local original = scan.names[key]
         if not validName(original.name) then return nil, 'LR_SELECTION_INVALID_PATH' end
         original.selected = original.selected == true
-        if aiSource == 'flags' and (original.flag == 1 or original.flag == -1) then
+        if inferImport then
+            -- A matched original has a rating of 0..5, including unrated photos.
+            -- Explicit false clears a former match without inventing a reject flag.
+            original.ai = original.rating ~= nil
+        elseif aiSource == 'flags' and (original.flag == 1 or original.flag == -1) then
             original.ai = original.flag == 1
         elseif aiSource == 'import' and original.rating ~= nil then
             original.ai = true

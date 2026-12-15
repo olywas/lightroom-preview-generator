@@ -21,9 +21,10 @@ def checksum(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def run_setup(target, want_success=True):
+def run_setup(target, want_success=True, fresh=False):
     assert target.is_relative_to(test) and target.name == "PreviewGenerator.lrplugin"
-    cmd = f'"{package}" /S /ISOLATED /D={target}'
+    flag = " /FRESH" if fresh else ""
+    cmd = f'"{package}" /S /ISOLATED{flag} /D={target}'
     result = subprocess.run(cmd, cwd=test, timeout=100, env=profile, creationflags=subprocess.CREATE_NO_WINDOW)
     assert (result.returncode == 0) == want_success, result.returncode
 
@@ -58,9 +59,7 @@ def record(name, score, chosen):
 
 with tempfile.TemporaryDirectory(dir=root / 'work',prefix='lr-setup-') as scratch:
     test = Path(scratch)
-    temp = test/'temp Żółć'
-    temp.mkdir()
-    profile = dict(os.environ, TEMP=str(temp), TMP=str(temp), LOCALAPPDATA=str(test), APPDATA=str(test))
+    profile = dict(os.environ, TEMP=str(test), TMP=str(test), LOCALAPPDATA=str(test), APPDATA=str(test))
     assert not any('Adobe' in s for s in test.parts)
     target = test/'Modules'/'PreviewGenerator.lrplugin'
     occupied = test/'other'/'PreviewGenerator.lrplugin'
@@ -68,9 +67,36 @@ with tempfile.TemporaryDirectory(dir=root / 'work',prefix='lr-setup-') as scratc
     (occupied/'keep.txt').write_text('KEEP')
     run_setup(occupied, False)
     assert (occupied/'keep.txt').read_text() == 'KEEP'
-    run_setup(target)
+    # An old bundle can appear after the wizard inspected an empty destination.
+    legacy = test/'arrived-late'/'HayFoto.lrplugin'
+    legacy.mkdir(parents=True)
+    (legacy/'keep.txt').write_text('KEEP')
+    other = legacy.parent/'PreviewGenerator.lrplugin'
+    run_setup(other, False, fresh=True)
+    assert not other.exists() and (legacy/'keep.txt').read_text() == 'KEEP'
+    run_setup(target, fresh=True)
     assert (target/'Info.lua').exists()
     assert (target/'ExportPresets'/'Oryginały RAW + WebP.lrtemplate').is_file()
+    # Finalize the upgraded payload without running a second installation.
+    upgraded = test/'from-legacy'/'PreviewGenerator.lrplugin'
+    if os.getenv('PREVIEW_TEST_PAYLOAD'):
+        shutil.copytree(os.environ['PREVIEW_TEST_PAYLOAD'], upgraded)
+        preset = next((test/'Adobe'/'Lightroom'/'Export Presets').rglob('*.lrtemplate'))
+        preset.unlink()
+        def finish():
+            cmd = f'"{package}" /S /ISOLATED /COMPLETE /D={upgraded}'
+            return subprocess.run(cmd, cwd=test, timeout=100, env=profile, creationflags=subprocess.CREATE_NO_WINDOW).returncode
+        before = {p:checksum(p) for p in upgraded.rglob('*') if p.is_file()}
+        assert finish() == 0 and preset.is_file()
+        assert {p:checksum(p) for p in upgraded.rglob('*') if p.is_file()} == before
+        assert not list(upgraded.parent.glob('*.previous'))
+        preset.write_bytes(b'custom preset')
+        assert finish() == 15 and preset.read_bytes() == b'custom preset'
+        preset.unlink()
+        (upgraded/'Uninstall-PreviewGenerator.exe').write_bytes(b'foreign')
+        assert finish() != 0 and not preset.exists()
+        print('PASS: upgrade finalization, preset, conflict and foreign uninstaller')
+
     worker = target/'bin/PreviewGeneratorWorker.exe'
     assert worker.is_file()
     # Reinstall, preserving the previous bundle next to the active one.
@@ -79,6 +105,9 @@ with tempfile.TemporaryDirectory(dir=root / 'work',prefix='lr-setup-') as scratc
     run_setup(target)
     assert not marker.exists() and len(list(target.parent.glob('*.lrplugin'))) == 1
     assert any(p.read_text()=='previous' for p in target.parent.glob('*/keep_this.txt'))
+    temp = test/'temp Żółć'
+    temp.mkdir()
+    profile.update(TEMP=str(temp), TMP=str(temp))
     config = target/'bin/updates/Release.json'
     bundled = config.read_bytes()
     # The public build must check and download even when scripts cannot run.

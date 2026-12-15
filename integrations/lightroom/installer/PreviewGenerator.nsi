@@ -91,6 +91,8 @@ Var PresetDirectory
 Var PresetPath
 Var PresetState
 Var PresetTemporary
+Var FreshOnly
+Var CompleteOnly
 
 !macro verifyFile name hash
   Push "SHA2-256"
@@ -156,6 +158,30 @@ FunctionEnd
 !insertmacro SetSessionMode "un."
 
 Function .onInit
+  !ifdef BUILD_PORTABLE_UNINSTALLER
+    ; Private build helper only. Never register or replace an installed plug-in.
+    IfFileExists "$EXEDIR\${UNINSTALL_EXE}" build_error
+    ClearErrors
+    WriteUninstaller "$EXEDIR\${UNINSTALL_EXE}"
+    IfErrors build_error
+    SetErrorLevel 0
+    Quit
+    build_error:
+    SetErrorLevel 1
+    Quit
+  !endif
+  StrCpy $CompleteOnly 0
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/COMPLETE" $1
+  IfErrors +2
+  StrCpy $CompleteOnly 1
+  StrCpy $FreshOnly 0
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/FRESH" $1
+  IfErrors +2
+  StrCpy $FreshOnly 1
   ; Leave InstallDir unset so a non-empty initial $INSTDIR comes from /D.
   Push $INSTDIR
   ${If} $INSTDIR == ""
@@ -312,6 +338,9 @@ Function InstallPreset
     Return
   conflict:
     MessageBox MB_OK|MB_ICONEXCLAMATION "$(PresetConflict)" /SD IDOK
+    ${If} $FreshOnly == "1"
+      StrCpy $ExitCode 15
+    ${EndIf}
   done:
 FunctionEnd
 
@@ -505,10 +534,24 @@ Function CleanStage
   done:
 FunctionEnd
 
+; Recheck inside the setup lock, including after any wait for Lightroom.
+; Only the outer setup can migrate a legacy installation with a recovery journal.
+!macro RequireFreshTarget
+  ${If} $FreshOnly == "1"
+    StrCmp $Saved 0 0 unsafe
+    System::Call 'kernel32::GetFileAttributesW(w "$Parent\HayFoto.lrplugin")i.r0 ?e'
+    Pop $1
+    StrCmp $0 -1 0 unsafe
+    StrCmp $1 2 +2
+    StrCmp $1 3 0 unsafe
+  ${EndIf}
+!macroend
+
 Section "Preview Generator"
   SetOverwrite off
   Call CheckTarget
   StrCmp $Saved 2 unsafe
+  !insertmacro RequireFreshTarget
   StrCpy $RegisteredPath ""
   ${If} $Isolated == 0
     ClearErrors
@@ -523,6 +566,34 @@ Section "Preview Generator"
 
   Call WaitUntilReady
   StrCmp $ExitCode 0 0 cancel
+  ; This is a verified migration. Only finish the user integration. Never swap twice.
+  ${If} $CompleteOnly == 1
+    !ifdef PORTABLE_UNINSTALL_HASH
+      StrCmp $Saved 1 0 unsafe
+      ${If} $Isolated == 0
+        StrCmp $INSTDIR "${DEFAULT_PLUGIN_DIR}" 0 unsafe
+      ${EndIf}
+      Push "$INSTDIR\${UNINSTALL_EXE}"
+      Call CheckPath
+      Pop $0
+      StrCmp $0 1 0 unsafe
+      StrCpy $Stage "$INSTDIR"
+      !insertmacro verifyFile "${UNINSTALL_EXE}" "${PORTABLE_UNINSTALL_HASH}"
+      !insertmacro verifyFile "ExportPresets\${PRESET_FILE}" "${PRESET_HASH}"
+      ${If} $Isolated == 0
+      ${AndIf} $RegisteredPath == ""
+        !insertmacro WriteUninstallEntry
+        IfErrors registry_conflict
+      ${EndIf}
+      ; Reuse preset conflict reporting. Never roll back an already verified migration.
+      StrCpy $FreshOnly 1
+      Call InstallPreset
+      SetErrorLevel $ExitCode
+      Goto done
+    !else
+      Goto unsafe
+    !endif
+  ${EndIf}
   System::Call 'kernel32::GetCurrentProcessId()i.r0'
   System::Call 'kernel32::GetTickCount()i.r1'
   StrCpy $Stage "$Parent\PreviewGenerator-$0-$1.pending"
@@ -549,6 +620,7 @@ Section "Preview Generator"
   StrCmp $ExitCode 0 0 cancel
   Call CheckTarget
   StrCmp $Saved 2 unsafe
+  !insertmacro RequireFreshTarget
   ClearErrors
   ${If} $Saved == "1"
     Rename "$INSTDIR" "$Backup"
@@ -561,15 +633,68 @@ Section "Preview Generator"
     ${If} $RegisteredPath == ""
       !insertmacro WriteUninstallEntry
       IfErrors registry_new_failed
-    ${Else}
+    ${ElseIf} $FreshOnly != "1"
       ClearErrors
       WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
       IfErrors registry_failed
     ${EndIf}
   ${EndIf}
   Call InstallPreset
+  ${If} $FreshOnly == "1"
+    StrCmp $ExitCode 13 fresh_preset_failed
+    ${If} $Isolated == 0
+    ${AndIf} $RegisteredPath != ""
+      ; Leave the original registration intact until the preset has been handled.
+      ClearErrors
+      WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
+      IfErrors registry_failed
+    ${EndIf}
+  ${EndIf}
   SetErrorLevel $ExitCode
   Goto done
+  fresh_preset_failed:
+    Call WaitUntilReady
+    StrCmp $ExitCode 0 0 fresh_preset_retained
+    Call CheckTarget
+    StrCmp $Saved 1 0 unsafe
+    ClearErrors
+    Rename "$INSTDIR" "$Stage"
+    IfErrors fresh_preset_retained
+    StrCpy $CleanupRoot "$Stage"
+    ${If} $Isolated == 0
+    ${AndIf} $RegisteredPath == ""
+      ; Remove only the new entry, after confirming that it is still ours.
+      ReadRegStr $0 HKCU "${UNINSTALL_KEY}" "PreviewGeneratorOwner"
+      ReadRegStr $1 HKCU "${UNINSTALL_KEY}" "InstallLocation"
+      ReadRegStr $2 HKCU "${UNINSTALL_KEY}" "DisplayVersion"
+      ${If} $0 == "${OWNER_HASH}"
+      ${AndIf} $1 == $INSTDIR
+      ${AndIf} $2 == "${VERSION}"
+        ClearErrors
+        DeleteRegValue HKCU "${UNINSTALL_KEY}" "DisplayName"
+        DeleteRegValue HKCU "${UNINSTALL_KEY}" "DisplayVersion"
+        DeleteRegValue HKCU "${UNINSTALL_KEY}" "InstallLocation"
+        DeleteRegValue HKCU "${UNINSTALL_KEY}" "UninstallString"
+        DeleteRegValue HKCU "${UNINSTALL_KEY}" "DisplayIcon"
+        DeleteRegValue HKCU "${UNINSTALL_KEY}" "NoModify"
+        DeleteRegValue HKCU "${UNINSTALL_KEY}" "NoRepair"
+        DeleteRegValue HKCU "${UNINSTALL_KEY}" "PreviewGeneratorOwner"
+        IfErrors fresh_preset_restore
+        DeleteRegKey /ifempty HKCU "${UNINSTALL_KEY}"
+      ${EndIf}
+    ${EndIf}
+    StrCpy $ExitCode 13
+    Goto stop
+  fresh_preset_restore:
+    ; Keep the current files when removing their registration was unsuccessful.
+    StrCpy $CleanupRoot ""
+    ClearErrors
+    Rename "$Stage" "$INSTDIR"
+    IfErrors restore
+    !insertmacro WriteUninstallEntry
+  fresh_preset_retained:
+    StrCpy $ExitCode 14
+    Goto stop
   registry_new_failed:
     DeleteRegKey HKCU "${UNINSTALL_KEY}"
   registry_failed:

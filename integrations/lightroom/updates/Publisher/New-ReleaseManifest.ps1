@@ -6,6 +6,7 @@ param(
     [Parameter(Mandatory = $true)][string]$OutputDirectory,
     [ValidateRange(1, 180)][int]$ValidDays = 7,
     [switch]$DownloadOnly,
+    [string]$PortableBundle,
     [string]$ChangesPl,
     [string]$ChangesEn
 )
@@ -61,6 +62,34 @@ $manifest = [ordered]@{
     size = $package.Size
     issued = $now.ToString($format, $culture)
     expires = $expires.ToString($format, $culture)
+}
+if ($PortableBundle) {
+    $payload = Get-Item -LiteralPath $PortableBundle -Force
+    if (!$DownloadOnly -or $payload.Name -cne "PreviewGenerator-Update-$Version.p7m" -or
+        $payload.Length -le 0 -or $payload.Length -gt 160MB + 64KB) {throw 'LR_UPDATE_BUNDLE_MISMATCH'}
+    & $module { param($Path) Assert-PreviewGeneratorPlainPath $Path $false } $payload.FullName
+    $bytes = [IO.File]::ReadAllBytes($payload.FullName)
+    $portable = [Security.Cryptography.Pkcs.SignedCms]::new()
+    $portable.Decode($bytes)
+    $portable.CheckSignature($true)
+    if ($portable.Detached -or $portable.SignerInfos.Count -ne 1 -or
+        $portable.SignerInfos[0].DigestAlgorithm.Value -ne '2.16.840.1.101.3.4.2.1' -or
+        !$portable.SignerInfos[0].Certificate.Equals($ManifestCertificate)) {throw 'LR_UPDATE_BUNDLE_SIGNATURE'}
+    Add-Type -AssemblyName System.IO.Compression
+    $stream = [IO.MemoryStream]::new($portable.ContentInfo.Content, $false)
+    try {
+        $zip = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Read)
+        try {
+            $entry = $zip.GetEntry('update.json')
+            if (!$entry -or $entry.Length -gt 4096) {throw 'LR_UPDATE_BUNDLE_FORMAT'}
+            $reader = [IO.StreamReader]::new($entry.Open())
+            try { $identity = $reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
+            if ($identity.version -cne $Version -or $identity.installerSha256 -cne $package.Sha256 -or
+                $identity.product -cne $manifest.product) {throw 'LR_UPDATE_BUNDLE_MISMATCH'}
+        } finally { $zip.Dispose() }
+    } finally { $stream.Dispose() }
+    $manifest['bundleSha256'] = & $module {param($Bytes) Get-PreviewGeneratorHash $Bytes} $bytes
+    $manifest['bundleSize'] = $bytes.Length
 }
 if ($null -ne $changes) { $manifest['changes'] = $changes }
 if ($DownloadOnly) { $manifest['deliveryMode'] = 'download' }

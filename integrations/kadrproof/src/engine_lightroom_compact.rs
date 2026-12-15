@@ -12,10 +12,10 @@ struct ExportManifest {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct LightroomMetadata {
+struct LightroomMetadata<Files = BTreeMap<String, Annotation>> {
     version: u8,
     source_sha256: String,
-    files: BTreeMap<String, Annotation>,
+    files: Files,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rendered: Option<BTreeMap<String, SourceStamp>>,
 }
@@ -35,12 +35,33 @@ pub(super) struct Batch<'a> {
     pub exported: Option<&'a BTreeMap<&'a str, SourceStamp>>,
     pub ratings: &'a BTreeMap<String, (u8, bool)>,
     pub folder_selection: Option<&'a FolderSelection<'a>>,
+    pub source_annotations: Option<&'a BTreeMap<String, Annotation>>,
     pub mode: Mode,
     pub cancel: &'a AtomicBool,
     pub metrics: &'a Metrics,
 }
 
 impl Batch<'_> {
+    pub(super) fn open_or_create(
+        &self,
+        parent: &Path,
+        summary: Summary,
+        emit: &mut impl FnMut(Progress),
+    ) -> Result<Summary, String> {
+        let output = Directory::open_optional(&summary.output_dir)
+            .map_err(|error| output_problem(&error).display())?;
+        if let Some(output) = output {
+            if !is_compact(&output)? {
+                return Err(foreign_output());
+            }
+            self.update(&output, summary, emit)
+        } else {
+            let parent =
+                Directory::open(parent).map_err(|error| output_problem(&error).display())?;
+            self.create(&parent, summary, emit)
+        }
+    }
+
     pub(super) fn create(
         &self,
         parent: &Directory,
@@ -390,7 +411,7 @@ impl Batch<'_> {
             )
         })?;
         if !summary.cancelled {
-            let notes = updated_selection(
+            let mut notes = updated_selection(
                 NAME.into(),
                 String::new(),
                 &current.files,
@@ -398,6 +419,17 @@ impl Batch<'_> {
                 previous,
                 self.mode,
             );
+            if let Some(annotations) = self.source_annotations {
+                for (name, saved) in &mut notes.files {
+                    if let Some(incoming) = annotations.get(name) {
+                        // Missing AI input does not replace a prior classification.
+                        *saved = Annotation {
+                            ai: incoming.ai.or(saved.ai),
+                            ..incoming.clone()
+                        };
+                    }
+                }
+            }
             let lightroom = LightroomMetadata {
                 version: VERSION,
                 source_sha256: source_key(self.source, self.canonical)?,
@@ -405,7 +437,13 @@ impl Batch<'_> {
                 rendered: None,
             };
             self.metrics.measure("write_manifest", || {
-                publish_manifest(output, current, &lightroom, previous)
+                publish_manifest(
+                    output,
+                    current,
+                    &lightroom,
+                    previous,
+                    self.source_annotations.is_some(),
+                )
             })?;
             if metadata_only {
                 summary.skipped = summary.total;
@@ -470,7 +508,30 @@ fn publish(
     value: &ExportManifest,
     previous: Option<&SelectionSnapshot>,
 ) -> Result<String, String> {
-    publish_manifest(output, &value.manifest, &value.lightroom, previous)
+    publish_manifest(output, &value.manifest, &value.lightroom, previous, false)
+}
+
+fn display_names(files: &BTreeMap<String, Annotation>) -> serde_json::Value {
+    let names = files.iter().map(|(name, annotation)| {
+        let ai = match annotation.ai {
+            Some(true) => "AI",
+            Some(false) => "POZA_AI",
+            None => "AI_NIEZNANE",
+        };
+        let rejection = if annotation.flag == Some(-1) {
+            "__ODRZUCONE"
+        } else {
+            ""
+        };
+        let rating = match annotation.rating {
+            Some(stars) => format!("{stars}gw"),
+            None => "OCENA_NIEZNANA".into(),
+        };
+        // Keep the extension so different originals with the same stem get distinct labels.
+        let label = format!("{name}__{ai}{rejection}__{rating}.webp");
+        (name.clone(), serde_json::Value::String(label))
+    });
+    serde_json::Value::Object(names.collect())
 }
 
 fn publish_manifest(
@@ -478,34 +539,83 @@ fn publish_manifest(
     manifest: &Manifest,
     metadata: &LightroomMetadata,
     previous: Option<&SelectionSnapshot>,
+    explicit_unknowns: bool,
 ) -> Result<String, String> {
     let actual = read_json_bytes(&output.path.join(NAME)).map_err(|_| stale_output())?;
     if actual.as_deref().map(digest).as_ref() != previous.map(|old| &old.selection.manifest_sha256)
     {
         return Err(stale_output());
     }
-    if let Some(old) = previous
+    #[derive(Serialize)]
+    struct Published<'a, Metadata> {
+        #[serde(flatten)]
+        manifest: &'a Manifest,
+        lightroom: Metadata,
+        display_names: &'a serde_json::Value,
+    }
+    #[derive(Serialize)]
+    struct SourceAnnotation {
+        selected: bool,
+        rating: Option<u8>,
+        flag: Option<i8>,
+        ai: Option<bool>,
+    }
+    let display_names = display_names(&metadata.files);
+    let bytes = if !explicit_unknowns
+        && let Some(old) = previous
+        && let Some(actual) = actual
         && manifest == &old.manifest
         && metadata.files == old.selection.files
     {
-        return Ok(old.selection.manifest_sha256.clone());
+        let mut stored: serde_json::Value =
+            serde_json::from_slice(&actual).map_err(|_| damaged_selection())?;
+        if stored["display_names"] == display_names {
+            return Ok(old.selection.manifest_sha256.clone());
+        }
+        // Backfill the labels without changing how previous versions serialized metadata.
+        stored["display_names"] = display_names;
+        json_bytes(&stored)
+    } else if explicit_unknowns {
+        let files = metadata.files.iter().map(|(name, annotation)| {
+            (
+                name,
+                SourceAnnotation {
+                    selected: annotation.selected,
+                    rating: annotation.rating,
+                    flag: annotation.flag,
+                    ai: annotation.ai,
+                },
+            )
+        });
+        json_bytes(&Published {
+            manifest,
+            lightroom: LightroomMetadata {
+                version: metadata.version,
+                source_sha256: metadata.source_sha256.clone(),
+                files: files.collect::<BTreeMap<_, _>>(),
+                rendered: None,
+            },
+            display_names: &display_names,
+        })
+    } else {
+        json_bytes(&Published {
+            manifest,
+            lightroom: metadata,
+            display_names: &display_names,
+        })
     }
-    #[derive(Serialize)]
-    struct Published<'a> {
-        #[serde(flatten)]
-        manifest: &'a Manifest,
-        lightroom: &'a LightroomMetadata,
-    }
-    let bytes = json_bytes(&Published {
-        manifest,
-        lightroom: metadata,
-    })
     .map_err(|error| selection_write_error(&error))?;
+    let hash = digest(&bytes);
+    if let Some(old) = previous
+        && hash == old.selection.manifest_sha256
+    {
+        return Ok(hash);
+    }
     storage::publish_with(output, OsStr::new(NAME), &bytes, previous.is_some(), || {
         Ok(())
     })
     .map_err(|error| selection_write_error(&error))?;
-    Ok(digest(&bytes))
+    Ok(hash)
 }
 
 fn report_failures(summary: &mut Summary, failures: &[Diagnostic]) {
