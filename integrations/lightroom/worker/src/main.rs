@@ -8,6 +8,7 @@ mod diagnostics;
 #[path = "../../../kadrproof/src/engine.rs"]
 mod engine;
 mod job_channel;
+mod open_folder;
 mod updater;
 
 use diagnostics::CommunicationErrors;
@@ -44,6 +45,7 @@ struct Job {
     destination: Option<PathBuf>,
     preview_directory: Option<String>,
     full_snapshot: Option<bool>,
+    source_guard: Option<String>,
     ai_source: Option<engine::AiSource>,
     quality: Option<u8>,
     #[serde(default)]
@@ -53,6 +55,8 @@ struct Job {
 
 #[derive(Deserialize)]
 struct Reply {
+    #[serde(skip)]
+    extra_line: Option<String>,
     status: String,
     code: String,
     message: String,
@@ -72,6 +76,38 @@ fn error(code: &str, en: bool) -> Reply {
             "Invalid job. Run the command again.",
         ),
         "LR_JOB_CANCELLED" => ("Anulowano.", "Cancelled."),
+        "LR_INDEX_IN_USE" => (
+            "Podczas podmiany JSON wykryto otwarty indeks. Poczekaj na zakończenie odczytu i ponów eksport. Zachowaj folder podglądów.",
+            "The JSON index was in use during replacement. Wait for the reader to finish and retry. Keep the previews folder.",
+        ),
+        "LR_INDEX_CHANGED" => (
+            "Zawartość JSON zmieniła się podczas eksportu. Zachowano nowszy indeks. Odśwież dane i ponów eksport.",
+            "The JSON changed during export. The newer index was preserved. Refresh and retry.",
+        ),
+        "LR_INDEX_READ_LOCKED" => (
+            "Windows zablokował odczyt indeksu JSON. Po zakończeniu innych zapisów ponów eksport.",
+            "Windows blocked reading the JSON index. Retry after other writes finish.",
+        ),
+        "LR_INDEX_RENAME_LOCKED" => (
+            "Windows zablokował podmianę JSON. Zachowaj podglądy i przekaż raport z tego eksportu.",
+            "Windows blocked replacing the JSON index. Keep the previews and share the job report.",
+        ),
+        "LR_INDEX_RENAME_DENIED" => (
+            "Windows odmówił podmiany JSON. Sprawdź dostęp do zmiany nazw w tym folderze i przekaż raport.",
+            "Windows denied replacing the JSON index. Check rename access in this folder and share the report.",
+        ),
+        "LR_GALLERY_RENAME_LOCKED" | "LR_GALLERY_RENAME_DENIED" => (
+            "Nie udało się nadać końcowej nazwy folderowi z podglądami. Po zakończeniu innych operacji ponów eksport i zachowaj raport.",
+            "Windows blocked the final rename of the previews folder. Retry after other operations finish and keep the report.",
+        ),
+        "LR_FILE_RENAME_LOCKED" => (
+            "Windows zablokował zmianę nazwy pojedynczego pliku podglądów. Ponów eksport i zachowaj raport.",
+            "Windows blocked renaming an individual preview file. Retry and keep the report.",
+        ),
+        "LR_STAGED_WRITE_LOCKED" => (
+            "Blokada przy zapisie pliku w nowym folderze roboczym. Ponów eksport i zachowaj raport.",
+            "A file was locked while writing the new staging folder. Retry and keep the report.",
+        ),
         "LR_DESTINATION_LOCKED" => (
             "Zapis podglądów przerwany. Windows zgłasza blokadę pliku. Zamknij inne zadania zapisujące w tym folderze i ponów eksport.",
             "Preview write stopped. Windows reported a file lock. Close other jobs writing to this folder and retry.",
@@ -136,6 +172,34 @@ fn error(code: &str, en: bool) -> Reply {
             "Nie można zweryfikować zestawu. Sprawdź dostęp i wybierz nowy cel.",
             "The set could not be verified. Check access and choose a new destination.",
         ),
+        "LR_SOURCE_SET_MISMATCH" => (
+            "Żaden oryginał nie pasuje do poprzedniego zestawu. Sprawdź folder sesji. Dla nowej sesji wybierz nową nazwę folderu WebP.",
+            "No original matches the previous set. Check the session folder. For a new session, choose a new WebP folder name.",
+        ),
+        "LR_SOURCE_REVIEW_STALE" => (
+            "Po sprawdzeniu zmieniły się zdjęcia lub indeks. Odśwież listę i sprawdź folder ponownie.",
+            "The photos or index changed after review. Refresh the list and check the folder again.",
+        ),
+        "LR_PREVIEW_MAPPING_MISMATCH" => (
+            "W indeksie WebP nie pasuje do oryginału. Sprawdź folder sesji i przywróć poprawny indeks albo wybierz nową nazwę folderu WebP.",
+            "A WebP entry does not match its original. Check the session folder and restore the correct index or choose a new WebP folder name.",
+        ),
+        "LR_FOLDER_PATH_INVALID" => (
+            "Ścieżka nie wskazuje folderu podglądów. Sprawdź ją w Eksploratorze plików.",
+            "The path does not point to a previews folder. Check it in File Explorer.",
+        ),
+        "LR_FOLDER_UNAVAILABLE" => (
+            "Folder podglądów jest niedostępny. Sprawdź połączenie z dyskiem i wklej ścieżkę w Eksploratorze plików.",
+            "The previews folder is unavailable. Check the drive connection and paste the path into File Explorer.",
+        ),
+        "LR_FOLDER_OPEN_FAILED" => (
+            "Windows nie otworzył folderu podglądów. Skopiuj ścieżkę do Eksploratora plików.",
+            "Windows could not open the previews folder. Copy the path into File Explorer.",
+        ),
+        "LR_FOLDER_OPEN_TIMEOUT" => (
+            "Brak odpowiedzi po 15 sekundach. Sprawdź połączenie z dyskiem i wklej ścieżkę w Eksploratorze plików.",
+            "No response within 15 seconds. Check the drive connection and paste the path into File Explorer.",
+        ),
         "LR_SOURCE_EMPTY" => (
             "W tym folderze nie ma obsługiwanych zdjęć. Wybierz inny folder.",
             "No supported photos found. Choose another folder.",
@@ -195,6 +259,7 @@ fn error(code: &str, en: bool) -> Reply {
     };
     Reply {
         status: "ERROR".into(),
+        extra_line: None,
         code: code.into(),
         message: if en { eng } else { pl }.into(),
         output: None,
@@ -252,6 +317,58 @@ fn channel_disabled(config: &serde_json::Value) -> bool {
             })
 }
 
+fn review_reply(review: engine::SourceReview, en: bool) -> Reply {
+    let mut parts = Vec::new();
+    for (pl, english, items) in [
+        ("Dodane", "Added", review.added),
+        ("Brakujące", "Missing", review.missing),
+        ("Zmienione", "Changed", review.modified),
+    ] {
+        if items.is_empty() {
+            continue;
+        }
+        let label = if en { english } else { pl };
+        let names = items
+            .iter()
+            .take(3)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let more = if items.len() > 3 { "…" } else { "" };
+        parts.push(format!("{label} ({}) — {names}{more}", items.len()));
+    }
+    Reply {
+        status: "REVIEW".into(),
+        code: "LR_SOURCE_REVIEW".into(),
+        message: parts.join("  ·  "),
+        extra_line: Some(review.token),
+        output: None,
+        report: None,
+        release: None,
+        client_event_id: None,
+    }
+}
+
+// An optional versioned line keeps the first five fields readable by older clients.
+fn counts_line(s: &engine::Summary) -> Option<String> {
+    let c = s.counts.as_ref()?;
+    let number = |n: Option<usize>| n.map_or_else(|| "-".into(), |v| v.to_string());
+    let stars = (c.ratings_unknown < c.all).then_some(c.stars);
+    Some(format!(
+        "COUNTS_V1 {} {} {} {} {} {} {} {} {} {}",
+        s.total,
+        s.generated,
+        s.skipped,
+        s.quality,
+        c.all,
+        number(c.ai),
+        number(stars),
+        number(c.picked),
+        number(c.rejected),
+        c.unmarked
+    ))
+}
+
 fn run(j: &Job, base: &Path, metrics: &Metrics, communication: &CommunicationErrors) -> Reply {
     let en = j.lang == "en";
     if j.version != 1 || !matches!(j.lang.as_str(), "en" | "pl") {
@@ -259,6 +376,14 @@ fn run(j: &Job, base: &Path, metrics: &Metrics, communication: &CommunicationErr
     }
     let source_export = j.mode == "source_folder";
     let folder_export = j.mode == "folder_export";
+    if let Some(value) = j.source_guard.as_deref()
+        && (!matches!(
+            j.mode.as_str(),
+            "source_folder" | "generate" | "ratings" | "replace"
+        ) || (value != "check" && (j.mode == "ratings" || !valid_hash(value))))
+    {
+        return error("LR_JOB_FORMAT", en);
+    }
     if (source_export && (j.destination.is_some() || j.release.is_some()))
         || (!source_export && (j.preview_directory.is_some() || j.full_snapshot.is_some()))
         || (!(source_export || folder_export) && j.ai_source.is_some())
@@ -266,6 +391,16 @@ fn run(j: &Job, base: &Path, metrics: &Metrics, communication: &CommunicationErr
         return error("LR_JOB_FORMAT", en);
     }
     match j.mode.as_str() {
+        "open_folder" => {
+            if j.destination.is_some()
+                || j.quality.is_some()
+                || j.release.is_some()
+                || !j.photos.is_empty()
+            {
+                return error("LR_JOB_FORMAT", en);
+            }
+            return open_folder::run(j.folder.as_deref(), en, communication);
+        }
         "check" | "install" => {
             if j.mode == "install" && !j.release.as_deref().is_some_and(valid_hash) {
                 return error("LR_UPDATE_RELEASE", en);
@@ -300,15 +435,14 @@ fn run(j: &Job, base: &Path, metrics: &Metrics, communication: &CommunicationErr
     let mut annotations = BTreeMap::new();
     for photo in &j.photos {
         if photo.rating.is_some_and(|rating| rating > 5)
+            || photo.flag.is_some_and(|flag| !(-1..=1).contains(&flag))
             || (export && !photo.selected)
             || (!annotated
                 && (photo.rating.is_none()
-                    || photo.flag.is_some()
+                    || (export && photo.flag.is_some())
                     || photo.ai.is_some()
                     || photo.rendered_name.is_some()))
-            || (annotated
-                && (photo.flag.is_some_and(|flag| !(-1..=1).contains(&flag))
-                    || ((source_export || !photo.selected) && photo.rendered_name.is_some())))
+            || (annotated && (source_export || !photo.selected) && photo.rendered_name.is_some())
             || photo.name.is_empty()
             || photo.name.contains(['\\', '/', ':'])
             || photo.name.contains(char::is_control)
@@ -329,7 +463,14 @@ fn run(j: &Job, base: &Path, metrics: &Metrics, communication: &CommunicationErr
                 },
             );
         } else if let Some(rating) = photo.rating {
-            ratings.insert(photo.name.clone(), (rating, photo.selected));
+            ratings.insert(
+                photo.name.clone(),
+                engine::CatalogMark {
+                    rating,
+                    selected: photo.selected,
+                    flag: photo.flag,
+                },
+            );
         }
     }
     let progress = base.with_extension("progress");
@@ -353,6 +494,7 @@ fn run(j: &Job, base: &Path, metrics: &Metrics, communication: &CommunicationErr
             let result = if source_export {
                 engine::source_folder_export(
                     engine::SourceFolderRequest {
+                        source_guard: Some(j.source_guard.as_deref().unwrap_or("check")),
                         folder: source,
                         preview_directory: j.preview_directory.as_deref(),
                         quality: j.quality.unwrap_or(80),
@@ -380,6 +522,7 @@ fn run(j: &Job, base: &Path, metrics: &Metrics, communication: &CommunicationErr
             } else {
                 engine::lightroom_observed(
                     engine::LightroomRequest {
+                        source_guard: j.source_guard.as_deref(),
                         folder: source,
                         destination: j.destination.as_deref(),
                         quality: j.quality.unwrap_or(80),
@@ -418,6 +561,9 @@ fn run(j: &Job, base: &Path, metrics: &Metrics, communication: &CommunicationErr
     metrics.summary(&s);
     if s.cancelled {
         return error("LR_JOB_CANCELLED", en);
+    }
+    if let Some(review) = s.review {
+        return review_reply(review, en);
     }
     let failed = s.failed != 0
         || !s.errors.is_empty()
@@ -481,6 +627,7 @@ fn run(j: &Job, base: &Path, metrics: &Metrics, communication: &CommunicationErr
     };
     Reply {
         status: if failed { "ERROR" } else { "OK" }.into(),
+        extra_line: if failed { None } else { counts_line(&s) },
         code: if failed {
             "LR_JOB_INCOMPLETE"
         } else {
@@ -568,6 +715,7 @@ fn bridge(id: &str, direct: Option<(Job, &str)>) -> io::Result<bool> {
                     | "export"
                     | "folder_export"
                     | "source_folder"
+                    | "open_folder"
                     | "install"
                     | "check"
             )
@@ -604,16 +752,22 @@ fn bridge(id: &str, direct: Option<(Job, &str)>) -> io::Result<bool> {
         error("LR_JOB_FORMAT", false)
     };
     let failed = reply.status == "ERROR";
-    let incident = diagnostics::write_job(
-        id,
-        &reply,
-        mode,
-        started.elapsed(),
-        metrics.finish(requested),
-        communication,
-    );
+    // Lua logs the review under the same ID. Reserve the create-new report for the final outcome.
+    let reviewing = reply.status == "REVIEW";
+    let incident = if reviewing {
+        None
+    } else {
+        diagnostics::write_job(
+            id,
+            &reply,
+            mode,
+            started.elapsed(),
+            metrics.finish(requested),
+            communication,
+        )
+    };
     if let Some(live) = running
-        && incident.is_some()
+        && (reviewing || incident.is_some())
     {
         live.finish(id);
     }
@@ -641,6 +795,9 @@ fn bridge(id: &str, direct: Option<(Job, &str)>) -> io::Result<bool> {
     {
         lines.push(release);
     }
+    if let Some(line) = reply.extra_line {
+        lines.push(line);
+    }
     writeln!(f, "{}", lines.join("\n"))?;
     Ok(!failed)
 }
@@ -666,6 +823,7 @@ fn call(args: &[&str]) -> io::Result<bool> {
         destination: None,
         preview_directory: None,
         full_snapshot: None,
+        source_guard: None,
         ai_source: None,
         quality: None,
         photos: Vec::new(),

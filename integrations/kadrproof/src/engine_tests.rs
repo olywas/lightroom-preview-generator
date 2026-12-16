@@ -1,3 +1,12 @@
+#[test]
+fn frame_numbers_do_not_include_raw_extensions_or_folder_numbers() {
+    assert_eq!(frame_number("IMG_0037.CR3"), Some("0037"));
+    assert_eq!(frame_number("Łódź 2026/HAY_0152 (1).CR3"), Some("0152"));
+    assert_eq!(frame_number("A-1.NEF"), Some("1"));
+    assert_eq!(frame_number("2026/Portret.CR3"), None);
+    assert_eq!(frame_number("IMG_123456789012345.jpg"), None);
+}
+
 use super::*;
 use std::fs;
 use std::sync::{Condvar, Mutex, atomic::AtomicUsize, mpsc};
@@ -118,10 +127,11 @@ fn local_layout_resumes_the_existing_kadrproof_checkpoint_in_place() {
     let output = Directory::make(&root.path.join("webp")).unwrap();
     let state_parent = Directory::make(&output.path.join(".state")).unwrap();
     let state = Directory::make(&state_parent.path.join("q072")).unwrap();
-    let (preview, created) = prepare_preview(&first, 72, &output, &BTreeMap::new(), None, None)
-        .unwrap()
-        .finish(&output, Some(&state), None, None)
-        .unwrap();
+    let (preview, created) =
+        prepare_preview(&first, 72, &output, Some(&BTreeMap::new()), None, None)
+            .unwrap()
+            .finish(&output, Some(&state), None, None)
+            .unwrap();
     assert!(created);
     let first_webp = output.path.join(&preview.preview);
     let first_bytes = fs::read(&first_webp).unwrap();
@@ -597,9 +607,8 @@ fn v2_manifest_still_opens_its_folder_and_a_new_run_publishes_to_webp() {
     let old = store_preview(
         &old_output,
         Some(&old_state),
-        &key,
+        &EncodedWebp::new(&key, bytes.clone()),
         stamp,
-        &bytes,
         None,
         None,
     )
@@ -920,9 +929,8 @@ fn previously_migrated_profile_is_rebuilt_and_can_resume_after_update() {
     let old = store_preview(
         &old_output,
         Some(&old_state),
-        &key,
+        &EncodedWebp::new(&key, stale.clone()),
         stamp,
-        &stale,
         None,
         None,
     )
@@ -1008,6 +1016,19 @@ fn stops_a_persistent_output_failure_without_marking_user_cancellation() {
         assert!(!sporadic.stop(None));
         assert!(!sporadic.stop(Some(&source_unavailable(&io::Error::from_raw_os_error(32)))));
     }
+}
+
+#[test]
+fn lightroom_parallelism_respects_cpu_memory_and_io_limits() {
+    let gib = 1024 * 1024 * 1024;
+    assert_eq!(decode_limit(24, 32 * gib), 6);
+    assert_eq!(decode_limit(8, 32 * gib), 4);
+    assert_eq!(decode_limit(24, 8 * gib), 4);
+    assert_eq!(decode_limit(24, 5 * gib), 2);
+    assert_eq!(decode_limit(0, 0), 1);
+    assert_eq!(verify_limit(24, 8 * gib), 4);
+    assert_eq!(verify_limit(24, gib), 1);
+    assert_eq!(verify_limit(1, 32 * gib), 1);
 }
 
 #[test]

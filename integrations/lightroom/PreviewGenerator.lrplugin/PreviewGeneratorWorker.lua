@@ -1,4 +1,6 @@
 local LrFileUtils = import 'LrFileUtils'
+local LrDialogs = import 'LrDialogs'
+local Strings = require 'PreviewGeneratorStrings'
 local LrPathUtils = import 'LrPathUtils'
 local LrTasks = import 'LrTasks'
 local uuidAvailable, LrUUID = pcall(import, 'LrUUID')
@@ -17,24 +19,28 @@ local function jsonString(value)
     return '"' .. escaped .. '"'
 end
 
-local function jobJson(lang, mode, selection, destination)
+local function jobJson(lang, mode, selection, approval)
+    if mode == 'open_folder' then
+        return '{"version":1,"lang":' .. jsonString(lang) .. ',"mode":"open_folder","folder":'
+            .. jsonString(selection.folder) .. '}\n'
+    end
     local head = '{"version":1,"lang":' .. jsonString(lang) .. ',"mode":' .. jsonString(mode)
+        .. ',"source_guard":' .. jsonString(approval or 'check')
 
     local records = {}
     for _, photo in ipairs(selection.photos) do
         local extra = ''
-        if mode == 'folder_export' or mode == 'source_folder' then
+        if photo.flag ~= nil or mode == 'source_folder' then
             extra = ',"flag":' .. tostring(photo.flag or 'null')
-                .. ',"ai":' .. (photo.ai == nil and 'null' or tostring(photo.ai))
-            if mode == 'folder_export' and photo.rendered_name then
-                extra = extra .. ',"rendered_name":' .. jsonString(photo.rendered_name)
-            end
+        end
+        if mode == 'source_folder' then
+            extra = extra .. ',"ai":' .. (photo.ai == nil and 'null' or tostring(photo.ai))
         end
         records[#records + 1] = string.format('{"name":%s,"rating":%s,"selected":%s%s}',
             jsonString(photo.name), tostring(photo.rating or 'null'), photo.selected and 'true' or 'false', extra)
     end
     local output = mode == 'source_folder' and ',"full_snapshot":true,"preview_directory":' .. jsonString(selection.previewDirectory)
-        or ',"destination":' .. (destination and jsonString(destination) or 'null')
+        or ''
     local aiSource = selection.aiSource and ',"ai_source":' .. jsonString(selection.aiSource) or ''
     return head .. ',"folder":' .. jsonString(selection.folder) .. output .. aiSource
         .. ',"quality":' .. tostring(selection.quality or 80) .. ',"photos":[' .. table.concat(records, ',') .. ']}\n'
@@ -119,17 +125,59 @@ function Worker.loadedVersion()
     return '—'
 end
 
+local countKeys = { 'total', 'created', 'upToDate', 'quality', 'verified', 'ai', 'stars', 'picked', 'rejected', 'unmarked' }
+local optionalCounts = { ai = true, stars = true, picked = true, rejected = true }
+local countModes = { source_folder = true, generate = true, ratings = true, replace = true }
+
+local function parseCounts(tail)
+    local fields = tail:match('^\nCOUNTS_V1 ([0-9 %-]+)\n$')
+    if not fields or fields:sub(1, 1) == ' ' or fields:sub(-1) == ' ' or fields:find('  ', 1, true) then return nil end
+    local counts, index = {}, 0
+    for token in fields:gmatch('[^ ]+') do
+        index = index + 1
+        local key = countKeys[index]
+        if not key then return nil end
+        if token ~= '-' or not optionalCounts[key] then
+            local value = token:match('^[0-9]+$') and tonumber(token)
+            -- Lua 5.1 numbers are doubles. Keep only exactly representable integers.
+            if not value or value > 9007199254740991 then return nil end
+            counts[key] = value
+        end
+    end
+    if index ~= #countKeys then return nil end
+    local total = counts.total
+    -- Older sets can retain WebP quality 0 even though new exports start at 1.
+    if total < 1 or counts.created > total or counts.upToDate ~= total - counts.created
+        or counts.quality > 100 or counts.verified > total or counts.unmarked > total then
+        return nil
+    end
+    local marked = total - counts.unmarked
+    for key in pairs(optionalCounts) do
+        if counts[key] and counts[key] > marked then return nil end
+    end
+    return counts
+end
+
 local function parseResult(body, mode, id)
     if type(body) ~= 'string' or #body > 16384 then return nil end
     local status, code, message, folder, report, tail = body:match('^([^\n]+)\n([^\n]+)\n([^\n]+)\n([^\n]*)\n([^\n]*)(.*)$')
     if not status or not code:match('^[A-Z0-9_]+$') or #code > 96 then return nil end
     if (message .. folder .. report):find('[%z\1-\31\127]') then return nil end
-    local release
-    if mode == 'check' and status == 'UPDATE' then
+    local release, counts
+    if status == 'REVIEW' then
+        if mode ~= 'source_folder' and mode ~= 'generate' and mode ~= 'replace' then return nil end
+        local token = tail:match('^\n([a-f0-9]+)\n$')
+        if code ~= 'LR_SOURCE_REVIEW' or folder ~= '' or report ~= '' or not token or #token ~= 64 then return nil end
+        return { status = status, code = code, message = message, token = token, id = id }
+    elseif mode == 'check' and status == 'UPDATE' then
         release = tail:match('^\n([^\n]+)\n?$')
         if not validRelease(release) then return nil end
     else
-        if tail ~= '' and tail ~= '\n' then return nil end
+        if tail ~= '' and tail ~= '\n' then
+            if status ~= 'OK' or code ~= 'LR_JOB_DONE' or not countModes[mode] then return nil end
+            counts = parseCounts(tail)
+            if not counts then return nil end
+        end
         if status ~= 'ERROR' then
             if mode == 'check' then
                 if status ~= 'CURRENT' and status ~= 'UNCONFIGURED' then return nil end
@@ -140,7 +188,12 @@ local function parseResult(body, mode, id)
             end
         end
     end
-    return { status = status, code = code, message = message, folder = folder, report = report, release = release, id = id }
+    if mode == 'open_folder' then
+        local opened = status == 'OK'
+        if folder ~= '' or opened ~= (code == 'LR_FOLDER_OPENED') or (opened and report ~= '') then return nil end
+    end
+    return { status = status, code = code, message = message, folder = folder, report = report,
+        release = release, id = id, counts = counts }
 end
 
 local function readAndRemove(path)
@@ -154,10 +207,9 @@ end
 local function readResult(path, mode, id)
     local body = readAndRemove(path)
     if not body then return nil, 'LR_WORKER_RESULT_UNREADABLE' end
-    -- Five terminated lines distinguish a complete reply from a process cut short.
     if #body > 16384 or body:sub(-1) ~= '\n' then return nil, 'LR_WORKER_RESULT_INVALID' end
     local _, lines = body:gsub('\n', '')
-    if lines ~= 5 then return nil, 'LR_WORKER_RESULT_INVALID' end
+    if lines ~= 5 and lines ~= 6 then return nil, 'LR_WORKER_RESULT_INVALID' end
     local result = parseResult(body, mode, id)
     if not result then return nil, 'LR_WORKER_RESULT_INVALID' end
     return result
@@ -366,7 +418,7 @@ local function runConversion(execute, progressPath, cancelPath, id, hooks, start
     return executed, exitCode
 end
 
-local function run(id, lang, mode, selection, destination, release, hooks, startedAt)
+local function run(id, lang, mode, selection, release, hooks, startedAt, approval)
     local function report(code, counts)
         Diagnostics.log(id, 'worker', code, (LrDate.currentTime() - startedAt) * 1000, counts)
     end
@@ -390,10 +442,6 @@ local function run(id, lang, mode, selection, destination, release, hooks, start
     if selection and Catalog.pathKey(temp) == Catalog.pathKey(selection.folder) then
         return nil, 'LR_WORKER_TEMP_IS_SOURCE'
     end
-    if destination and (not LrPathUtils.isAbsolute(destination) or LrFileUtils.exists(destination) ~= 'directory') then
-        return nil, 'LR_WORKER_DESTINATION_UNAVAILABLE'
-    end
-
     local path, resultPath, progressPath = base .. '.json', base .. '.result', base .. '.progress'
     local failedPath, cancelPath = base .. '.failed', base .. '.cancel'
     if LrFileUtils.exists(path) or LrFileUtils.exists(resultPath)
@@ -406,7 +454,7 @@ local function run(id, lang, mode, selection, destination, release, hooks, start
         if canceled then return nil, 'LR_JOB_CANCELLED' end
     end
     report('LR_WORKER_JOB_WRITE_STARTED')
-    local job = jobJson(lang, mode, selection, destination)
+    local job = jobJson(lang, mode, selection, approval)
     local saved, saveError = writeJob(path, job)
     if not saved then return nil, saveError end
     report('LR_WORKER_JOB_READY')
@@ -446,6 +494,23 @@ local function run(id, lang, mode, selection, destination, release, hooks, start
     if not result then return nil, code end
     report('LR_WORKER_RESULT_READ')
     if exitCode ~= 0 and result.status ~= 'ERROR' then return nil, 'LR_WORKER_PROCESS_FAILED' end
+    if result.status == 'REVIEW' then
+        if approval then return nil, 'LR_SOURCE_REVIEW_STALE' end
+        report(result.code)
+        if hooks and hooks.isCanceled() then return nil, 'LR_JOB_CANCELLED' end
+        local strings = Strings[lang]
+        local path = LrPathUtils.child(selection.folder, selection.previewDirectory or '.previews-local')
+        local info = path .. '\n\n' .. result.message .. '\n\n' .. strings.sourceReviewHint
+        local answer = LrDialogs.confirm(strings.sourceReviewTitle, info, strings.sourceReviewAction, strings.cancel)
+        if answer ~= 'ok' then return nil, 'LR_JOB_CANCELLED' end
+        if hooks and hooks.recheckSource then
+            local refreshed, issue = hooks.recheckSource()
+            if not refreshed then return nil, issue end
+            selection = refreshed
+        end
+        report('LR_SOURCE_REVIEW_APPROVED')
+        return run(id, lang, mode, selection, release, hooks, startedAt, result.token)
+    end
     if result.status == 'ERROR' and result.code == 'LR_JOB_INCOMPLETE' then
         result.failedNames = failedNames(failedPath)
     end
@@ -456,17 +521,27 @@ function Worker.wasCanceled(result, code)
         or (result and result.status == 'ERROR' and result.code == 'LR_JOB_CANCELLED')
 end
 
-function Worker.run(id, lang, mode, selection, destination, release, hooks)
+function Worker.run(id, lang, mode, selection, release, hooks)
     local start = LrDate.currentTime()
     local stage = (mode == 'install' or mode == 'check') and 'updates'
         or (mode == 'diagnostics' and 'diagnostics' or 'worker')
-    local counts = selection and { total = #selection.photos, quality = selection.quality or 80 }
+    local counts
+    if mode == 'open_folder' then
+        counts = {}
+        Diagnostics.paths(counts, nil, selection.folder)
+    elseif selection then
+        counts = { total = #selection.photos, quality = selection.quality or 80 }
+    end
     -- Take the snapshot before logging the act of creating it.
     if mode ~= 'diagnostics' then Diagnostics.log(id, stage, 'LR_WORKER_STARTED', 0, counts) end
-    local ok, result, code = LrTasks.pcall(run, id, lang, mode, selection, destination, release, hooks, start)
+    local ok, result, code = LrTasks.pcall(run, id, lang, mode, selection, release, hooks, start)
     if not ok then result, code = nil, 'LR_WORKER_UNEXPECTED' end
     Diagnostics.log(id, stage, code or (result and result.code), (LrDate.currentTime() - start) * 1000, counts)
     return result, code
+end
+
+function Worker.openFolder(id, lang, path)
+    return Worker.run(id, lang, 'open_folder', { folder = path })
 end
 
 return Worker

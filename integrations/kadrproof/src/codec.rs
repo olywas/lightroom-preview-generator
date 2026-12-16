@@ -49,7 +49,7 @@ pub fn supported(path: &Path) -> bool {
 
 /// Reads one local original and returns a metadata-free, lossy WebP.
 pub fn encode(path: &Path, quality: u8) -> Result<Vec<u8>, String> {
-    encode_observed(path, quality, None)
+    encode_observed(path, quality, None, None)
 }
 
 pub enum CodecPhase {
@@ -60,6 +60,7 @@ pub enum CodecPhase {
 pub fn encode_observed(
     path: &Path,
     quality: u8,
+    guarded: Option<&File>,
     mut observe: Option<&mut dyn FnMut(CodecPhase, Duration, bool)>,
 ) -> Result<Vec<u8>, String> {
     if quality > 100 {
@@ -68,7 +69,7 @@ pub fn encode_observed(
     let kind = SourceKind::from_path(path)
         .ok_or("CODEC_SOURCE_UNSUPPORTED: Wybierz obsługiwany plik RAW lub JPEG.")?;
     let read_started = observe.is_some().then(Instant::now);
-    let source = read_source(path, kind.max_bytes());
+    let source = read_source(path, guarded, kind.max_bytes());
     if let Some((observe, started)) = observe.as_mut().zip(read_started) {
         observe(CodecPhase::Read, started.elapsed(), source.is_err());
     }
@@ -99,12 +100,20 @@ fn generate(kind: SourceKind, source: Vec<u8>, quality: u8) -> Result<Vec<u8>, S
     encode_rgb(&pixels, quality)
 }
 
-fn read_source(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
-    let meta = fs::symlink_metadata(path).map_err(read_error)?;
-    if !local_regular(&meta) {
-        return Err("CODEC_SOURCE_LOCAL: Wybierz zwykły plik dostępny lokalnie.".into());
-    }
-    let mut file = File::open(path).map_err(read_error)?;
+fn read_source(path: &Path, guarded: Option<&File>, max_bytes: u64) -> Result<Vec<u8>, String> {
+    // The engine has already checked the path and opened a fresh, read-only handle.
+    // Reuse it for the bytes whose identity and timestamps it checks before publication.
+    let opened;
+    let mut file = if let Some(file) = guarded {
+        file
+    } else {
+        let meta = fs::symlink_metadata(path).map_err(read_error)?;
+        if !local_regular(&meta) {
+            return Err("CODEC_SOURCE_LOCAL: Wybierz zwykły plik dostępny lokalnie.".into());
+        }
+        opened = File::open(path).map_err(read_error)?;
+        &opened
+    };
     let meta = file.metadata().map_err(read_error)?;
     if !local_regular(&meta) {
         return Err("CODEC_SOURCE_LOCAL: Wybierz zwykły plik dostępny lokalnie.".into());

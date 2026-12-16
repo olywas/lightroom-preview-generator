@@ -51,7 +51,7 @@ fn invoke_in(j: &Job, dir: &Path) -> Result<Reply, &'static str> {
             status:"UNCONFIGURED".into(),code:"LR_UPDATE_UNCONFIGURED".into(),
             message: if j.lang=="en"{"This build has no update channel. Use the latest installer from the publisher."}
             else{"Ta wersja nie ma podłączonego kanału aktualizacji. Użyj nowszego instalatora od wydawcy."}.into(),
-            client_event_id:None,release:None,output:None,report:None
+            client_event_id:None,release:None,output:None,report:None,extra_line:None
         });
     }
     let installed = config["installedVersion"].as_str().ok_or(CONFIG)?;

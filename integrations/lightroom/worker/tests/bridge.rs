@@ -70,13 +70,15 @@ fn diagnostics_exports_only_technical_fields_and_keeps_a_bounded_history() {
     };
     assert_eq!(report(ID)["events"], json!([]));
     let original = json!({"component":"PreviewGeneratorWorker","job_id":ID,"event_id":ID,
-        "version":"1.8.5","stage":"source_folder","status":"ERROR","unix_time":1789000001,
-        "code":"LR_JOB_INCOMPLETE","input":"private-client.jpg","counts":{"failed":486, "private-client":44},
+        "version":"1.8.15","stage":"source_folder","status":"ERROR","unix_time":1789000001,
+        "code":"LR_JOB_INCOMPLETE","input":"private-client.jpg",
+        "counts":{"failed":486,"decode_workers":6,"verify_workers":4,"private-client":44},
         "errors":[{"operation":"rename_output","code":"KADR_OUTPUT_WRITE","os_code":32,"count":486,"message":"private-client"}],
         "phases":{"write_webp":{"failures":486,"path":"private-client"}}});
     fs::write(logs.join(format!("job-{ID}.json")), original.to_string()).unwrap();
     let live = json!({"component":"PreviewGeneratorWorker","status":"RUNNING","job_id":ID,"event_id":ID,
-        "stage":"source_folder","unix_time":1789000002,"active_ms":{"rename_output":2000,"private-client":1}});
+        "stage":"source_folder","unix_time":1789000002,"active_ms":{"rename_output":2000,"private-client":1},
+        "counts":{"decode_workers":"private-client.jpg","verify_workers":[4]}});
     fs::write(logs.join(format!("running-{ID}.json")), live.to_string()).unwrap();
     let lua = json!({"component":"PreviewGeneratorLightroom","code":"LR_WORKER_STARTED","stage":"worker",
         "version":"1.8.7","event_id":ID,"unix_time":1789000000,"file":"private-client"});
@@ -113,7 +115,11 @@ fn diagnostics_exports_only_technical_fields_and_keeps_a_bounded_history() {
         assert_eq!(data["events"][1]["errors"][0]["os_code"], 32);
         assert_eq!(data["last_worker_error"]["code"], "LR_UPDATE_CLIENT");
         assert_eq!(data["events"][2]["active_ms"]["rename_output"], 2000);
-        assert_eq!(data["events"][1]["counts"]["failed"], 486);
+        assert_eq!(
+            data["events"][1]["counts"],
+            json!({"failed":486,"decode_workers":6,"verify_workers":4})
+        );
+        assert_eq!(data["events"][2]["counts"], json!({}));
         assert_eq!(data["events"][1]["phases"]["write_webp"]["failures"], 486);
     }
     assert!(foreign.exists());
@@ -266,14 +272,35 @@ fn diagnostics_explains_win32_rename_errors_in_the_worker_summary() {
     let profile = tempfile::tempdir().unwrap();
     let logs = profile.path().join("PreviewGenerator/Logs");
     fs::create_dir_all(&logs).unwrap();
-    for (number, os_code, explanation, next_step) in [
-        ("1", 32, "blokad", "Zamknij"),
-        ("2", 5, "odmówił dostępu", "uprawnienia"),
+    for (number, operation, os_code, explanation, next_step) in [
+        ("1", "rename_output", 32, "blokad", "Zamknij"),
+        ("2", "rename_output", 5, "odmówił dostępu", "uprawnienia"),
+        ("3", "rename_output", 32, "folderze roboczym", "Zaktualizuj"),
+        (
+            "4",
+            "rename_output_directory",
+            32,
+            "całego folderu",
+            "Nie usuwaj",
+        ),
+        ("5", "create_staged", 32, "nowego pliku", "Nie usuwaj"),
+        ("6", "rename_output", 123, "nazwę", "ścieżką"),
+        ("7", "index_in_use", 5, "otwarty indeks", "zakończeniu"),
+        ("8", "index_in_use", 32, "otwarty indeks", "zakończeniu"),
+        ("9", "replace_index", 32, "podmianę JSON", "raport"),
     ] {
-        let worker_error = json!({
+        let mut worker_error = json!({
             "component":"PreviewGeneratorWorker", "job_id":ID, "event_id":ID,
             "stage":"source_folder", "code":"LR_JOB_INCOMPLETE", "status":"ERROR", "unix_time":1,
-            "errors":[{"operation":"rename_output","code":"KADR_OUTPUT_WRITE","os_code":os_code}]
+            "errors":[{"operation":operation,"code":"KADR_OUTPUT_WRITE","os_code":os_code}]
+        });
+        if number == "3" {
+            worker_error["phases"] = json!({"create_staging":{"operations":1}});
+        }
+        worker_error["publication"] = json!({
+            "target":"index", "outcome":"in_use", "protocol":131072,
+            "attempts":8, "wait_ms":4110, "native_code":5, "exclusive_probe":32,
+            "private_path":"hidden-personal-data", "last_code":"hidden-personal-data"
         });
         fs::write(
             logs.join(format!("job-{ID}.json")),
@@ -295,6 +322,10 @@ fn diagnostics_explains_win32_rename_errors_in_the_worker_summary() {
         let report: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         let error = &report["last_worker_error"];
         assert_eq!(error["code"], "LR_JOB_INCOMPLETE");
+        assert_eq!(error["publication"]["native_code"], 5);
+        assert_eq!(error["publication"]["exclusive_probe"], 32);
+        assert_eq!(error["publication"]["target"], "index");
+        assert!(!report.to_string().contains("hidden-personal-data"));
         assert_eq!(error["errors"][0]["os_code"], os_code);
         assert!(error["explanation"].as_str().unwrap().contains(explanation));
         assert!(error["next_step"].as_str().unwrap().contains(next_step));
@@ -330,6 +361,8 @@ fn a_cancel_marker_stops_the_job_before_any_new_output() {
     assert!(cancel.is_file(), "Lightroom owns the cancellation marker");
     let log: Value = serde_json::from_slice(&fs::read(&reply[4]).unwrap()).unwrap();
     assert_eq!(log["code"], "LR_JOB_CANCELLED");
+    assert_eq!(log["status"], "CANCELLED");
+    assert_eq!(log["counts"]["cancelled"], true);
     assert_eq!(log["counts"]["cancelled"], true);
 }
 
@@ -950,6 +983,199 @@ fn folder_export_includes_unselected_and_uncatalogued_photos_and_tracks_the_rena
 }
 
 #[test]
+fn frame_number_keeps_leading_zeroes_and_legacy_links_survive_rating_changes() {
+    let profile = tempfile::tempdir().unwrap();
+    let source = profile.path().join("source");
+    fs::create_dir(&source).unwrap();
+    let photo = "Łąka_0027 (kopia).jpg";
+    let alternate = "Łąka_0027.jpeg";
+    let fixture = include_bytes!("../../../../tests/fixtures/gradient-landscape.jpg");
+    for name in [photo, alternate] {
+        fs::write(source.join(name), fixture).unwrap();
+    }
+    let job = |rating| {
+        json!({"version":1,"lang":"pl","mode":"source_folder","folder":source,
+        "quality":80,"photos":[{"name":photo,"rating":rating,"selected":true,"ai":true}]})
+    };
+    let reply = call_in(profile.path(), ID, job(1));
+    assert_eq!(reply[0], "OK", "{reply:?}");
+    let output = source.join(".previews-local");
+    let path = output.join("manifest-00000000000000000001.json");
+    let text = fs::read_to_string(&path).unwrap();
+    let mut index: Value = serde_json::from_str(&text).unwrap();
+    let new_name = index["files"][photo]["preview"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let other = index["files"][alternate]["preview"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let suffix = "-1600-80-0027.webp";
+    assert_ne!(new_name, other);
+    for name in [&new_name, &other] {
+        assert!(name.ends_with(suffix), "{name}");
+        assert!(output.join(name).is_file());
+    }
+    assert!(text.contains("\"file_id\": [") && !text.contains("\"file_id\": [\n"));
+    assert!(text.contains(&format!(
+        "\"{photo}\": {{\n      \"preview\": \"{new_name}\""
+    )));
+    assert!(text.find("\"lightroom\":").unwrap() < text.find("\"file_id\":").unwrap());
+
+    // Simulate a published pre-upgrade gallery, including a one-line index.
+    let old_name = format!("{}.webp", new_name.strip_suffix(suffix).unwrap());
+    fs::rename(output.join(&new_name), output.join(&old_name)).unwrap();
+    index["files"][photo]["preview"] = json!(old_name);
+    fs::write(&path, serde_json::to_vec(&index).unwrap()).unwrap();
+    let state = || {
+        [&old_name, &other].map(|name| {
+            let file = output.join(name);
+            (
+                fs::read(&file).unwrap(),
+                fs::metadata(file).unwrap().modified().unwrap(),
+            )
+        })
+    };
+    let before = state();
+    let reply = call_in(
+        profile.path(),
+        "39268601-ff1a-4984-adb2-543b967df841",
+        job(3),
+    );
+    assert_eq!(reply[0], "OK", "{reply:?}");
+    let current = fs::read_to_string(&path).unwrap();
+    assert!(current.lines().count() > 10);
+    let updated: Value = serde_json::from_str(&current).unwrap();
+    assert_eq!(updated["files"], index["files"]);
+    assert_eq!(updated["lightroom"]["files"][photo]["rating"], 3);
+    assert_eq!(state(), before);
+    // Repair a missing photo under its old link, not under a numbered replacement.
+    fs::remove_file(output.join(&old_name)).unwrap();
+    let repaired = call_in(
+        profile.path(),
+        "dc4db529-9beb-45ac-9e45-ad7bbae815f2",
+        job(3),
+    );
+    assert_eq!(repaired[0], "OK", "{repaired:?}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), current);
+    assert_eq!(state()[0].0, before[0].0);
+    assert_eq!(state()[1], before[1]);
+    assert_eq!(fs::read_dir(output).unwrap().count(), 3);
+    assert_eq!(fs::read_dir(source).unwrap().count(), 3);
+}
+
+#[test]
+fn open_folder_never_launches_files_or_unrelated_paths_and_explains_missing_sets() {
+    let profile = tempfile::tempdir().unwrap();
+    let parent = profile.path().join("Sesja & Łąka (01)");
+    fs::create_dir(&parent).unwrap();
+    let previews = parent.join(".previews-local");
+    let job =
+        |path: &Path, lang| json!({"version":1,"mode":"open_folder","lang":lang,"folder":path});
+    let missing = call_in(profile.path(), ID, job(&previews, "pl"));
+    assert_eq!(missing[1], "LR_FOLDER_UNAVAILABLE", "{missing:?}");
+    assert!(missing[2].contains("Eksplorator") && missing[2].contains(ID));
+    let report = fs::read_to_string(&missing[4]).unwrap();
+    assert!(!report.contains("Łąka"));
+    let details: Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(details["stage"], "open_folder");
+    assert!(details["communication_errors"]["LR_FOLDER_UNAVAILABLE"].is_number());
+    assert!(!previews.exists());
+    fs::write(&previews, b"data, not a directory").unwrap();
+    assert_eq!(call(job(&previews, "en"))[1], "LR_FOLDER_UNAVAILABLE");
+    assert_eq!(fs::read(&previews).unwrap(), b"data, not a directory");
+    for path in [
+        parent.clone(),
+        parent.join("file.lnk"),
+        parent.join("file.jpg"),
+        parent.join("..").join(".previews-local"),
+        parent.join(".previews-local:stream"),
+        PathBuf::from("relative/.previews-local"),
+        PathBuf::from(r"\\.\C:\.previews-local"),
+    ] {
+        let invalid = call(job(&path, "en"));
+        assert_eq!(invalid[1], "LR_FOLDER_PATH_INVALID", "{invalid:?}");
+        assert!(invalid[2].contains("Explorer"));
+    }
+    let mut invalid = job(&previews, "pl");
+    invalid["destination"] = json!(parent);
+    assert_eq!(call(invalid)[1], "LR_JOB_FORMAT");
+}
+
+#[test]
+fn source_guard_binds_review_to_folder_index_and_actual_files() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("sesja");
+    fs::create_dir(&source).unwrap();
+    let fixture = include_bytes!("../../../../tests/fixtures/gradient-landscape.jpg");
+    let put = |name: &str| fs::write(source.join(name), fixture).unwrap();
+    put("A.jpg");
+    let job = json!({"version":1,"lang":"pl","mode":"source_folder","folder":source,
+        "photos":[{"name":"A.jpg","selected":true,"rating":2,"flag":0}]});
+    assert_eq!(call(job.clone())[0], "OK");
+    let output = source.join(".previews-local");
+    let index = output.join("manifest-00000000000000000001.json");
+    let old = fs::read(&index).unwrap();
+    put("B.jpg");
+    let review = call(job.clone());
+    assert_eq!(review[0], "REVIEW", "{review:?}");
+    assert_eq!(review[1], "LR_SOURCE_REVIEW");
+    assert!(review[2].contains("B.jpg"));
+    assert_eq!(review[5].len(), 64);
+    assert_eq!(fs::read_dir(&output).unwrap().count(), 2);
+    assert_eq!(fs::read(&index).unwrap(), old);
+    let mut approve = job.clone();
+    approve["source_guard"] = json!(review[5]);
+    let mut new_set = approve.clone();
+    new_set["preview_directory"] = json!(".previews-local-second");
+    assert_eq!(call(new_set)[1], "LR_SOURCE_REVIEW_STALE");
+    assert!(!source.join(".previews-local-second").exists());
+    let another = root.path().join("another");
+    let foreign = another.join(".previews-local");
+    fs::create_dir_all(&foreign).unwrap();
+    fs::write(another.join("A.jpg"), fixture).unwrap();
+    fs::write(foreign.join(index.file_name().unwrap()), &old).unwrap();
+    let mut misplaced = approve.clone();
+    misplaced["folder"] = json!(another);
+    assert_eq!(call(misplaced)[1], "LR_OUTPUT_FOREIGN");
+    assert_eq!(fs::read_dir(foreign).unwrap().count(), 1);
+    let mut altered = old.clone();
+    altered.push(b' ');
+    fs::write(&index, &altered).unwrap();
+    assert_eq!(call(approve.clone())[1], "LR_SOURCE_REVIEW_STALE");
+    assert_eq!(fs::read(&index).unwrap(), altered);
+    fs::write(&index, &old).unwrap();
+    fs::rename(source.join("B.jpg"), source.join("C.jpg")).unwrap();
+    assert_eq!(call(approve.clone())[1], "LR_SOURCE_REVIEW_STALE");
+    assert_eq!(fs::read(&index).unwrap(), old);
+    approve["source_guard"] = json!(call(job.clone())[5]);
+    assert_eq!(call(approve.clone())[0], "OK");
+    assert_eq!(call(approve)[1], "LR_SOURCE_REVIEW_STALE");
+    let mut ratings = job.clone();
+    ratings["photos"][0]["rating"] = json!(4);
+    assert_eq!(call(ratings)[0], "OK");
+    let updated = fs::read(&index).unwrap();
+    fs::remove_file(source.join("C.jpg")).unwrap();
+    put("D.jpg");
+    let changes = call(job.clone());
+    assert_eq!(changes[0], "REVIEW");
+    assert!(changes[2].contains("D.jpg") && changes[2].contains("C.jpg"));
+    fs::remove_file(source.join("D.jpg")).unwrap();
+    fs::write(source.join("C.jpg"), b"replacement").unwrap();
+    assert_eq!(call(job.clone())[0], "REVIEW");
+    assert_eq!(fs::read(&index).unwrap(), updated);
+    fs::write(source.join("A.jpg"), b"different session").unwrap();
+    assert_eq!(call(job.clone())[1], "LR_SOURCE_SET_MISMATCH");
+    assert_eq!(fs::read(&index).unwrap(), updated);
+    let mut swapped: Value = serde_json::from_slice(&updated).unwrap();
+    swapped["files"]["C.jpg"] = swapped["files"]["A.jpg"].clone();
+    fs::write(&index, swapped.to_string()).unwrap();
+    assert_eq!(call(job)[1], "LR_PREVIEW_MAPPING_MISMATCH");
+    assert_eq!(fs::read_to_string(&index).unwrap(), swapped.to_string());
+}
+
+#[test]
 fn source_folder_indexes_all_originals_and_refreshes_only_their_annotations() {
     let profile = tempfile::tempdir().unwrap();
     let source = profile.path().join("source");
@@ -996,7 +1222,26 @@ fn source_folder_indexes_all_originals_and_refreshes_only_their_annotations() {
         "{reply:?}"
     );
     assert!(reply[2].contains("Utworzono: 4. Aktualne: 0."));
+    assert_eq!(reply[5], "COUNTS_V1 4 4 0 73 4 2 3 2 1 1");
     let output = source.join(".previews-local-sesja_2");
+    let phases = |id: &str| {
+        let path = profile
+            .path()
+            .join(format!("PreviewGenerator/Logs/job-{id}.json"));
+        let log: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        for key in ["decode_workers", "verify_workers"] {
+            assert!((1..=4).contains(&log["counts"][key].as_u64().unwrap()));
+        }
+        log["phases"].clone()
+    };
+    let first = phases(ID);
+    assert_eq!(first["verify_sources"]["operations"], 1);
+    assert_eq!(first["verify_webp"]["operations"], 1);
+    assert_eq!(first["create_staged"]["operations"], 5);
+    assert_eq!(first["flush_staged"]["operations"], 5);
+    assert_eq!(first["verify_staged_manifest"]["operations"], 1);
+    assert_eq!(first["publish_set"]["operations"], 1);
+    assert!(first["rename_output"].is_null());
     assert_eq!(Path::new(&reply[3]), output);
     assert!(!source.join(".previews-local").exists());
     let manifest = output.join("manifest-00000000000000000001.json");
@@ -1008,6 +1253,7 @@ fn source_folder_indexes_all_originals_and_refreshes_only_their_annotations() {
         job.clone(),
     );
     assert_eq!(repeated[0], "OK", "{repeated:?}");
+    assert_eq!(repeated[5], "COUNTS_V1 4 0 4 73 4 2 3 2 1 1");
     assert_eq!(fs::read(&manifest).unwrap(), first_bytes);
     let index = || -> Value {
         serde_json::from_slice(
@@ -1073,6 +1319,10 @@ fn source_folder_indexes_all_originals_and_refreshes_only_their_annotations() {
     );
     assert!(reply[2].contains("Utworzono: 0. Aktualne: 4."));
     assert!(reply[2].contains("Jakość: 73. Sprawdzono: 4."));
+    assert_eq!(reply[5], "COUNTS_V1 4 0 4 73 4 2 3 1 3 0");
+    let second = phases("39268601-ff1a-4984-adb2-543b967df841");
+    assert_eq!(second["rename_output"]["operations"], 1);
+    assert!(second["create_staged"].is_null());
     let refreshed = index();
     assert_eq!(refreshed["quality"], 73);
     assert_eq!(
@@ -1120,7 +1370,7 @@ fn source_folder_keeps_known_ai_when_refreshing_ratings_without_an_ai_source() {
         "version":1,"lang":"en","mode":"source_folder","folder":source,"photos":[
             {"name":"ai.jpg","rating":3,"selected":true,"ai":true},
             {"name":"non-ai.jpg","rating":2,"selected":false,"ai":false},
-            {"name":"replaced.jpg","rating":1,"selected":false,"ai":true}
+            {"name":"replaced.jpg","rating":1,"selected":false,"ai":true,"flag":1}
         ]
     });
     let reply = call_in(profile.path(), ID, job.clone());
@@ -1138,8 +1388,24 @@ fn source_folder_keeps_known_ai_when_refreshing_ratings_without_an_ai_source() {
         {"name":"non-ai.jpg","rating":4,"selected":false,"ai":null},
         {"name":"replaced.jpg","rating":3,"selected":false,"ai":null}
     ]);
+    let review_id = "39268601-ff1a-4984-adb2-543b967df841";
+    let review = call_in(profile.path(), review_id, job.clone());
+    assert_eq!(review[0], "REVIEW", "{review:?}");
+    assert!(review[2].contains("Changed (1) — replaced.jpg"));
+    // The Lightroom bridge consumes the review and keeps one job ID for the final report.
+    fs::remove_file(profile.path().join(format!("preview-{review_id}.result"))).unwrap();
+    job["source_guard"] = json!(review[5]);
     let reply = call_in(profile.path(), "39268601-ff1a-4984-adb2-543b967df841", job);
     assert_eq!(reply[0], "OK", "{reply:?}");
+    let log = fs::read_to_string(
+        profile
+            .path()
+            .join(format!("PreviewGenerator/Logs/job-{review_id}.json")),
+    )
+    .unwrap();
+    assert!(
+        log.contains("LR_JOB_DONE") && !log.contains("replaced.jpg") && !log.contains(&review[5])
+    );
     let index: Value = serde_json::from_slice(
         &fs::read(source.join(".previews-local/manifest-00000000000000000001.json")).unwrap(),
     )
@@ -1150,6 +1416,7 @@ fn source_folder_keeps_known_ai_when_refreshing_ratings_without_an_ai_source() {
     assert_eq!(photos["non-ai.jpg"]["ai"], false);
     assert_eq!(photos["non-ai.jpg"]["rating"], 4);
     assert!(photos["replaced.jpg"]["ai"].is_null());
+    assert_eq!(photos["replaced.jpg"].get("flag"), Some(&Value::Null));
     assert_eq!(photos["replaced.jpg"]["rating"], 3);
     assert_eq!(
         index["display_names"],
@@ -1223,6 +1490,116 @@ fn source_folder_uses_the_default_without_catalog_annotations() {
         json!({"all":1,"ai":null,"combined":null,"stars":0,"ai_unknown":1,"ratings_unknown":1})
     );
     assert_eq!(index.get("ai_source"), Some(&Value::Null));
+    assert_eq!(reply[5], "COUNTS_V1 1 1 0 80 1 - - - - 1");
+}
+
+#[test]
+fn source_folder_tracks_flags_independently_on_refresh() {
+    let src = tempfile::tempdir().unwrap();
+    for name in ["a.jpg", "b.jpg", "c.jpg", "outside.jpg"] {
+        fs::write(
+            src.path().join(name),
+            include_bytes!("../../../../tests/fixtures/gradient-landscape.jpg"),
+        )
+        .unwrap();
+    }
+    let mut job = json!({
+        "version":1,"lang":"pl","mode":"source_folder","folder":src.path(),
+        "full_snapshot":true,"ai_source":"partial_import","photos":[
+            {"name":"a.jpg","rating":0,"selected":false,"flag":1,"ai":true},
+            {"name":"b.jpg","rating":4,"selected":true,"flag":0,"ai":true},
+            {"name":"c.jpg","rating":3,"selected":false,"flag":-1,"ai":true},
+            {"name":"outside.jpg","rating":null,"selected":false,"flag":null,"ai":false}
+        ]
+    });
+    let first = call(job.clone());
+    assert_eq!(first[0], "OK", "{first:?}");
+    let manifest = Path::new(&first[3]).join("manifest-00000000000000000001.json");
+    let read = || serde_json::from_slice::<Value>(&fs::read(&manifest).unwrap()).unwrap();
+    let before = read();
+    assert_eq!(before["lightroom"]["files"]["a.jpg"]["flag"], 1);
+    assert_eq!(before["lightroom"]["files"]["b.jpg"]["flag"], 0);
+    assert_eq!(before["lightroom"]["files"]["c.jpg"]["flag"], -1);
+    job["photos"][0]["flag"] = Value::Null;
+    job["photos"][1]["flag"] = json!(1);
+    job["photos"][2].as_object_mut().unwrap().remove("flag");
+    let refresh = call(job.clone());
+    assert_eq!(refresh[0], "OK", "{refresh:?}");
+    let after = read();
+    let mut expected = before["lightroom"]["files"].clone();
+    expected["b.jpg"]["flag"] = json!(1);
+    assert_eq!(after["lightroom"]["files"], expected);
+    assert_eq!(after["files"], before["files"]);
+    assert_eq!(refresh[5], "COUNTS_V1 4 0 4 80 4 3 2 2 1 1");
+
+    job["photos"][0]["flag"] = json!(0);
+    job["photos"][1]["flag"] = json!(-1);
+    job["photos"][2]["flag"] = json!(0);
+    let cleared = call(job.clone());
+    assert_eq!(cleared[0], "OK", "{cleared:?}");
+    expected["a.jpg"]["flag"] = json!(0);
+    expected["b.jpg"]["flag"] = json!(-1);
+    expected["c.jpg"]["flag"] = json!(0);
+    assert_eq!(read()["lightroom"]["files"], expected);
+    assert_eq!(read()["files"], before["files"]);
+    assert_eq!(cleared[5], "COUNTS_V1 4 0 4 80 4 3 2 0 1 1");
+
+    // An original removed from the catalog has no current flag or rating.
+    job["photos"][0]["selected"] = json!(true);
+    job["photos"][1] = json!({
+        "name":"b.jpg","rating":null,"selected":false,"flag":null,"ai":false
+    });
+    let removed = call(job.clone());
+    assert_eq!(removed[0], "OK", "{removed:?}");
+    let outside = read();
+    assert_eq!(
+        outside["lightroom"]["files"]["b.jpg"].get("flag"),
+        Some(&Value::Null)
+    );
+    job["photos"][0]["flag"] = json!(2);
+    assert_eq!(call(job)[1], "LR_JOB_SELECTION");
+    assert_eq!(read(), outside);
+}
+
+#[test]
+fn library_counts_picks_separately_and_clears_only_explicit_zeroes() {
+    let src = tempfile::tempdir().unwrap();
+    for name in ["a.jpg", "b.jpg", "c.jpg"] {
+        fs::write(
+            src.path().join(name),
+            include_bytes!("../../../../tests/fixtures/gradient-landscape.jpg"),
+        )
+        .unwrap();
+    }
+    let mut job = json!({
+        "version":1,"lang":"en","mode":"generate","quality":80,"folder":src.path(),"photos":[
+            {"name":"a.jpg","rating":0,"selected":false,"flag":1},
+            {"name":"b.jpg","rating":0,"selected":false,"flag":-1},
+            {"name":"c.jpg","rating":0,"selected":true,"flag":0}
+        ]
+    });
+    let first = call(job.clone());
+    assert_eq!(first[0], "OK", "{first:?}");
+    assert_eq!(first[5], "COUNTS_V1 3 3 0 80 3 - 0 1 1 1");
+    let manifest = Path::new(&first[3]).join("manifest-00000000000000000001.json");
+    let read = || serde_json::from_slice::<Value>(&fs::read(&manifest).unwrap()).unwrap();
+    let before = read();
+    assert_eq!(before["lightroom"]["files"]["a.jpg"]["flag"], 1);
+    job["mode"] = json!("ratings");
+    job["photos"][0]["flag"] = json!(0);
+    job["photos"][1].as_object_mut().unwrap().remove("flag");
+    let changed = call(job.clone());
+    assert_eq!(changed[0], "OK", "{changed:?}");
+    assert_eq!(changed[5], "COUNTS_V1 3 0 3 80 3 - 0 0 1 2");
+    let after = read();
+    assert_eq!(after["files"], before["files"]);
+    assert_eq!(after["lightroom"]["files"]["a.jpg"]["flag"], 0);
+    assert_eq!(after["lightroom"]["files"]["b.jpg"]["flag"], -1);
+    job["photos"][0]["flag"] = json!(2);
+    let error = call(job);
+    assert_eq!(error[1], "LR_JOB_SELECTION");
+    assert!(error[5].is_empty());
+    assert_eq!(read(), after);
 }
 
 #[test]
@@ -1266,6 +1643,7 @@ fn classic_ratings_refresh_preserves_ai_and_flags_from_a_source_folder() {
     assert_eq!(reply[0], "OK", "{reply:?}");
     let index: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
     assert_eq!(index["lightroom"], legacy["lightroom"]);
+    assert_eq!(reply[5], "COUNTS_V1 1 0 1 80 1 1 1 1 0 0");
     assert_eq!(index["ai_source"], "flags");
     assert_eq!(
         index["summary"],

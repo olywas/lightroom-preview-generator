@@ -1,4 +1,4 @@
-local version = { major = 1, minor = 8, revision = 8, build = 0 }
+local version = { major = 1, minor = 8, revision = 16, build = 0 }
 local label = string.format(' (%d.%d.%d)', version.major, version.minor, version.revision)
 
 return {

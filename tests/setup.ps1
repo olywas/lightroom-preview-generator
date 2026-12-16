@@ -114,6 +114,7 @@ try {
 
         Assert-Equal (Invoke-Isolated $packagePath "/S /ISOLATED /D=$legacyTarget") 0 'Setup upgrades a plug-in with an unchanged owned preset'
         $newPreset = Get-Content -LiteralPath $preset -Raw
+        Assert-Equal ($newPreset -match 'title\s*=\s*"Podglądy WebP"') $true 'Upgrade replaces the legacy display name at the same path'
         Assert-Equal ($newPreset -match 'export_destinationType\s*=\s*"sourceFolder"') $true 'Upgrade replaces the obsolete chooseLater destination with sourceFolder'
         Assert-Equal (Get-FileHash -LiteralPath $preset).Hash $presetHash 'The upgraded preset matches the new bundle'
         Assert-Equal (Get-Content -LiteralPath $preset -Stream $ownerStream -Raw) "${ownerHash}:${presetHash}$([char]0)" 'Upgrade updates the preset ownership stream'

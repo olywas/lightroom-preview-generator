@@ -1,5 +1,42 @@
 # Historia zmian
 
+## 1.8.16 · 16 grudnia 2026
+
+Wydanie zawiera również opisane poniżej zmiany z wersji testowych 1.8.9–1.8.15. Generator tworzy podglądy przy oryginałach, sprawdza skład folderu i obsługuje więcej plików równolegle.
+
+- Ponowny eksport w tym samym folderze uzupełnia flagi w starszym pojedynczym indeksie `.previews-local`. Aktualne WebP zachowują swoje nazwy i zawartość.
+- Ponowny eksport zachowuje ostatnią znaną flagę niezmienionego zdjęcia w katalogu, jeżeli Lightroom chwilowo nie zwrócił informacji o fladze. Jawne zdjęcie flagi zapisuje 0. Podmieniony oryginał nie dziedziczy wcześniejszego oznaczenia.
+- Testy sprawdzają odczyt i zapis flag niezależnie od gwiazdek, bieżącego zaznaczenia i preselekcji z częściowego importu. Bez zmian interfejsu i formatu indeksu.
+
+## 1.8.15 · Kandydat lokalny
+
+- Generator dobiera od jednego do sześciu wątków do odczytu i tworzenia WebP. Bierze pod uwagę procesor i wolną pamięć. Czyta zdjęcie przez ten sam uchwyt, którego używa do sprawdzenia oryginału.
+- Po generowaniu sprawdza atrybuty oryginałów i zawartość WebP w dwóch kolejnych etapach, do czterech plików równolegle. Zachowano kontrolę sum plików, kolejność zapisu oraz dotychczasowe ustawienia obrazu.
+- Raport diagnostyczny zapisuje liczbę wątków i osobne czasy obu kontroli. Krótkie operacje są sumowane przed zaokrągleniem do milisekund.
+
+## 1.8.14 · Kandydat lokalny
+
+- Wynik eksportu i poleceń Biblioteki pokazuje dwa rzędy liczników po polsku lub angielsku. Drugi rząd podaje preselekcję AI, zdjęcia z gwiazdkami, flagi wyboru, odrzucenia oraz kadry bez zapisanych oznaczeń.
+- Polecenia Biblioteki przekazują teraz także flagi Lightrooma. Ponowne odczytanie flag lub gwiazdek aktualizuje indeks i pozostawia aktualne WebP bez zmian. Zakres eksportu i widoczność galerii pozostają takie jak wcześniej.
+
+## 1.8.13 · Kandydat lokalny
+
+- **Otwórz folder** w wyniku eksportu oraz generowania z Biblioteki przekazuje do Eksploratora bezpośrednio folder podglądów. Ścieżka pozostaje w danych zlecenia, również przy polskich znakach i nazwach udziałów sieciowych.
+- Brak dostępu, błąd otwarcia lub brak odpowiedzi przez 15 sekund wyświetla ścieżkę do skopiowania oraz kod i identyfikator próby. Szybkie podwójne kliknięcie wysyła jedno zlecenie.
+
+## 1.8.12 · Kandydat lokalny
+
+- Eksport porównuje katalog Lightrooma, folder oryginałów, podfolder WebP oraz zdjęcia na dysku i w katalogu z odczytem zatwierdzonym w oknie eksportu. Zmiana ocen lub flag pozostaje dozwolona.
+- Przy ponownym generowaniu w istniejącym zestawie generator pokazuje dodane, brakujące i zmienione zdjęcia. Potwierdzenie dotyczy tylko sprawdzonego zestawu i indeksu. Anulowanie pozostawia dotychczasowe podglądy i JSON.
+- Zapis zatrzymuje się, gdy żaden oryginał nie pasuje, folder należy do innej sesji albo indeks łączy oryginał z niewłaściwym podglądem.
+
+## 1.8.11 · Kandydat lokalny
+
+- Preset **Podglądy WebP** i polecenia z Biblioteki zapisują podglądy przy źródle. Usunięto kopiowanie oryginałów i wybór odrębnego miejsca zapisu. Starsze presety obejmują cały folder, łącznie z kadrami spoza katalogu.
+- Nowe WebP zachowują numer kadru w końcówce nazwy, jeśli występuje w nazwie oryginału. Aktualizacja ocen zachowuje dotychczasowe adresy podglądów.
+- Indeks ma czytelniejsze wcięcia, oceny blisko początku pliku, nazwę podglądu zaraz pod nazwą oryginału i krótszy zapis technicznych identyfikatorów.
+- Uwzględniono lokalne poprawki 1.8.9 i 1.8.10. Nowy zestaw jest zapisywany w folderze roboczym. Przy chwilowej blokadzie podmiany JSON można poczekać lub anulować. Raport odróżnia odmowę zapisu od konfliktu współdzielenia.
+
 ## 1.8.8 · 16 grudnia 2026
 
 - Eksport WebP u źródła pomija renderowanie oryginałów i chroni zaznaczenie przed pominięciem podczas planowania nazw. Gdy Lightroom zwróci pustą listę, wtyczka sprawdza, czy nadal aktywny jest ten sam wybór z zatwierdzonego okna. Przy niejednoznacznym wyborze zatrzymuje eksport i podaje dokładniejszy kod.

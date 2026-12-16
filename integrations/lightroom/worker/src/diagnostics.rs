@@ -196,7 +196,7 @@ pub(super) fn write_job(
         "component": COMPONENT,
         "version": env!("CARGO_PKG_VERSION"),
         "stage": stage,
-        "status": reply.status,
+        "status": if code == "LR_JOB_CANCELLED" { "CANCELLED" } else { reply.status.as_str() },
         "cancel_requested": communication.1.load(std::sync::atomic::Ordering::Relaxed),
         "job_id": id,
         "code": code,
@@ -205,9 +205,13 @@ pub(super) fn write_job(
         "elapsed_ms": milliseconds(duration),
         "counts": metrics.counts,
         "phases": metrics.phases,
+        "publication": metrics.publication,
         "errors": metrics.errors,
         "additional_errors": metrics.additional_errors,
     });
+    if code == "LR_JOB_CANCELLED" {
+        record["counts"]["cancelled"] = true.into();
+    }
     if let Some(client_id) = &reply.client_event_id {
         record["client_event_id"] = serde_json::Value::String(client_id.clone());
     }

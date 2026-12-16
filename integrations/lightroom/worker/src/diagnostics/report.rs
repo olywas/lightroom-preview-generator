@@ -68,6 +68,7 @@ fn phase(key: &str) -> bool {
             | "export"
             | "folder_export"
             | "source_folder"
+            | "open_folder"
             | "catalog"
             | "progress"
             | "render"
@@ -85,6 +86,12 @@ fn phase(key: &str) -> bool {
             | "decode"
             | "publish"
             | "create_staging"
+            | "create_staged"
+            | "write_staged"
+            | "flush_staged"
+            | "finish_staged"
+            | "discard_staged"
+            | "verify_staged_manifest"
             | "read_job"
             | "parse_job"
             | "run_job"
@@ -102,6 +109,7 @@ fn phase(key: &str) -> bool {
             | "verify_manifest"
             | "verify_rendered"
             | "verify_set"
+            | "verify_folder"
             | "verify_sources"
             | "verify_webp"
             | "create_temporary"
@@ -115,6 +123,15 @@ fn phase(key: &str) -> bool {
             | "finish_output"
             | "track_output"
             | "rename_output_directory"
+            | "index_changed"
+            | "index_in_use"
+            | "cancel_publication"
+            | "read_index_before_publish"
+            | "replace_index"
+            | "writer_reopened"
+            | "writer_pin_failed"
+            | "writer_identity_unavailable"
+            | "discard_stage"
             | "create_lock"
             | "open_parent"
             | "open_output"
@@ -127,6 +144,39 @@ fn phase(key: &str) -> bool {
             | "retry_flush"
             | "retry_track"
     )
+}
+
+fn sanitize_publication(input: &Value) -> Value {
+    let mut result = json!({});
+    for (key, value) in input.as_object().into_iter().flatten() {
+        let allowed = match key.as_str() {
+            "target" => matches!(value.as_str(), Some("index" | "gallery" | "preview")),
+            "outcome" => matches!(
+                value.as_str(),
+                Some(
+                    "preparing"
+                        | "published"
+                        | "recovered"
+                        | "waiting"
+                        | "in_use"
+                        | "failed"
+                        | "changed"
+                        | "unverified"
+                        | "cancelled"
+                )
+            ),
+            "attempts" | "wait_ms" | "protocol" | "protocol_major" | "protocol_minor"
+            | "path_units" => value.is_u64(),
+            "native_code" | "last_code" | "delete_probe" | "exclusive_probe" | "protocol_error" => {
+                value.is_i64()
+            }
+            _ => false,
+        };
+        if allowed {
+            result[key] = value.clone();
+        }
+    }
+    result
 }
 
 fn sanitize(input: &Value) -> Value {
@@ -166,6 +216,8 @@ fn sanitize(input: &Value) -> Value {
             | "selected"
             | "rejected"
             | "ai_known"
+            | "decode_workers"
+            | "verify_workers"
             | "exported"
             | "entryCount"
             | "fileCount"
@@ -313,6 +365,9 @@ fn event(raw: &[u8], id: Option<&str>) -> Option<Value> {
     }
     if let Some(errors) = source["errors"].as_array() {
         row["errors"] = Value::Array(errors.iter().take(8).map(sanitize).collect());
+    }
+    if source["publication"].is_object() {
+        row["publication"] = sanitize_publication(&source["publication"]);
     }
     for field in ["phases", "active_ms", "communication_errors"] {
         for (key, value) in source[field].as_object().into_iter().flatten() {
@@ -484,12 +539,72 @@ fn worker_guidance(code: &str) -> Option<Guidance> {
     }
 }
 
+fn operation_guidance(row: &Value, error: &Value) -> Option<Guidance> {
+    match error["operation"].as_str() {
+        Some("index_in_use") => {
+            return Some((
+                "Podczas podmiany JSON dodatkowa próba dostępu wykryła otwarty indeks.",
+                "Po zakończeniu odczytu indeksu ponów eksport. Zachowaj podglądy.",
+            ));
+        }
+        Some("index_changed") => {
+            return Some((
+                "Indeks zmienił się podczas eksportu. Podmiana została wstrzymana.",
+                "Odśwież dane sesji i ponów eksport.",
+            ));
+        }
+        Some("replace_index") => {
+            return Some((
+                "Windows zablokował podmianę JSON. Nie potwierdzono konfliktu z innym czytelnikiem.",
+                "Przekaż raport z tego eksportu i sprawdź możliwość zmiany nazw w folderze.",
+            ));
+        }
+        Some("read_manifest" | "read_index_before_publish" | "verify_replacement_target") => {
+            return Some((
+                "Nie udało się odczytać lub sprawdzić dotychczasowego indeksu JSON.",
+                "Zachowaj folder podglądów. Po zakończeniu zapisów ponów eksport.",
+            ));
+        }
+        Some("rename_output_directory") => {
+            return Some((
+                "Windows zablokował zmianę nazwy całego folderu z podglądami.",
+                "Nie usuwaj folderów. Po zakończeniu innych operacji na folderze ponów eksport. Jeśli problem wróci, przekaż raport.",
+            ));
+        }
+        _ => {}
+    }
+    let code = error["os_code"].as_i64()?;
+    if matches!(code, 32 | 33) {
+        match error["operation"].as_str() {
+            Some("rename_output")
+                if row["phases"]["create_staging"]["operations"]
+                    .as_u64()
+                    .unwrap_or(0)
+                    > 0 =>
+            {
+                return Some((
+                    "Windows zablokował zmianę nazwy pliku w nowym folderze roboczym. Nie wiadomo, co go zablokowało.",
+                    "Zaktualizuj wtyczkę do wersji 1.8.9 lub nowszej i ponów eksport. Zachowaj istniejące podglądy.",
+                ));
+            }
+            Some("create_staged" | "write_staged" | "flush_staged" | "finish_staged") => {
+                return Some((
+                    "Windows zablokował zapis nowego pliku w folderze roboczym.",
+                    "Nie usuwaj podglądów. Ponów eksport po zakończeniu innych operacji w tym folderze. Jeśli blokada wróci, przekaż raport.",
+                ));
+            }
+            _ => {}
+        }
+    }
+    windows_guidance(code)
+}
+
 fn worker_error(row: &Value) -> Value {
     let (explanation, next_step) = row["errors"]
         .as_array()
         .into_iter()
         .flatten()
-        .find_map(|error| error["os_code"].as_i64().and_then(windows_guidance))
+        .find_map(|error| operation_guidance(row, error))
         .or_else(|| {
             row["communication_errors"]
                 .as_object()
@@ -511,6 +626,7 @@ fn worker_error(row: &Value) -> Value {
     json!({
         "job_id":row["job_id"], "unix_time":row["unix_time"], "code":row["code"],
         "errors":row["errors"], "communication_errors":row["communication_errors"],
+        "publication":row["publication"],
         "explanation":explanation, "next_step":next_step
     })
 }
@@ -596,7 +712,11 @@ fn snapshot(dir: &Path, id: &str) -> io::Result<Vec<u8>> {
     let last_worker_error = events
         .iter()
         .rev()
-        .find(|row| row["component"] == COMPONENT && row["status"] == "ERROR")
+        .find(|row| {
+            row["component"] == COMPONENT
+                && row["status"] == "ERROR"
+                && row["code"] != "LR_JOB_CANCELLED"
+        })
         .map(worker_error);
     let last_lightroom_error = events
         .iter()

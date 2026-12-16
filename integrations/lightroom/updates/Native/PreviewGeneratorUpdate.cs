@@ -889,11 +889,11 @@ internal static partial class PreviewGeneratorUpdate
             "Instalator nie zakończył pracy poprawnie. Sprawdź dostęp do folderu tymczasowego i spróbuj ponownie.",
             "Setup did not finish normally. Check access to your temporary folder and try again." } },
         { "LR_UPDATE_SETUP_PRESET", new[] {
-            "Instalator wycofał pliki wtyczki po błędzie zapisu presetu „Oryginały RAW + WebP”. Sprawdź dostęp do folderu presetów eksportu Lightroom Classic i wybierz „Ponów”.",
-            "Setup removed the newly installed plug-in after it could not save the RAW + WebP Originals preset. Check access to the Lightroom Classic export presets folder and select Retry." } },
+            "Instalator wycofał pliki wtyczki po błędzie zapisu presetu „Podglądy WebP”. Sprawdź dostęp do folderu presetów eksportu Lightroom Classic i wybierz „Ponów”.",
+            "Setup removed the newly installed plug-in after it could not save the “Podglądy WebP” export preset. Check access to the Lightroom Classic export presets folder and select Retry." } },
         { "LR_UPDATE_SETUP_PRESET_RETAINED", new[] {
-            "Wtyczka jest zainstalowana. Nie udało się dodać presetu „Oryginały RAW + WebP”. Możesz zaimportować go ręcznie w Lightroom Classic z folderu ExportPresets wewnątrz folderu wtyczki.",
-            "The plug-in is installed. Setup could not add the RAW + WebP Originals preset. You can import it manually into Lightroom Classic from the ExportPresets folder inside the plug-in folder." } },
+            "Wtyczka jest zainstalowana. Nie udało się dodać presetu „Podglądy WebP”. Możesz zaimportować go ręcznie w Lightroom Classic z folderu ExportPresets wewnątrz folderu wtyczki.",
+            "The plug-in is installed. Setup could not add the “Podglądy WebP” export preset. You can import it manually into Lightroom Classic from the ExportPresets folder inside the plug-in folder." } },
         { "LR_UPDATE_SETUP_VALIDATION", new[] {
             "Nie udało się potwierdzić kompletności plików po instalacji. Zachowaj kopię i ponów instalację.",
             "The installed files could not be verified. Keep the backup and retry setup." } },

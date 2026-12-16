@@ -45,7 +45,12 @@ function Catalog.photoRating(item)
     if type(rating) == 'number' and rating >= 0 and rating <= 5 and rating % 1 == 0 then return rating end
 end
 
-local metadataKeys = { 'path', 'rating', 'isVirtualCopy' }
+local function photoFlag(item)
+    local flag = item.pickStatus
+    if flag == 1 or flag == -1 or flag == 0 then return flag end
+end
+
+local metadataKeys = { 'path', 'rating', 'isVirtualCopy', 'pickStatus' }
 
 local function scanFolder(folder, yieldDuringScan, verifyEntries)
     local scan = { count = 0, unsupported = 0, names = {}, paths = {} }
@@ -106,7 +111,9 @@ local function folderRatings(catalog, folder, folderKey, scan, selectionMetadata
                 if rating then
                     original.included = true
                     if rating > 0 then rated = rated + 1 end
-                    available[#available + 1] = { name = original.name, rating = rating, selected = false }
+                    available[#available + 1] = {
+                        name = original.name, rating = rating, selected = false, flag = photoFlag(item),
+                    }
                 else
                     status = 'partial'
                 end
@@ -149,7 +156,7 @@ function Catalog.collect()
         local rating = Catalog.photoRating(item)
         if not rating then return nil, 'LR_SELECTION_INVALID_RATING' end
         if rating > 0 then rated = rated + 1 end
-        records[#records + 1] = { key = nameKey, rating = rating, selected = true }
+        records[#records + 1] = { key = nameKey, rating = rating, selected = true, flag = photoFlag(item) }
     end
     if not includesActive or catalog:getTargetPhoto() ~= active then return nil, 'LR_SELECTION_CHANGED' end
     if LrFileUtils.exists(folder) ~= 'directory' then return nil, 'LR_SELECTION_FOLDER_UNAVAILABLE' end
@@ -188,7 +195,6 @@ function Catalog.collect()
     }
 end
 
-local exportMetadataKeys = { 'path', 'rating', 'isVirtualCopy', 'pickStatus' }
 local diskCountKeys = { 'rawCount', 'jpegCount', 'xmpCount', 'otherCount' }
 
 local function scanExportFiles(folder)
@@ -306,7 +312,7 @@ local function selectionSources(stats, selection, metadata)
     return folders, records, missingPath
 end
 
-local function countCatalogOriginal(stats, scan, item, name, coverage)
+local function countCatalogOriginal(stats, scan, item, name, coverage, listed)
     if type(item) ~= 'table' or type(item.isVirtualCopy) ~= 'boolean' then return incompleteCatalogMetadata end
     if item.isVirtualCopy then return end
     if not name then return incompleteCatalogMetadata end
@@ -317,13 +323,13 @@ local function countCatalogOriginal(stats, scan, item, name, coverage)
     end
     if original == false then return incompleteCatalogMetadata end
 
+    if listed then original.listed = true end
     if not original.inCatalog then
         original.inCatalog = true
         stats.catalogCount = stats.catalogCount + 1
     end
-    local flag = item.pickStatus
-    local flagValid = flag == 1 or flag == -1 or flag == 0
-    if flagValid and original.flag == nil then
+    local flag = photoFlag(item)
+    if flag ~= nil and original.flag == nil then
         coverage.knownFlag = true
         original.flag = flag
         if flag == 1 then stats.pickedCount = stats.pickedCount + 1 end
@@ -338,7 +344,7 @@ local function countCatalogOriginal(stats, scan, item, name, coverage)
             stats.ratedCount = stats.ratedCount + 1
         end
     end
-    coverage.missingFlag = coverage.missingFlag or not flagValid or flag ~= original.flag
+    coverage.missingFlag = coverage.missingFlag or flag == nil or flag ~= original.flag
     coverage.missingRating = coverage.missingRating or rating == nil or rating ~= original.rating
 end
 
@@ -372,7 +378,7 @@ local function countFolderCatalog(stats, catalog, folder, scan, cached, coverage
         end
     end
     if #remaining > 0 then
-        local loaded, metadata = LrTasks.pcall(catalog.batchGetRawMetadata, catalog, remaining, exportMetadataKeys)
+        local loaded, metadata = LrTasks.pcall(catalog.batchGetRawMetadata, catalog, remaining, metadataKeys)
         if not loaded or type(metadata) ~= 'table' then return false, 'LR_EXPORT_STATS_CATALOG_METADATA_FAILED' end
         for _, photo in ipairs(remaining) do cached[photo] = metadata[photo] or false end
     end
@@ -385,7 +391,7 @@ local function countFolderCatalog(stats, catalog, folder, scan, cached, coverage
             local parent, name = Catalog.photoPath(item.path)
             local parentKey = parent and Catalog.pathKey(parent)
             if not parentKey or parentKey == folder.key then
-                code = keepCatalogError(code, countCatalogOriginal(stats, scan, item, name, coverage))
+                code = keepCatalogError(code, countCatalogOriginal(stats, scan, item, name, coverage, true))
             elseif not isSubfolder(parentKey, folder.key) then
                 code = folderPathMismatch
             end
@@ -409,7 +415,7 @@ local function collectExportStats()
     local cached = {}
     for _, photo in ipairs(selection) do cached[photo] = false end
     if cached[active] == nil or catalog:getTargetPhoto() ~= active then return nil, 'LR_SELECTION_CHANGED' end
-    local metadata = catalog:batchGetRawMetadata(selection, exportMetadataKeys)
+    local metadata = catalog:batchGetRawMetadata(selection, metadataKeys)
     if catalog:getTargetPhoto() ~= active then return nil, 'LR_SELECTION_CHANGED' end
     if type(metadata) ~= 'table' then return nil, 'LR_EXPORT_STATS_SELECTION_READ_FAILED' end
     for _, photo in ipairs(selection) do cached[photo] = metadata[photo] or false end
@@ -475,11 +481,15 @@ local function collectExportStats()
     -- Retain identities only in this dialog's private Lua state. Never persist
     -- paths or Lightroom objects in the preset, telemetry or job diagnostics.
     local snapshot
-    if #folders == 1 and stats.selectionStatus == 'complete'
+    if #folders == 1 and membershipComplete and stats.selectionStatus == 'complete'
         and stats.selectedVirtualCount == 0 and stats.selectedUnknownCount == 0 then
-        snapshot = { catalog = catalog, active = active, count = #selection, folder = folders[1].path, paths = {} }
+        snapshot = { catalog = catalog, active = active, count = #selection, folder = folders[1].path,
+            originalCount = stats.originalCount, paths = {}, members = {} }
         for _, photo in ipairs(selection) do
             snapshot.paths[photo] = Catalog.pathKey(metadata[photo].path)
+        end
+        for name, original in pairs(scans[folders[1].key].exact) do
+            snapshot.members[name] = original.listed == true
         end
     end
     return stats, nil, snapshot
@@ -494,8 +504,7 @@ end
 
 -- Only for an empty export session, and only with a one-use dialog snapshot.
 function Catalog.verifySourceSelection(catalog, snapshot, counts)
-    counts.snapshotMatched = 0
-    if not snapshot or snapshot.catalog ~= catalog or LrApplication.activeCatalog() ~= catalog then
+    if not snapshot or not Catalog.isCurrentCatalog(catalog, snapshot) then
         return nil, 'LR_EXPORT_SOURCE_UNVERIFIED'
     end
     local active = catalog:getTargetPhoto()
@@ -513,8 +522,11 @@ function Catalog.verifySourceSelection(catalog, snapshot, counts)
         seen[photo] = true
     end
     if not seen[active] then return nil, 'LR_SELECTION_CHANGED' end
-    counts.snapshotMatched = 1
     return selected
+end
+
+function Catalog.isCurrentCatalog(catalog, snapshot)
+    return catalog ~= nil and (not snapshot or snapshot.catalog == catalog) and LrApplication.activeCatalog() == catalog
 end
 
 -- Older presets store "unknown" even when the user has never chosen a source.
@@ -545,24 +557,25 @@ end
 local function exportPhotoMetadata(catalog, folder, selection, selected, selectedMetadata)
     local photos, code = exportFolderPhotos(catalog, folder)
     if type(photos) ~= 'table' then return nil, code end
-    local ordered, known, remaining = {}, {}, {}
+    local ordered, known, remaining, listed = {}, {}, {}, {}
     for _, photo in ipairs(selection) do
         ordered[#ordered + 1], known[photo] = photo, true
         if not selectedMetadata then remaining[#remaining + 1] = photo end
     end
     for _, photo in ipairs(photos) do
+        listed[photo] = true
         if not known[photo] then
             ordered[#ordered + 1], known[photo] = photo, true
             remaining[#remaining + 1] = photo
         end
     end
-    local metadata = #remaining == 0 and {} or catalog:batchGetRawMetadata(remaining, exportMetadataKeys)
+    local metadata = #remaining == 0 and {} or catalog:batchGetRawMetadata(remaining, metadataKeys)
     if type(metadata) ~= 'table' then return nil end
     local entries = {}
     for _, photo in ipairs(ordered) do
         local item = selectedMetadata and selected[photo] and selectedMetadata[photo] or metadata[photo]
         if type(item) ~= 'table' or type(item.isVirtualCopy) ~= 'boolean' then return nil end
-        entries[#entries + 1] = { item = item, selected = selected[photo] == true }
+        entries[#entries + 1] = { item = item, selected = selected[photo] == true, listed = listed[photo] == true }
     end
     return entries
 end
@@ -590,8 +603,7 @@ local function applyExportMetadata(scan, folderKey, entries, auto)
                 if original.selected and selected then return nil, 'LR_SELECTION_DUPLICATE_NAME' end
                 local rating = Catalog.photoRating(item)
                 if rating == nil then return nil, 'LR_SELECTION_INVALID_RATING' end
-                local flag = item.pickStatus
-                if flag ~= -1 and flag ~= 0 and flag ~= 1 then flag = nil end
+                local flag = photoFlag(item)
                 if (original.rating ~= nil and original.rating ~= rating)
                     or (original.flag ~= nil and flag ~= nil and original.flag ~= flag) then
                     return nil, 'LR_EXPORT_FOLDER_METADATA_FAILED'
@@ -599,6 +611,7 @@ local function applyExportMetadata(scan, folderKey, entries, auto)
                 if original.rating == nil then matched = matched + 1 end
                 original.rating, original.selected = rating, original.selected or selected
                 original.flag = original.flag or flag
+                original.listed = original.listed or entry.listed
             end
         end
     end
@@ -606,7 +619,7 @@ local function applyExportMetadata(scan, folderKey, entries, auto)
 end
 
 -- The caller supplies the verified selection. Optional metadata is from that same plan.
-function Catalog.folderExport(catalog, sourceFolder, selectedPhotos, aiSource, selectedMetadata)
+function Catalog.folderExport(catalog, sourceFolder, selectedPhotos, aiSource, selectedMetadata, snapshot)
     if type(selectedPhotos) ~= 'table' or #selectedPhotos == 0 then return nil, 'LR_SELECTION_EMPTY' end
     if type(sourceFolder) ~= 'string' or not LrPathUtils.isAbsolute(sourceFolder) then
         return nil, 'LR_SELECTION_INVALID_PATH'
@@ -621,6 +634,12 @@ function Catalog.folderExport(catalog, sourceFolder, selectedPhotos, aiSource, s
     if not scanned then return nil, 'LR_SELECTION_FOLDER_SCAN_FAILED' end
     if not scan then return nil, scanError end
     if scan.duplicate then return nil, 'LR_SELECTION_DUPLICATE_NAME' end
+    if snapshot then
+        if scan.count ~= snapshot.originalCount then return nil, 'LR_EXPORT_SOURCE_CHANGED' end
+        for _, original in pairs(scan.names) do
+            if snapshot.members[original.name] == nil then return nil, 'LR_EXPORT_SOURCE_CHANGED' end
+        end
+    end
 
     local read, entries, metadataCode = LrTasks.pcall(exportPhotoMetadata, catalog, sourceFolder, selectedPhotos, selected, selectedMetadata)
     if not read or not entries then return nil, metadataCode or 'LR_EXPORT_FOLDER_METADATA_FAILED' end
@@ -635,6 +654,11 @@ function Catalog.folderExport(catalog, sourceFolder, selectedPhotos, aiSource, s
     for _, key in ipairs(keys) do
         local original = scan.names[key]
         if not validName(original.name) then return nil, 'LR_SELECTION_INVALID_PATH' end
+        local listed = original.listed == true
+        if (snapshot and snapshot.members[original.name] ~= listed) or (original.selected and not listed) then
+            return nil, 'LR_EXPORT_SOURCE_CHANGED'
+        end
+        original.listed = nil
         original.selected = original.selected == true
         if inferImport then
             -- A matched original has a rating of 0..5, including unrated photos.

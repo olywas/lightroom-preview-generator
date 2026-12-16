@@ -1,4 +1,66 @@
 use super::*;
+use std::sync::{Condvar, Mutex, atomic::AtomicUsize};
+use std::time::Duration;
+
+#[test]
+fn file_checks_run_in_parallel_up_to_the_requested_width() {
+    let jobs = 12;
+    let width = 2;
+    let cancel = AtomicBool::new(false);
+    let initial_checks = Mutex::new(0);
+    let initial_checks_ready = Condvar::new();
+    let active = AtomicUsize::new(0);
+    let peak = AtomicUsize::new(0);
+    let completed = AtomicUsize::new(0);
+
+    let result = check_files(jobs, width, &cancel, |index| {
+        let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+        peak.fetch_max(current, Ordering::SeqCst);
+        let together = if index < width {
+            let mut started = initial_checks.lock().unwrap();
+            *started += 1;
+            initial_checks_ready.notify_all();
+            let (started, _) = initial_checks_ready
+                .wait_timeout_while(started, Duration::from_secs(3), |count| *count < width)
+                .unwrap();
+            *started == width
+        } else {
+            true
+        };
+        active.fetch_sub(1, Ordering::SeqCst);
+        if !together {
+            return Err("The initial checks did not overlap".into());
+        }
+        completed.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    });
+
+    assert_eq!(result, Ok(true));
+    assert_eq!(completed.load(Ordering::SeqCst), jobs);
+    assert_eq!(peak.load(Ordering::SeqCst), width);
+    assert_eq!(active.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn bounded_checks_keep_first_failure_and_respect_cancellation() {
+    let cancel = AtomicBool::new(false);
+    let failure = check_files(16, 3, &cancel, |index| {
+        if index == 0 {
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Err(format!("failure {index}"))
+    });
+    assert_eq!(failure.unwrap_err(), "failure 0");
+    let stopped = check_files(16, 3, &cancel, |_| {
+        cancel.store(true, Ordering::Relaxed);
+        Ok(())
+    });
+    assert_eq!(stopped, Ok(false));
+    assert_eq!(
+        check_files(2, 2, &cancel, |_| panic!("already cancelled")),
+        Ok(false)
+    );
+}
 
 struct Fixture(PathBuf);
 
@@ -952,6 +1014,49 @@ fn cancelled_generation_does_not_publish_a_set_or_lock_its_quality() {
 }
 
 #[test]
+fn guarded_source_cannot_publish_a_replacement_after_confirmation() {
+    let fixture = Fixture::new();
+    let source = fixture.folder("originals");
+    let cancel = AtomicBool::new(false);
+    let metrics = Metrics::default();
+    let generate = |approval: &str, emit: &mut dyn FnMut(Progress)| {
+        source_folder_export(
+            SourceFolderRequest {
+                source_guard: Some(approval),
+                folder: &source,
+                preview_directory: None,
+                quality: 80,
+                full_snapshot: false,
+                photos: BTreeMap::new(),
+                ai_source: None,
+            },
+            &cancel,
+            &metrics,
+            emit,
+        )
+    };
+    jpeg(&source, "a.jpg", 80);
+    let output = generate("check", &mut |_| {}).unwrap().output_dir;
+    let original = fs::read(notes(&output)).unwrap();
+    jpeg(&source, "b.jpg", 110);
+    let review = generate("check", &mut |_| {}).unwrap().review.unwrap();
+    let mut changed = false;
+    let error = generate(&review.token, &mut |_| {
+        if !changed {
+            changed = true;
+            jpeg(&source, "b.jpg", 245);
+        }
+    })
+    .unwrap_err();
+    assert!(
+        changed && error.contains("LR_SOURCE_REVIEW_STALE"),
+        "{error}"
+    );
+    assert_eq!(fs::read(notes(&output)).unwrap(), original);
+    assert_eq!(fs::read_dir(&output).unwrap().count(), 2);
+}
+
+#[test]
 fn cancelled_source_update_removes_only_new_previews_owned_by_the_job() {
     let fixture = Fixture::new();
     let source = fixture.folder("originals");
@@ -960,6 +1065,7 @@ fn cancelled_source_update_removes_only_new_previews_owned_by_the_job() {
     let generate = |preview_directory, emit: &mut dyn FnMut(Progress)| {
         source_folder_export(
             SourceFolderRequest {
+                source_guard: None,
                 folder: &source,
                 preview_directory,
                 quality: 80,

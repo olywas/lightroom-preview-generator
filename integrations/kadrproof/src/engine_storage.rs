@@ -1,3 +1,4 @@
+use super::metrics::Publication;
 use super::{Metrics, incident_id};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
@@ -9,7 +10,9 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use std::time::Instant;
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION, GENERIC_READ,
     GENERIC_WRITE, INVALID_HANDLE_VALUE,
@@ -19,9 +22,10 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_DISPOSITION_INFO,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileBasicInfo, FileDispositionInfo, FileIdInfo,
-    FileRenameInfo, GetFileInformationByHandleEx, ReOpenFile, SetFileInformationByHandle,
+    FILE_ID_INFO, FILE_READ_ATTRIBUTES, FILE_REMOTE_PROTOCOL_INFO, FILE_RENAME_INFO,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileBasicInfo,
+    FileDispositionInfo, FileIdInfo, FileRemoteProtocolInfo, FileRenameInfo,
+    GetFileInformationByHandleEx, ReOpenFile, SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 
@@ -31,6 +35,8 @@ const DISALLOWED_ATTRIBUTES: u32 = FILE_ATTRIBUTE_REPARSE_POINT
     | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
 const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 const SHARING_RETRY_DELAYS_MS: [u64; 3] = [20, 80, 200];
+#[path = "engine_storage_commit.rs"]
+mod publication;
 
 pub(super) fn available_memory() -> u64 {
     let mut status = MEMORYSTATUSEX {
@@ -48,6 +54,8 @@ pub(super) fn available_memory() -> u64 {
 pub(super) struct Directory {
     pub path: PathBuf,
     guard: File,
+    // Set only by stage(), never inferred from a folder name supplied by the user.
+    private_stage: bool,
 }
 
 fn unavailable() -> io::Error {
@@ -84,6 +92,47 @@ pub(super) fn guard_ancestors(path: &Path) -> io::Result<Vec<Directory>> {
 }
 
 impl Directory {
+    fn publication(&self, target: &'static str, path: &Path) -> Publication {
+        // The Windows SMB redirector can reject a merely 4-byte aligned output
+        // buffer with ERROR_NOACCESS (998), despite the struct's DWORD fields.
+        #[repr(align(8))]
+        struct Aligned(FILE_REMOTE_PROTOCOL_INFO);
+        let mut buffer = Aligned(FILE_REMOTE_PROTOCOL_INFO {
+            StructureVersion: 1,
+            StructureSize: size_of::<FILE_REMOTE_PROTOCOL_INFO>() as u16,
+            ..Default::default()
+        });
+        let info = &mut buffer.0;
+        let mut evidence = Publication {
+            target,
+            path_units: path.as_os_str().encode_wide().count(),
+            outcome: "preparing",
+            ..Default::default()
+        };
+        // SAFETY: this live directory handle and sized output buffer belong to us.
+        // A provider can decline the query. A failed query never implies a local disk.
+        if unsafe {
+            GetFileInformationByHandleEx(
+                self.guard.as_raw_handle(),
+                FileRemoteProtocolInfo,
+                std::ptr::from_mut(info).cast(),
+                size_of::<FILE_REMOTE_PROTOCOL_INFO>() as u32,
+            )
+        } != 0
+        {
+            evidence.protocol = Some(info.Protocol);
+            evidence.protocol_major = Some(info.ProtocolMajorVersion);
+            evidence.protocol_minor = Some(info.ProtocolMinorVersion);
+        } else {
+            evidence.protocol_error = io::Error::last_os_error().raw_os_error();
+        }
+        evidence
+    }
+
+    pub fn record_destination(&self, target: &'static str, metrics: &Metrics) {
+        metrics.publication(&self.publication(target, &self.path));
+    }
+
     pub fn open(path: &Path) -> io::Result<Self> {
         Self::open_with_access(path, FILE_READ_ATTRIBUTES)
     }
@@ -106,6 +155,7 @@ impl Directory {
         Ok(Self {
             path: path.to_owned(),
             guard,
+            private_stage: false,
         })
     }
 
@@ -115,7 +165,10 @@ impl Directory {
             .join(format!(".kadrproof-export-{}", incident_id()));
         fs::create_dir(&path)?;
         match Self::open_with_access(&path, FILE_READ_ATTRIBUTES | DELETE) {
-            Ok(directory) => Ok(directory),
+            Ok(mut directory) => {
+                directory.private_stage = true;
+                Ok(directory)
+            }
             Err(error) => {
                 let _ = fs::remove_dir(path);
                 Err(error)
@@ -123,9 +176,19 @@ impl Directory {
         }
     }
 
-    pub fn publish_directory(&self, destination: &Path) -> io::Result<()> {
-        retry_sharing_violation(|| rename(&self.guard, destination, false))
-            .map_err(|error| write_error("rename_output_directory", error))
+    pub fn publish_directory(
+        &self,
+        destination: &Path,
+        cancel: &AtomicBool,
+        metrics: &Metrics,
+    ) -> io::Result<()> {
+        publication::commit(self, destination, None, cancel, metrics, || {
+            rename(&self.guard, destination, false)
+        })
+    }
+
+    pub fn is_private_stage(&self) -> bool {
+        self.private_stage
     }
 
     pub fn open_optional(path: &Path) -> io::Result<Option<Self>> {
@@ -290,6 +353,38 @@ pub(super) fn publish(parent: &Directory, name: &OsStr, data: &[u8]) -> io::Resu
     publish_with(parent, name, data, false, || Ok(()))
 }
 
+enum WriteMode<'a> {
+    File(bool),
+    Index {
+        expected: &'a str,
+        cancel: &'a AtomicBool,
+        metrics: &'a Metrics,
+    },
+}
+
+pub(super) fn publish_index(
+    parent: &Directory,
+    name: &OsStr,
+    data: &[u8],
+    expected: &str,
+    cancel: &AtomicBool,
+    metrics: &Metrics,
+) -> io::Result<()> {
+    publish_inner(
+        parent,
+        name,
+        data,
+        WriteMode::Index {
+            expected,
+            cancel,
+            metrics,
+        },
+        |_, _| Ok(()),
+        rename,
+        Some(metrics),
+    )
+}
+
 pub(super) fn publish_with(
     parent: &Directory,
     name: &OsStr,
@@ -297,7 +392,15 @@ pub(super) fn publish_with(
     replace: bool,
     finish: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
-    publish_inner(parent, name, data, replace, |_, _| finish(), rename, None)
+    publish_inner(
+        parent,
+        name,
+        data,
+        WriteMode::File(replace),
+        |_, _| finish(),
+        rename,
+        None,
+    )
 }
 
 pub(super) fn publish_measured(
@@ -307,7 +410,15 @@ pub(super) fn publish_measured(
     replace: bool,
     metrics: Option<&Metrics>,
 ) -> io::Result<()> {
-    publish_inner(parent, name, data, replace, |_, _| Ok(()), rename, metrics)
+    publish_inner(
+        parent,
+        name,
+        data,
+        WriteMode::File(replace),
+        |_, _| Ok(()),
+        rename,
+        metrics,
+    )
 }
 
 pub(super) struct PublishedFile {
@@ -346,7 +457,7 @@ pub(super) fn publish_recorded(
         parent,
         name,
         data,
-        false,
+        WriteMode::File(false),
         |file, path| {
             // A metadata-only handle keeps the original file identity alive, even if
             // someone moves the file, and lets ordinary readers open it for verification.
@@ -385,7 +496,7 @@ fn publish_inner<T>(
     parent: &Directory,
     name: &OsStr,
     data: &[u8],
-    replace: bool,
+    mode: WriteMode<'_>,
     finish: impl FnOnce(&File, &Path) -> io::Result<T>,
     mut rename_output: impl FnMut(&File, &Path, bool) -> io::Result<()>,
     metrics: Option<&Metrics>,
@@ -395,6 +506,40 @@ fn publish_inner<T>(
         [Component::Normal(_)]
     ));
     let destination = parent.path.join(name);
+    let replace = !matches!(mode, WriteMode::File(false));
+    if parent.is_private_stage() {
+        // The entire new gallery is published by a single directory rename.
+        // Some SMB servers reject renaming children of a directory held with
+        // DELETE access. No per-file move or relaxation of the directory guard
+        // is needed here. Never use this path for updates to a visible set.
+        if replace || Path::new(name).file_name() != Some(name) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let mut file = measure_write(metrics, "create_staged", || {
+            retry_sharing_violation(|| {
+                File::options()
+                    .access_mode(GENERIC_WRITE | DELETE)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .create_new(true)
+                    .share_mode(0)
+                    .write(true)
+                    .open(&destination)
+            })
+        })?;
+        let result = (|| {
+            measure_write(metrics, "write_staged", || file.write_all(data))?;
+            measure_write(metrics, "flush_staged", || {
+                retry_sharing_violation(|| file.sync_all())
+            })?;
+            measure_write(metrics, "finish_staged", || finish(&file, &destination))
+        })();
+        if result.is_err() {
+            let _ = measure_write(metrics, "discard_staged", || {
+                retry_sharing_violation(|| delete_file(&file))
+            });
+        }
+        return result;
+    }
     let temporary = parent
         .path
         .join(format!(".kadrproof-{}.part", incident_id()));
@@ -413,6 +558,26 @@ fn publish_inner<T>(
         measure_write(metrics, "flush_temporary", || {
             retry_sharing_violation(|| file.sync_all())
         })?;
+        if let WriteMode::Index {
+            expected,
+            cancel,
+            metrics,
+        } = mode
+        {
+            metrics.measure("rename_output", || {
+                publication::commit(
+                    parent,
+                    &destination,
+                    Some(expected),
+                    cancel,
+                    metrics,
+                    || rename_output(&file, &destination, true),
+                )
+            })?;
+            return measure_write(Some(metrics), "finish_output", || {
+                finish(&file, &destination)
+            });
+        }
         let previous_target = if replace {
             replacement_stamp(&destination).ok()
         } else {
@@ -437,9 +602,12 @@ fn publish_inner<T>(
                 if attempt > SHARING_RETRY_DELAYS_MS.len() && !replace {
                     // Some servers reject renaming a file with write access still open.
                     // Never fall back to an unguarded path move or overwrite an index.
-                    measure_write(metrics, "retry_without_writer", || {
+                    let state = measure_write(metrics, "retry_without_writer", || {
                         reopen_for_rename(&mut file, &temporary, data)
                     })?;
+                    if let Some(metrics) = metrics {
+                        metrics.record(state, Duration::ZERO, state != "writer_reopened");
+                    }
                 }
                 let mut perform = || {
                     rename_output(&file, &destination, replace).map_err(|error| {
@@ -508,18 +676,18 @@ fn pin_file(file: &File, path: &Path) -> io::Result<File> {
     }
 }
 
-fn reopen_for_rename(writer: &mut File, temporary: &Path, data: &[u8]) -> io::Result<()> {
+fn reopen_for_rename(writer: &mut File, temporary: &Path, data: &[u8]) -> io::Result<&'static str> {
     let expected = SourceStamp::read(writer).map_err(|e| write_error("identify_temporary", e))?;
     // Keep an identity handle live across close/open so the file ID cannot be recycled.
     // If the server has no stable IDs or disallows the pin, retry on the original handle.
     let Ok(pin) = pin_file(writer, temporary) else {
-        return Ok(());
+        return Ok("writer_pin_failed");
     };
     if !same_identity(
         &expected,
         &SourceStamp::read(&pin).map_err(|e| write_error("identify_temporary", e))?,
     ) {
-        return Ok(());
+        return Ok("writer_identity_unavailable");
     }
     *writer = pin;
     let reader = open_regular(temporary, FILE_SHARE_READ, Some(GENERIC_READ | DELETE))
@@ -552,7 +720,7 @@ fn reopen_for_rename(writer: &mut File, temporary: &Path, data: &[u8]) -> io::Re
             ));
         }
     }
-    Ok(())
+    Ok("writer_reopened")
 }
 
 fn confirmed_target_sharing_failure(path: &Path, replace: bool, error: io::Error) -> io::Error {
@@ -685,6 +853,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn new_gallery_survives_a_server_that_rejects_all_child_renames() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = Directory::open(root.path()).unwrap();
+        let stage = Directory::stage(&parent).unwrap();
+        let final_dir = parent.path.join(".previews-local");
+        let metrics = Metrics::default();
+        let mut attempts = 0;
+        for name in ["1.webp", "2.webp", "3.webp", "manifest.json"] {
+            let result = publish_inner(
+                &stage,
+                OsStr::new(name),
+                name.as_bytes(),
+                WriteMode::File(false),
+                |_, _| Ok(()),
+                |_, _, _| {
+                    attempts += 1;
+                    Err(io::Error::from_raw_os_error(32))
+                },
+                Some(&metrics),
+            );
+            assert!(
+                result.is_ok(),
+                "{name}: {result:?}, rename attempts={attempts}"
+            );
+            assert!(!final_dir.exists());
+        }
+        assert_eq!(attempts, 0);
+        assert!(publish(&stage, OsStr::new("1.webp"), b"foreign").is_err());
+        assert_eq!(fs::read(stage.path.join("1.webp")).unwrap(), b"1.webp");
+        assert_eq!(fs::read_dir(&stage.path).unwrap().count(), 4);
+        stage
+            .publish_directory(&final_dir, &AtomicBool::new(false), &Metrics::default())
+            .unwrap();
+        drop(stage);
+        assert_eq!(
+            fs::read(final_dir.join("manifest.json")).unwrap(),
+            b"manifest.json"
+        );
+        let data = serde_json::to_value(metrics.finish(3)).unwrap();
+        assert_eq!(data["phases"]["flush_staged"]["operations"], 4);
+        assert!(data["phases"]["rename_output"].is_null());
+    }
+
+    #[test]
+    fn staged_write_failure_removes_only_the_new_file() {
+        let root = tempfile::tempdir().unwrap();
+        let parent = Directory::open(root.path()).unwrap();
+        let stage = Directory::stage(&parent).unwrap();
+        fs::write(stage.path.join("preserve.webp"), b"keep").unwrap();
+        let error = publish_with(
+            &stage,
+            OsStr::new("incomplete.webp"),
+            b"data",
+            false,
+            || Err(io::Error::from_raw_os_error(112)),
+        )
+        .unwrap_err();
+        assert_eq!(write_failure(&error).unwrap().1.raw_os_error(), Some(112));
+        assert_eq!(fs::read(stage.path.join("preserve.webp")).unwrap(), b"keep");
+        assert_eq!(fs::read_dir(&stage.path).unwrap().count(), 1);
+        assert!(!stage.path.join("incomplete.webp").exists());
+    }
+
+    #[test]
     fn a_failed_integrity_check_can_discard_only_the_original_temporary_file() {
         let temporary = tempfile::tempdir().unwrap();
         let path = temporary.path().join("preview.part");
@@ -723,7 +955,7 @@ mod tests {
             &parent,
             name,
             b"new manifest",
-            true,
+            WriteMode::File(true),
             |_, _| Ok(()),
             |file, path, replace| {
                 attempts += 1;
@@ -764,7 +996,7 @@ mod tests {
             &parent,
             name,
             b"new manifest",
-            true,
+            WriteMode::File(true),
             |_, _| Ok(()),
             |_, path, _| {
                 assert!(!std::mem::replace(&mut attempted, true));
@@ -792,7 +1024,7 @@ mod tests {
             &parent,
             OsStr::new("safe.webp"),
             b"verified",
-            false,
+            WriteMode::File(false),
             |_, _| Ok(()),
             |file, path, replace| {
                 attempts += 1;
@@ -826,7 +1058,7 @@ mod tests {
             &parent,
             name,
             data,
-            false,
+            WriteMode::File(false),
             |_, _| Ok(()),
             |file, path, replace| {
                 if std::mem::take(&mut blocked) {
@@ -854,7 +1086,7 @@ mod tests {
             &parent,
             name,
             b"complete WebP payload",
-            false,
+            WriteMode::File(false),
             |_, _| Ok(()),
             |file, path, replace| {
                 if std::mem::take(&mut blocked) {
@@ -888,7 +1120,7 @@ mod tests {
             &parent,
             name,
             b"complete WebP payload",
-            false,
+            WriteMode::File(false),
             |_, _| -> io::Result<()> {
                 panic!("a failing rename must not publish the dependent file")
             },
@@ -921,7 +1153,7 @@ mod tests {
             &parent,
             name,
             b"complete WebP payload",
-            false,
+            WriteMode::File(false),
             |_, _| -> io::Result<()> {
                 panic!("a failing rename must not publish the dependent file")
             },
@@ -953,7 +1185,9 @@ mod tests {
         publish(&staging, name, data).unwrap();
 
         let destination = parent.path.join("published");
-        staging.publish_directory(&destination).unwrap();
+        staging
+            .publish_directory(&destination, &AtomicBool::new(false), &Metrics::default())
+            .unwrap();
         drop(staging);
         assert_eq!(fs::read(destination.join(name)).unwrap(), data);
     }

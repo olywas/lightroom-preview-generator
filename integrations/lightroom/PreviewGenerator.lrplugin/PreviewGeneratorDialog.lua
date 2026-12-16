@@ -32,15 +32,13 @@ local destinationHints = {
     LR_DESTINATION_WRITE_FAILED = 'retryUnwritableDestination',
 }
 
-local function displayDestination(source, destination)
-    local proposed = LrPathUtils.child(destination or source, outputName)
+local function displayDestination(source)
+    local proposed = LrPathUtils.child(source, outputName)
     if LrFileUtils.exists(proposed) then return proposed end
-    local previous = LrPathUtils.child(destination or source, '.hayfoto-previews-local')
+    local previous = LrPathUtils.child(source, '.hayfoto-previews-local')
     if LrFileUtils.exists(previous) == 'directory' then return previous end
-    if not destination then
-        local legacy = LrPathUtils.child(source, '.kadrproof-previews')
-        if LrFileUtils.exists(LrPathUtils.child(legacy, 'webp')) == 'directory' then return legacy end
-    end
+    local legacy = LrPathUtils.child(source, '.kadrproof-previews')
+    if LrFileUtils.exists(LrPathUtils.child(legacy, 'webp')) == 'directory' then return legacy end
     return proposed
 end
 
@@ -50,27 +48,7 @@ local function configure(context, strings, lang, prefs, selection)
     local props = LrBinding.makePropertyTable(context)
     props.mode = 'generate'
     props.autoCheck = prefs.autoCheck == true
-    local destination
-
-    local function setDestination(path)
-        destination = path
-        props.target = displayDestination(selection.folder, path)
-        props.useDefault = path ~= nil
-    end
-    setDestination(nil)
-
-    local function chooseDestination()
-        local paths = LrDialogs.runOpenPanel {
-            title = strings.changeDestination,
-            prompt = strings.choose,
-            initialDirectory = destination or selection.folder,
-            canChooseFiles = false,
-            canChooseDirectories = true,
-            canCreateDirectories = true,
-            allowsMultipleSelection = false,
-        }
-        if paths and paths[1] then setDestination(paths[1]) end
-    end
+    props.target = displayDestination(selection.folder)
 
     local function operation(mode)
         return f:column {
@@ -112,16 +90,11 @@ local function configure(context, strings, lang, prefs, selection)
             f:separator { fill_horizontal = 1 },
             f:static_text { title = strings.destination },
             f:static_text { title = bind 'target', width = width, truncation = 'middle' },
-            f:row {
-                spacing = f:control_spacing(),
-                f:push_button { title = strings.changeDestination, action = chooseDestination },
-                f:push_button { title = strings.resetDestination, enabled = bind 'useDefault', action = function() setDestination(nil) end },
-            },
             f:checkbox { title = strings.autoCheck, value = bind 'autoCheck' },
         },
     }
     if answer ~= 'ok' then return nil end
-    return { mode = props.mode, destination = destination, autoCheck = props.autoCheck }
+    return { mode = props.mode, autoCheck = props.autoCheck }
 end
 
 local function failure(id, code)
@@ -136,14 +109,81 @@ local function previewToReveal(path)
     return path
 end
 
-function Dialog.showResult(strings, result, channel)
+local function showFolderOpenFailure(strings, path, id, code)
+    local f = LrView.osFactory()
+    LrDialogs.presentModalDialog {
+        title = strings.folderOpenError,
+        actionVerb = strings.close,
+        cancelVerb = '< exclude >',
+        contents = f:column {
+            spacing = f:control_spacing(),
+            f:static_text { title = strings[code] or strings.LR_FOLDER_OPEN_FAILED, width = width, height_in_lines = -1 },
+            f:static_text { title = strings.folderOpenHint, width = width, height_in_lines = -1 },
+            f:edit_field { value = path, width = width },
+            f:edit_field { value = code .. '  ' .. (id or '—'), width = width },
+        },
+    }
+end
+
+local function openPreviewFolder(strings, lang, path, exportId, finished)
+    local id = Worker.newId()
+    if not id then
+        local code = 'LR_WORKER_INVALID_ID'
+        Diagnostics.log(exportId, 'worker', code)
+        finished()
+        return showFolderOpenFailure(strings, path, exportId, code)
+    end
+    local scheduled, task = LrTasks.pcall(LrTasks.startAsyncTask, function()
+        local ok, response, code = LrTasks.pcall(Worker.openFolder, id, lang, path)
+        if not ok then
+            code = 'LR_FOLDER_OPEN_FAILED'
+            local counts = {}
+            Diagnostics.exception(counts, response)
+            Diagnostics.log(id, 'worker', code, nil, counts)
+        end
+        finished()
+        if ok and response and response.status == 'OK' then return end
+        showFolderOpenFailure(strings, path, id, code or (response and response.code) or 'LR_FOLDER_OPEN_FAILED')
+    end, 'Preview Generator open folder')
+    if not scheduled or task == false then
+        local code = 'LR_FOLDER_OPEN_SCHEDULE_FAILED'
+        Diagnostics.log(id, 'worker', code)
+        finished()
+        showFolderOpenFailure(strings, path, id, code)
+    end
+end
+
+local summaryRows = {
+    { 'total', 'created', 'upToDate', 'quality', 'verified' },
+    { 'ai', 'stars', 'picked', 'rejected', 'unmarked' },
+}
+
+local function resultMetric(f, label, value, suffix)
+    local metricWidth = 108
+    local title = value == nil and '—' or string.format('%.0f', value) .. suffix
+    return f:column {
+        spacing = 2,
+        f:static_text { title = label, width = metricWidth },
+        f:static_text { title = title, width = metricWidth, font = '<system/bold>' },
+    }
+end
+
+function Dialog.showResult(strings, result, channel, previewLang)
     local f = LrView.osFactory()
     local hasError = result.status == 'ERROR'
-    local message = result.message or strings[result.code] or strings.LR_WORKER_UNEXPECTED
-    local fields = {
-        spacing = f:control_spacing(),
-        f:static_text { title = message, width = width, height_in_lines = -1 },
-    }
+    local fields = { spacing = f:control_spacing() }
+    if result.counts then
+        for _, row in ipairs(summaryRows) do
+            local metrics = { spacing = 3 }
+            for _, key in ipairs(row) do
+                metrics[#metrics + 1] = resultMetric(f, strings.summaryLabels[key], result.counts[key], key == 'quality' and '%' or '')
+            end
+            fields[#fields + 1] = f:row(metrics)
+        end
+    else
+        local message = result.message or strings[result.code] or strings.LR_WORKER_UNEXPECTED
+        fields[#fields + 1] = f:static_text { title = message, width = width, height_in_lines = -1 }
+    end
 
     if result.updateError then
         fields[#fields + 1] = f:static_text { title = strings.updateInstalled:format(Worker.loadedVersion()), width = width }
@@ -164,12 +204,18 @@ function Dialog.showResult(strings, result, channel)
 
     local function addPath(path, title, folder)
         if not path or path == '' or not LrPathUtils.isAbsolute(path) then return end
+        local opening = false
         fields[#fields + 1] = f:row {
             spacing = f:control_spacing(),
             f:edit_field { value = path, fill_horizontal = 1 },
             f:push_button {
                 title = title,
                 action = function()
+                    if folder and previewLang then
+                        if opening then return end
+                        opening = true
+                        return openPreviewFolder(strings, previewLang, path, result.id, function() opening = false end)
+                    end
                     local revealed, found = LrTasks.pcall(function()
                         local expected = folder and 'directory' or 'file'
                         if LrFileUtils.exists(path) ~= expected then return false end
@@ -194,7 +240,6 @@ function Dialog.showResult(strings, result, channel)
     if channel then fields[#fields + 1] = f:static_text { title = strings.channel:format(channel), width = width } end
 
     return LrDialogs.presentModalDialog {
-        otherVerb = result.allowPreviewRetry and strings.retryPreviews or nil,
         title = hasError and strings.error or result.title or strings.result,
         actionVerb = strings.close,
         cancelVerb = '< exclude >',
@@ -202,17 +247,13 @@ function Dialog.showResult(strings, result, channel)
     }
 end
 
-function Dialog.previewProgress(progress, strings, id, offset)
+function Dialog.previewProgress(progress, strings, id)
     return {
         isCanceled = function() return progress:isCanceled() end,
         update = function(done, total)
             -- The last step is the worker committing and reporting the complete set.
             if done > 0 then
-                if offset then
-                    progress:setPortionComplete(offset + (1 - offset) * done / (total + 1), 1)
-                else
-                    progress:setPortionComplete(done, total + 1)
-                end
+                progress:setPortionComplete(done, total + 1)
             end
             progress:setCaption(strings.countProgress:format(done, total))
         end,
@@ -234,14 +275,13 @@ function Dialog.finishProgress(progress, id, started)
     end
 end
 
-local function withProgress(context, strings, lang, id, mode, selection, destination, release)
+local function withProgress(context, strings, lang, id, mode, selection, release)
     local started = LrDate.currentTime()
-    local isRetry = mode == 'export' or mode == 'folder_export'
-    local isConversion = mode == 'generate' or isRetry
+    local isConversion = mode == 'generate'
     local progress
     local ready = LrTasks.pcall(function()
         progress = LrDialogs.showModalProgressDialog {
-            title = isRetry and strings.exportGenerating or strings[mode],
+            title = strings[mode],
             functionContext = context,
             cannotCancel = not isConversion,
         }
@@ -255,14 +295,10 @@ local function withProgress(context, strings, lang, id, mode, selection, destina
         return failure(id, code)
     end
     local hooks = isConversion and Dialog.previewProgress(progress, strings, id) or nil
-    local ok, result, code = LrTasks.pcall(Worker.run, id, lang, mode, selection, destination, release, hooks)
+    local ok, result, code = LrTasks.pcall(Worker.run, id, lang, mode, selection, release, hooks)
     Dialog.finishProgress(progress, id, started)
     if not ok then return failure(id, 'LR_WORKER_UNEXPECTED') end
     return result or failure(id, code)
-end
-
-function Dialog.retryPreviews(context, strings, lang, id, selection)
-    return withProgress(context, strings, lang, id, selection.mode, selection, selection.destination)
 end
 
 local function channelStatus(strings, prefs)
@@ -314,7 +350,7 @@ local function manualCheck(context, strings, lang, prefs, id)
         automatic and result.message or (result.message .. '\n\n' .. strings.updatePrompt),
         automatic and strings.updateNow or strings.install, strings.later)
     if answer == 'ok' then
-        local installed = withProgress(context, strings, lang, Worker.newId(), 'install', nil, nil, result.release)
+        local installed = withProgress(context, strings, lang, Worker.newId(), 'install', nil, result.release)
         -- The native window owns the remaining progress, cancellation and result.
         if installed.status == 'OK' and installed.code == 'LR_UPDATE_WINDOW_OPEN' then return end
         if installed.code == 'LR_UPDATE_QUEUED' or installed.status == 'CURRENT' or installed.status == 'UNCONFIGURED' then
@@ -338,9 +374,10 @@ local function preparePreviews(context, strings, lang, prefs, id)
     end
     prefs.autoCheck = job.autoCheck == true
     checkInBackground(lang, strings, prefs)
-    local result = withProgress(context, strings, lang, id, job.mode, selection, job.destination)
+    local result = withProgress(context, strings, lang, id, job.mode, selection)
     if Worker.wasCanceled(result) then return end
-    return Dialog.showResult(strings, result, channelStatus(strings, prefs))
+    if result.counts then result.title = strings.summaryTitles[job.mode] end
+    return Dialog.showResult(strings, result, channelStatus(strings, prefs), lang)
 end
 
 function Dialog.start(isCheck)

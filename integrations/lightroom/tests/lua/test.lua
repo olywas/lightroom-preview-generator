@@ -10,7 +10,10 @@ local preset = assert(loadfile(plugin .. 'ExportPresets/Oryginały RAW + WebP.lr
 local presetEnv = {}
 setfenv(preset, presetEnv)()
 local exportPreset = assert(presetEnv.s)
-assert(exportPreset.type == 'Export' and exportPreset.title == 'Oryginały RAW + WebP')
+assert(exportPreset.type == 'Export')
+assert(exportPreset.title == 'Podglądy WebP' and exportPreset.internalName == exportPreset.title,
+    'Preset ma się wyświetlać jako Podglądy WebP')
+assert(exportPreset.id == '39F685DC-B936-4497-9DC2-4A1A30F05B2A', 'Identyfikator presetu musi pozostać zgodny z aktualizacją')
 assert(exportPreset.value.exportServiceProvider == manifest.LrToolkitIdentifier)
 assert(exportPreset.value.format == 'ORIGINAL')
 assert(not exportPreset.value.renamingTokensOn)
@@ -89,18 +92,28 @@ local function simulate(options)
         assert(path:sub(1, #temp + 1) == temp .. '\\', 'Nieoczekiwany dostęp do pliku ' .. path)
         return '/test-output/' .. path:sub(#temp + 2)
     end
-    local selected = options.photos or photos
-    local folderFiles = options.files or inFolder
+    local exportedPhotos, exportedPaths = {}, {}
+    for _, row in ipairs(options.exportRenditions or {}) do
+        exportedPhotos[#exportedPhotos + 1] = row.photo
+        exportedPaths[#exportedPaths + 1] = row.photo[1]
+    end
+    local exportSelection = #exportedPhotos > 0 and exportedPhotos or nil
+    local selected = options.photos or exportSelection or photos
+    local catalogSelection = options.catalogPhotos or exportSelection or catalogPhotos
+    local folderFiles = options.files or (exportSelection and exportedPaths) or inFolder
     local prefs = options.prefs or {}
     local result = { jobs = {}, dialogs = {}, confirms = {}, opened = {}, prefs = prefs, batchCalls = 0,
         metadataRows = 0, parentCalls = 0, leafCalls = 0, lowerCalls = 0, targetCalls = 0, listed = 0,
         folderCalls = 0, outputChecks = 0,
         progress = 0, progressDone = 0, portions = {}, captions = {}, tasks = {}, bezels = {}, clock = 0 }
-    local exportFiles = {}
     local reenterExport
+    local folderTasks = {}
+    local runningFolderTask
     local canceled = options.cancelBeforeLaunch or false
     local processTask
     local insideProcess = false
+    local catalog = {}
+    local activeCatalog = catalog
     local function progressScope(modal)
         result.progress = result.progress + 1
         local doneCalled = false
@@ -116,6 +129,8 @@ local function simulate(options)
             setCaption = function(_, value)
                 assert(not insideProcess, 'Podpis aktualizuje właściciel paska postępu')
                 result.captions[#result.captions + 1] = value
+                if options.onFirstCaption and #result.captions == 1 then options.onFirstCaption(result.settings) end
+                if options.switchCatalogOnProgress then activeCatalog = setmetatable({}, { __index = catalog }) end
             end,
             setPortionComplete = function(_, done, total)
                 assert(not insideProcess, 'Pasek aktualizuje jego właściciel')
@@ -130,8 +145,6 @@ local function simulate(options)
             end,
         }
     end
-    for _, path in ipairs(options.existingOutputs or {}) do exportFiles[path:lower()] = 'file' end
-    for _, path in ipairs(options.existingOutputDirectories or {}) do exportFiles[path:lower()] = 'directory' end
     local function pack(...) return { n = select('#', ...), ... } end
     local function taskPcall(action, ...)
         if not insideProcess then return pcall(action, ...) end
@@ -144,7 +157,6 @@ local function simulate(options)
         end
         return unpack(reply, 1, reply.n)
     end
-    local catalog = {}
     local firstActive = selected[1]
     if options.noSelection then firstActive = nil end
     local pluginPath = options.pluginPath or defaultPluginPath
@@ -183,14 +195,12 @@ local function simulate(options)
             assert(path == source or path == temp, 'SDK powinno pobierać wyłącznie folder oryginałów')
             return { getPhotos = function(_, includeChildren)
                 assert(includeChildren == false, 'Pobieranie zdjęć ma pominąć podfoldery')
-                return options.catalogPhotos or catalogPhotos
+                return catalogSelection
             end }
         end
     end
 
     local function fileType(path)
-        local exportedType = exportFiles[path:lower()]
-        if exportedType then return exportedType end
         if path == exe then return not options.missingExe and 'file' end
         if path == output then
             result.outputChecks = result.outputChecks + 1
@@ -216,28 +226,14 @@ local function simulate(options)
             local auto = find(args.contents, function(view) return view.kind == 'checkbox' end)
             result.defaultAuto = auto and props[auto.value]
             if options.auto ~= nil then props[auto.value] = options.auto end
-            if options.changeDestination then
-                local choose = find(args.contents, function(view)
-                    return view.kind == 'push_button' and view.title:find('miejsce', 1, true)
-                end)
-                assert(choose, 'Brakuje przycisku wyboru folderu')
-                choose.action()
-                if options.resetDestination then
-                    local reset = find(args.contents, function(view)
-                        return view.kind == 'push_button' and view.title:find('domyślne', 1, true)
-                    end)
-                    assert(reset, 'Brakuje przycisku przywrócenia domyślnego folderu')
-                    reset.action()
-                end
-            end
             assert(#result.jobs == 0, 'Worker wystartował przed potwierdzeniem ustawień')
             return options.cancel and 'cancel' or 'ok'
         end
-        result.summary = args
-        if args.otherVerb and options.retryPreviews and not result.retried then
-            result.retried = true
-            return 'other'
+        if runningFolderTask or args.title == (options.lang == 'en' and 'Could not open folder' or 'Nie udało się otworzyć folderu') then
+            result.folderWarning = args
+            return 'ok'
         end
+        result.summary = args
         for _, target in ipairs(options.open or {}) do
             local button = find(args.contents, function(view) return view.kind == 'push_button' and view.title == target end)
             assert(button, 'Brakuje przycisku ' .. target)
@@ -288,8 +284,10 @@ local function simulate(options)
             assert((action == 'check' and release == '') or (action == 'install' and #release == 64))
             mode = action
         end
-        if mode == 'generate' or mode == 'export' or mode == 'folder_export' or mode == 'source_folder' then
+        if mode == 'generate' or mode == 'source_folder' then
             assert(insideProcess, 'Konwersja powinna wykonywać się w osobnym zadaniu')
+        elseif mode == 'open_folder' then
+            assert(runningFolderTask, 'Eksplorator powinien otwierać się w osobnym zadaniu')
         end
         result.jobs[#result.jobs + 1] = { cmd = cmd, mode = mode, body = bytes, id = id, base = base,
             action = action, cliLang = cliLang, cliVersion = cliVersion, release = release,
@@ -300,7 +298,7 @@ local function simulate(options)
             secondExport()
         end
         if options.failFirstExport and #result.jobs == 1
-            and (mode == 'export' or mode == 'folder_export' or mode == 'source_folder') then return 9009 end
+            and mode == 'source_folder' then return 9009 end
         if options.launchFailure then
             if options.launchFailure == 'changed' then put(base .. '.json', 'cudza zawartość') end
             return 9009
@@ -334,8 +332,7 @@ local function simulate(options)
             return true
         end
         local canCancel = result.exportCancelable or result.modalCancelable
-        local cancelDuringThisJob = not options.cancelOnRetry or #result.jobs == 2
-        if options.cancelBeforeProgress and cancelDuringThisJob and canCancel then canceled = true end
+        if options.cancelBeforeProgress and canCancel then canceled = true end
         if insideProcess and action == 'job' then
             coroutine.yield()
             if checkCancel() then return 1 end
@@ -343,7 +340,7 @@ local function simulate(options)
         if options.progress then
             for index, value in ipairs(options.progress) do
                 put(base .. '.progress', value)
-                if options.cancelAtSample == index and cancelDuringThisJob and canCancel then canceled = true end
+                if options.cancelAtSample == index and canCancel then canceled = true end
                 if insideProcess then
                     coroutine.yield()
                     if checkCancel() then return 1 end
@@ -356,17 +353,17 @@ local function simulate(options)
             assert(os.remove(base .. '.progress'), 'To worker usuwa plik postępu')
         end
         local response = options.responses and options.responses[mode]
+        if type(response) == 'table' then response = response[#result.jobs] end
         if response == nil then
             if mode == 'check' then
                 response = 'UNCONFIGURED\nUPDATES_CHANNEL_UNCONFIGURED\nBrak kanału.\n\n\n'
+            elseif mode == 'open_folder' then
+                response = 'OK\nLR_FOLDER_OPENED\nOpened folder.\n\n\n'
             elseif mode == 'source_folder' then
                 local _, count = bytes:gsub('"selected":', '')
                 local directory = bytes:match('"preview_directory":"([^"]+)"') or '.previews-local'
                 local produced = options.wrongResult and destination or source .. '\\' .. directory
                 response = ('OK\nLR_JOB_DONE\nWebP: %d.\n%s\n\n'):format(count, produced)
-            elseif mode == 'export' or mode == 'folder_export' then
-                local _, count = bytes:gsub('"selected":', '')
-                response = ('OK\nLR_JOB_DONE\nWebP: %d.\n%s\n\n'):format(count, options.wrongResult and output or destination .. '\\.previews-local')
             else
                 response = 'OK\nLR_WORKER_OK\nNowe 4 · istniejące 0 · błędy 0\n' .. (options.legacy and legacy or output) .. '\n\n'
             end
@@ -376,7 +373,7 @@ local function simulate(options)
         elseif response and not options.missingResult then put(base .. '.result', response) end
         if options.failed then put(base .. '.failed', options.failed) end
         if options.cancelAtCompletion and canCancel then canceled = true end
-        return options.exitCode or 0
+        return (mode == 'open_folder' and options.openFolderExitCode) or options.exitCode or 0
     end
 
     local sdk = {
@@ -384,7 +381,7 @@ local function simulate(options)
         LrDate = { currentTime = function() return result.clock end },
         LrApplication = { activeCatalog = function()
             assert(not options.check, 'Sprawdzanie aktualizacji nie może odczytywać katalogu')
-            return catalog
+            return activeCatalog
         end },
         LrLocalization = { currentLanguage = function() return options.lang or 'pl' end },
         LrPrefs = { prefsForPlugin = function() return prefs end },
@@ -407,6 +404,9 @@ local function simulate(options)
                 if name == 'Preview Generator worker' then
                     if options.startWorkerError then error('SDK nie uruchomił zadania') end
                     processTask = coroutine.create(action)
+                elseif name == 'Preview Generator open folder' then
+                    if options.openScheduleError then return false end
+                    folderTasks[#folderTasks + 1] = action
                 else result.tasks[#result.tasks + 1] = action end
             end,
             sleep = function(delay)
@@ -428,11 +428,6 @@ local function simulate(options)
         LrDialogs = {
             presentModalDialog = modal,
             showBezel = function(message) result.bezels[#result.bezels + 1] = message end,
-            runOpenPanel = function(args)
-                assert(args.canChooseDirectories and not args.canChooseFiles and not args.allowsMultipleSelection)
-                if options.cancelOpenPanel then return nil end
-                return { destination }
-            end,
             confirm = function(title, info, action)
                 result.confirms[#result.confirms + 1] = { title = title, info = info, action = action }
                 return options.confirm == true and 'ok' or 'cancel'
@@ -622,11 +617,18 @@ local function simulate(options)
                 return copy
             end
             if options.exportDialogResult then
-                for _, action in ipairs(result.tasks) do action() end
+                if not options.leaveInventoryPending then
+                    for _, action in ipairs(result.tasks) do action() end
+                end
                 result.tasks = {}
                 provider.endDialog(settings, options.exportDialogResult)
                 if options.ticketAge then result.clock = result.clock + options.ticketAge end
                 if options.moveAfterApproval then firstActive[1] = 'D:\\Nowa sesja\\A.CR3' end
+                folderFiles = options.filesAfterApproval or folderFiles
+                catalogSelection = options.catalogAfterApproval or catalogSelection
+                settings.previewDirectory = options.directoryAfterApproval or settings.previewDirectory
+                if options.switchActiveCatalog then activeCatalog = setmetatable({}, { __index = catalog }) end
+                if options.onApproval then options.onApproval() end
                 if options.photosAfterDialog then
                     firstActive = options.photosAfterDialog[1]
                     -- With no active photo the SDK still exposes the filmstrip.
@@ -635,41 +637,36 @@ local function simulate(options)
             end
             if options.copyExportSettings then settings = copySettings() end
             provider.updateExportSettings(settings)
+            if options.omitHiddenAdobeSettings then
+                -- Lightroom may omit native keys for hidden dialog sections in propertyTable.
+                settings = copySettings()
+                settings.LR_format = nil
+                settings.LR_export_destinationType = nil
+            end
             local renditions = {}
             result.waited, result.renderCalls = 0, 0
             result.skipped = 0
             for index, row in ipairs(options.exportRenditions) do
                 renditions[index] = {
                     photo = row.photo,
-                    destinationPath = row.path,
-                    wasSkipped = row.skipped == true,
+                    wasSkipped = false,
                     skipRender = function(self)
                         assert(result.renderCalls == 0, 'skipRender musi poprzedzić start potoku Adobe')
                         self.wasSkipped = not row.refuseSkip
                         result.skipped = result.skipped + 1
                         if options.cancelAtSkip == index and result.exportCancelable then canceled = true end
                     end,
-                    waitForRender = function(self)
-                        assert(not self.wasSkipped, 'Kod próbował czekać na pominięty plik')
-                        assert(#result.jobs == 0, 'Worker ruszył przed końcem renderowania Adobe')
+                    waitForRender = function()
                         result.waited = result.waited + 1
-                        canceled = options.cancelAt == index
-                        if row.failed then return false, 'Niedostępny dysk z oryginałami' end
-                        local path = row.actualPath or row.path
-                        if not row.missing then exportFiles[path:lower()] = 'file' end
-                        return true, path
+                        error('Eksport WebP nie czeka na render Adobe')
                     end,
                 }
             end
 
-            local function iterator(limit, stopIfCanceled)
+            local function iterator()
                 local index = 0
                 return function()
                     index = index + 1
-                    if (stopIfCanceled and canceled) or (limit and index > limit) then return nil end
-                    if stopIfCanceled and options.renderIteratorError == index then
-                        error('syntetyczny błąd renderowania; D:\\prywatny-katalog')
-                    end
                     if renditions[index] then return index, renditions[index] end
                 end
             end
@@ -694,20 +691,13 @@ local function simulate(options)
             local exportContext = {
                 exportSession = session,
                 propertyTable = settings,
-                configureProgress = function(_, args)
-                    -- Lightroom Classic rejects zero even though the SDK reference shows [0..1].
-                    local portion = args.renderPortion
-                    assert(portion == nil or (type(portion) == 'number' and portion > 0 and portion <= 1),
-                        'configureProgress: args.renderPortion must be a number between 0 and 1')
-                    if options.exportProgressError then error('syntetyczny błąd tworzenia postępu SDK') end
-                    result.renderPortion = portion
-                    return progressScope()
+                configureProgress = function()
+                    result.nativeProgress = true
+                    error('Eksport WebP ma własny pasek postępu')
                 end,
-                renditions = function(_, args)
+                renditions = function()
                     result.renderCalls = result.renderCalls + 1
-                    assert(result.progress == 1, 'Brakuje natywnego postępu Lightrooma przed renderowaniem')
-                    assert(args.stopIfCanceled, 'Lightroom powinien przerwać iterację po anulowaniu')
-                    return iterator(options.truncateAt, args.stopIfCanceled)
+                    error('Eksport WebP nie uruchamia renderowania Adobe')
                 end,
             }
             local function runExport()
@@ -729,6 +719,11 @@ local function simulate(options)
         dofile(plugin .. manifest.LrLibraryMenuItems[options.check and 2 or 1].file)
     end
     if processTask then assert(coroutine.status(processTask) == 'dead', 'Worker został bez właściciela') end
+    for _, action in ipairs(folderTasks) do
+        runningFolderTask = true
+        action()
+        runningFolderTask = false
+    end
     if options.finishTasks then
         for _, action in ipairs(result.tasks) do action() end
     end
@@ -831,6 +826,20 @@ test('błąd listowania folderu jest odrębny od błędu odczytu zaznaczenia', f
     rejected(simulate { scanError = true }, 'LR_SELECTION_FOLDER_SCAN_FAILED')
 end)
 
+local function assertOpenedFolder(result, path, lang)
+    local export, open = unpack(result.jobs)
+    assert(#result.jobs == 2 and open.mode == 'open_folder', 'Przycisk ma otworzyć katalog osobnym zleceniem')
+    assert(open.action == 'job' and open.id ~= export.id, 'Otwarcie katalogu potrzebuje własnego ID')
+    local job = decodeTestJob(open.body)
+    assert(job.folder == path and job.lang == lang and job.version == 1 and job.mode == 'open_folder')
+    assert(job.photos == nil and job.quality == nil and job.source_guard == nil and job.release == nil)
+    assert(not result.opened[1], 'Otwórz folder nie powinien zaznaczać pliku w Eksploratorze')
+    assert(not result.folderWarning and not result.message)
+    assert(not read(open.base .. '.result'), 'Odczytany plik wyniku ma być usunięty')
+    assert(find(result.summary.contents, function(view) return view.kind == 'edit_field' and view.value == path end),
+        'Ścieżka pozostaje kopiowalna w oknie wyniku')
+end
+
 test('prowadzi od zaznaczenia do folderu wyniku, zliczając również zdjęcia spoza katalogu', function()
     local result = simulate { open = { 'Otwórz folder' } }
     assert(result.batchCalls == 2 and result.listed == 1, 'Odczyt folderu i zaznaczenia ma być zbiorczy')
@@ -840,8 +849,8 @@ test('prowadzi od zaznaczenia do folderu wyniku, zliczając również zdjęcia s
     assert(not viewText(result.config):find('Pełny odczyt', 1, true))
     contains(viewText(result.summary), 'Nowe 4')
     contains(viewText(result.summary), 'sprawdzanie aktualizacji wyłączone')
-    assert(result.opened[1] == selectionFile and #result.opened == 1)
-    assert(result.defaultAuto == false and #result.jobs == 1 and #result.tasks == 0)
+    assertOpenedFolder(result, output, 'pl')
+    assert(result.defaultAuto == false and #result.tasks == 0)
     assert(result.progress == 1 and result.progressDone == 1)
     assert(not read(result.jobs[1].base .. '.result'), 'Plik wyniku ma być usunięty po odczycie')
     put('/test-output/generate.json', result.jobs[1].body)
@@ -851,6 +860,26 @@ test('oryginał spoza zaznaczenia bez gwiazdek przekazuje ocenę 0', function()
     local result = simulate { catalogPhotos = { { source .. '\\w-katalogu.ARW' } } }
     contains(result.jobs[1].body, [["name":"w-katalogu.ARW","rating":0,"selected":false]])
     contains(viewText(result.config), 'Oceny odczytane z Lightrooma: 3 z 4 · 1 z gwiazdkami')
+end)
+
+test('Biblioteka odczytuje flagi zaznaczenia i reszty folderu bez nowych filtrów', function()
+    local pick = { source .. '\\Pick.CR3', 0, false, 1 }
+    local rejectedPhoto = { source .. '\\Reject.CR3', 2, false, -1 }
+    local unflagged = { source .. '\\Unflagged.CR3', 1, false, 0 }
+    local unknown = { source .. '\\Unknown.CR3', 4, false, 2 }
+    for _, mode in ipairs { 'generate', 'replace', 'ratings' } do
+        local result = simulate { mode = mode, confirm = true, photos = { pick },
+            catalogPhotos = { pick, rejectedPhoto, unflagged, unknown },
+            files = { pick[1], rejectedPhoto[1], unflagged[1], unknown[1] } }
+        assert(#result.jobs == 1 and result.jobs[1].mode == mode)
+        assert(result.batchCalls == 2, 'Flagi powinny korzystać z tych samych odczytów co oceny')
+        local photosByName = {}
+        for _, photo in ipairs(decodeTestJob(result.jobs[1].body).photos) do photosByName[photo.name] = photo end
+        assert(photosByName['Pick.CR3'].flag == 1 and photosByName['Pick.CR3'].selected == true)
+        assert(photosByName['Reject.CR3'].flag == -1 and photosByName['Reject.CR3'].selected == false)
+        assert(photosByName['Unflagged.CR3'].flag == 0 and photosByName['Unflagged.CR3'].selected == false)
+        assert(photosByName['Unknown.CR3'].flag == nil and photosByName['Unknown.CR3'].rating == 4)
+    end
 end)
 
 test('przy niedostępnym API folderu zachowuje tylko metadane jawnego zaznaczenia', function()
@@ -864,26 +893,76 @@ test('przy niedostępnym API folderu zachowuje tylko metadane jawnego zaznaczeni
     end
 end)
 
-test('źródło UNC i cel ze znakami specjalnymi trafiają wyłącznie do JSON', function()
-    local result = simulate { changeDestination = true }
-    contains(result.jobs[1].body, [["destination":"E:\\Katalog podglądów & !100%"]])
-    assert(not result.jobs[1].cmd:find('Żuraw', 1, true) and not result.jobs[1].cmd:find('100%', 1, true))
-end)
-
-test('powrót do domyślnego celu wysyła null', function()
-    local result = simulate { changeDestination = true, resetDestination = true }
-    contains(result.jobs[1].body, '"destination":null')
-end)
-
-test('anulowanie dialogu systemowego zachowuje domyślne miejsce zapisu', function()
-    local result = simulate { changeDestination = true, cancelOpenPanel = true }
-    contains(result.jobs[1].body, '"destination":null')
-end)
-
 test('pokazuje i otwiera folder zestawu starszej sesji', function()
     local result = simulate { legacy = true, open = { 'Otwórz folder' } }
     assert(result.config.contents.bind_to_object.target == legacy, 'Pokaż folder całego zestawu')
-    assert(result.opened[1] == legacySelection, 'Eksplorator ma otworzyć katalog zestawu')
+    assertOpenedFolder(result, legacy, 'pl')
+end)
+
+test('otwiera ustawiony podfolder na mapowanym dysku ze spacjami, Unicode i metaznakami', function()
+    local origin = 'T:\\Sesja Łąka & !100% (01)^'
+    local row = { photo = { origin .. '\\A.CR3', 4 } }
+    local result = simulate { source = origin, exportRenditions = { row }, scope = 'source',
+        previewDirectory = '.previews-local-sesja', lang = 'en', open = { 'Open folder' } }
+    assertOpenedFolder(result, origin .. '\\.previews-local-sesja', 'en')
+end)
+
+test('przy niedostępnym folderze pokazuje polski opis, kopiowalne ID i ścieżkę', function()
+    local result = simulate { open = { 'Otwórz folder' }, openFolderExitCode = 1,
+        responses = { open_folder = 'ERROR\nLR_FOLDER_UNAVAILABLE\nFolder is missing.\n\n\n' } }
+    local _, attempt = unpack(result.jobs)
+    assert(attempt and attempt.mode == 'open_folder')
+    local warning = assert(result.folderWarning, 'Brakuje komunikatu o niedostępnym folderze')
+    contains(viewText(warning), 'Folder podglądów jest niedostępny')
+    assert(find(warning.contents, function(view) return view.kind == 'edit_field' and view.value == output end))
+    assert(find(warning.contents, function(view)
+        return view.kind == 'edit_field' and view.value == 'LR_FOLDER_UNAVAILABLE  ' .. attempt.id
+    end))
+    local event = result.logs[#result.logs]
+    assert(event.id == attempt.id and event.code == 'LR_FOLDER_UNAVAILABLE')
+    assert(not result.opened[1])
+end)
+
+test('przy odmowie Eksploratora pokazuje angielski opis i loguje odmowę pod ID próby', function()
+    local result = simulate { lang = 'en', open = { 'Open folder' }, openFolderExitCode = 1,
+        responses = { open_folder = 'ERROR\nLR_FOLDER_OPEN_FAILED\nD:\\private data.\n\n\n' } }
+    local warning = viewText(assert(result.folderWarning, 'Brakuje komunikatu o odmowie otwarcia'))
+    contains(warning, 'File Explorer could not open the preview folder')
+    assert(not warning:find('private data', 1, true))
+    local event = result.logs[#result.logs]
+    assert(event.id == result.jobs[2].id and event.code == 'LR_FOLDER_OPEN_FAILED')
+end)
+
+test('odrzucony start zadania otwierania pokazuje i loguje własny kod', function()
+    local result = simulate { open = { 'Otwórz folder' }, openScheduleError = true }
+    local warning = viewText(assert(result.folderWarning, 'Brakuje komunikatu o nieuruchomionym zadaniu'))
+    assert(#result.jobs == 1)
+    contains(warning, 'LR_FOLDER_OPEN_SCHEDULE_FAILED')
+    local event = result.logs[#result.logs]
+    assert(event.id and event.id ~= result.jobs[1].id and event.code == 'LR_FOLDER_OPEN_SCHEDULE_FAILED')
+end)
+
+test('otwieranie raportu działa niezależnie, a dwuklik folderu wysyła jedno zlecenie', function()
+    local result = simulate { open = { 'Otwórz folder', 'Otwórz folder', 'Pokaż raport' },
+        responses = { generate = 'OK\nLR_WORKER_OK\nWebP.\n' .. output .. '\n' .. reportFile .. '\n' } }
+    assert(#result.jobs == 2 and result.jobs[2].mode == 'open_folder')
+    assert(#result.opened == 1 and result.opened[1] == reportFile, 'Przycisk raportu nadal pokazuje jego plik')
+    assert(not result.folderWarning and not result.message)
+end)
+
+test('otwieranie folderu obsługuje timeout i odrzuca niespójny status workera', function()
+    for _, case in ipairs {
+        { 'ERROR\nLR_FOLDER_OPEN_TIMEOUT\nTimed out.\n\n\n', 1, 'LR_FOLDER_OPEN_TIMEOUT', 'did not respond in time' },
+        { 'OK\nLR_JOB_DONE\nWrong operation.\n\n\n', 0, 'LR_WORKER_RESULT_INVALID', 'result format is invalid' },
+        { 'ERROR\nLR_FOLDER_OPENED\nWrong status.\n\n\n', 1, 'LR_WORKER_RESULT_INVALID', 'result format is invalid' },
+    } do
+        local result = simulate { lang = 'en', open = { 'Open folder' }, openFolderExitCode = case[2],
+            responses = { open_folder = case[1] } }
+        local warning = viewText(assert(result.folderWarning))
+        contains(warning, case[3])
+        contains(warning, case[4])
+        assert(result.logs[#result.logs].code == case[3])
+    end
 end)
 
 test('Anuluj przerywa przed zapisem i nie włącza sprawdzania automatycznego', function()
@@ -1282,7 +1361,7 @@ test('brak modułu UUID nie powoduje błędu ładowania i nie tworzy zlecenia', 
 end)
 
 local function exportRow(name, rating, origin)
-    return { photo = { (origin or source) .. '\\' .. name, rating }, path = destination .. '\\' .. name }
+    return { photo = { (origin or source) .. '\\' .. name, rating } }
 end
 
 test('wersja w menu i sprawdzanie po eksporcie korzystają z wczytanego wydania', function()
@@ -1290,7 +1369,7 @@ test('wersja w menu i sprawdzanie po eksporcie korzystają z wczytanego wydania'
     local prefs = { autoCheck = true }
     local options = { exportRenditions = { exportRow('A.CR3', 4) }, prefs = prefs, finishTasks = true }
     local first = simulate(options)
-    assert(#first.jobs == 2 and first.jobs[1].mode == 'export' and first.jobs[2].mode == 'check')
+    assert(#first.jobs == 2 and first.jobs[1].mode == 'source_folder' and first.jobs[2].mode == 'check')
     assert(prefs.lastCheckVersion == version)
     assert(#simulate(options).jobs == 1)
     options.prefs = { autoCheck = false }
@@ -1342,7 +1421,7 @@ test('T: liczby Lightrooma, folderu i wyboru AI są niezależne od zaznaczenia',
         end
         s.previewScope = 'selected'
         r.observers.previewScope()
-        assert(not s.pgAIEnabled and s.pgWebP == '37' and s.pgPicked == '—' and s.pgAINote == '')
+        assert(s.previewScope == 'source' and s.pgAIEnabled and s.pgWebP == '442' and s.pgPicked == '396')
         stats.membershipStatus, stats.catalogStatus = 'partial', 'partial'
         local partial = simulate(args).settings
         assert(partial.pgPicked == '—' and partial.pgCatalog == '≥396')
@@ -1366,27 +1445,22 @@ test('T: liczby Lightrooma, folderu i wyboru AI są niezależne od zaznaczenia',
     end
 end)
 
-test('eksport z kopiami zachowuje postęp Lightrooma, a podglądy u źródła mają własny postęp', function()
+test('podglądy u źródła mają niezależny postęp', function()
     local rows = { exportRow('A.CR3'), exportRow('B.CR3') }
     local previews = simulate {
         scope = 'source', exportRenditions = rows, files = { rows[1].photo[1], rows[2].photo[1] },
         catalogPhotos = { rows[1].photo, rows[2].photo }, progress = { '1/2', '2/2' },
     }
-    assert(previews.standaloneProgress and not previews.renderPortion)
+    assert(previews.standaloneProgress and not previews.nativeProgress)
     assert(previews.skipped == 2 and previews.renderCalls == 0 and previews.waited == 0)
     assert(#previews.jobs == 1 and previews.jobs[1].mode == 'source_folder')
     assert(previews.progressDone == 1 and previews.exportCancelable == true)
-    assert(#previews.portions == 2 and previews.portions[1][1] == 1/3 and previews.portions[2][1] == 2/3)
-
-    local copies = simulate { exportRenditions = rows, progress = { '1/2', '2/2' } }
-    assert(not copies.standaloneProgress and copies.renderPortion == 0.65)
-    assert(copies.renderCalls == 1 and copies.waited == 2 and #copies.jobs == 1)
-    assert(copies.progressDone == 1 and copies.exportCancelable == true)
-    assert(#copies.portions == 2 and math.abs(copies.portions[1][1] - (0.65 + 0.35/3)) < 0.00001
-        and math.abs(copies.portions[2][1] - (0.65 + 2*0.35/3)) < 0.00001)
+    assert(#previews.portions == 2)
+    assert(previews.portions[1][1] == 1 and previews.portions[1][2] == 3)
+    assert(previews.portions[2][1] == 2 and previews.portions[2][2] == 3)
 end)
 
-test('anuluje eksport WebP u źródła i po kopiowaniu, w trakcie lub przed pierwszą próbką', function()
+test('anuluje eksport WebP podczas postępu lub przed pierwszą próbką', function()
     local rows = { exportRow('A.CR3'), exportRow('B.CR3') }
     for _, scope in ipairs { 'source', 'selected' } do
         local args = { scope = scope, exportRenditions = rows, files = { rows[1].photo[1], rows[2].photo[1] },
@@ -1409,13 +1483,7 @@ test('anuluje eksport WebP u źródła i po kopiowaniu, w trakcie lub przed pier
     end
 end)
 
-test('anuluje ponowienie WebP i Bibliotekę bez nowego dialogu błędu', function()
-    local retry = simulate { exportRenditions = { exportRow('A.CR3') }, failFirstExport = true,
-        retryPreviews = true, cancelOnRetry = true, progress = { '1/3', '2/3', '3/3' }, cancelAtSample = 2 }
-    assert(#retry.jobs == 2 and #retry.dialogs == 1 and retry.waited == 1 and retry.cancelSignals == 1)
-    assert(retry.progress == 2 and retry.progressDone == 2 and #retry.portions >= 1)
-    assert(not read(retry.jobs[2].base .. '.cancel'))
-
+test('anuluje generowanie z Biblioteki bez dialogu błędu', function()
     local library = simulate { cancelBeforeProgress = true }
     assert(#library.jobs == 1 and #library.dialogs == 1 and library.cancelSignals == 1 and not library.summary)
     assert(library.progressDone == 1 and not read(library.jobs[1].base .. '.cancel'))
@@ -1531,7 +1599,7 @@ test('blokada zapisu pokazuje właściwy następny krok, identyfikator i ścież
     for _, case in ipairs(cases) do
         local lang, code, hint = unpack(case)
         local result = simulate { lang = lang, exportRenditions = { exportRow('A.CR3') }, exitCode = 1,
-            responses = { export = 'ERROR\n' .. code .. '\nKomunikat silnika.\n\n' .. reportFile .. '\n' } }
+            responses = { source_folder = 'ERROR\n' .. code .. '\nKomunikat silnika.\n\n' .. reportFile .. '\n' } }
         local summary = viewText(result.summary)
         contains(summary, hint)
         contains(summary, code .. '  ' .. result.jobs[1].id)
@@ -1549,7 +1617,7 @@ test('anulowanie podglądów u źródła pomija wszystkie kopie i zamyka postęp
     assert(result.logs[#result.logs].code == 'LR_EXPORT_CANCELED')
 end)
 
-test('błąd uruchomienia postępu SDK kończy oba eksporty czytelnym komunikatem i bez kopii', function()
+test('błąd uruchomienia postępu SDK kończy eksport bez renderowania', function()
     for _, scope in ipairs { 'source', 'selected' } do
         local result = simulate { scope = scope, exportRenditions = { exportRow('A.CR3') }, exportProgressError = true }
         rejected(result, 'LR_EXPORT_PROGRESS_UNAVAILABLE')
@@ -1618,7 +1686,7 @@ test('preselekcja przy źródle oznacza 707 pozycji z katalogu i wysyła wszystk
         }
         if not sample.skipDialog then
             local settings = result.settings
-            assert(settings.pgAtSource and settings.previewScope == 'source')
+            assert(settings.previewScope == 'source' and settings.LR_export_destinationType == 'sourceFolder')
             contains(settings.pgContext, 'Selected in Lightroom: 1')
             contains(settings.pgContext, 'Outside catalog: 291')
             expect(sample.name .. ' / tryb AI', settings.pgAI, sample.ai == 'keep' and 'keep' or 'auto')
@@ -1726,11 +1794,7 @@ test('natywny panel nad lokalizacją liczy osobno dysk, flagi, oceny i plan', fu
         assert(result.provider.exportPresetFields[1].key == 'previewQuality')
         contains(s.pgDetails, '1000')
         contains(s.pgDetails, '707 / 990')
-        assert(s.pgPhotos == '990' and s.pgWebP == '24' and s.pgRated == '40' and s.pgRejected == '44')
-        s.previewScope = 'folder_copy'
-        result.observers.previewScope()
-        assert(s.pgWebP == '990')
-        contains(s.pgMessage, '24')
+        assert(s.pgPhotos == '990' and s.pgWebP == '990' and s.pgRated == '40' and s.pgRejected == '44')
         assert(s.pgAI == 'auto' and s.pgPicked == '—')
         s.pgAI = 'flags'
         result.observers.pgAI()
@@ -1738,10 +1802,7 @@ test('natywny panel nad lokalizacją liczy osobno dysk, flagi, oceny i plan', fu
         s.pgAI = 'import'
         result.observers.pgAI()
         assert(s.pgPicked == '707')
-        contains(s.pgPath, destination .. '\\.previews-local')
-        s.LR_export_useSubfolder, s.LR_export_destinationPathSuffix = true, 'Test'
-        result.observers.LR_export_destinationPathSuffix()
-        contains(s.pgPath, destination .. '\\Test\\.previews-local')
+        contains(s.pgPath, source .. '\\.previews-local')
         s.previewQuality = 73
         result.observers.previewQuality()
         assert(s.pgPercent == '73%')
@@ -1756,33 +1817,6 @@ test('natywny panel nad lokalizacją liczy osobno dysk, flagi, oceny i plan', fu
     end
 end)
 
-test('cały folder oznacza także odrzucone i zdjęcia bez importu. Ponowienie nie kopiuje RAW', function()
-    local row = exportRow('A.CR3', 5)
-    row.photo[4] = 1
-    local args = {
-        exportRenditions = { row }, scope = 'folder', ai = 'flags',
-        files = { row.photo[1], source .. '\\B.CR3', source .. '\\C.CR3', source .. '\\A.xmp' },
-        catalogPhotos = { row.photo, {source .. '\\B.CR3', 0, false, -1} },
-        failFirstExport = true, retryPreviews = true,
-    }
-    local result = simulate(args)
-    assert(result.settings.previewScope == 'folder_copy')
-    assert(result.renderCalls == 1 and #result.jobs == 2 and result.jobs[1].mode == 'folder_export')
-    local body = result.jobs[1].body
-    assert(result.jobs[2].body == body)
-    contains(body, '"name":"B.CR3","rating":0,"selected":false,"flag":-1,"ai":false')
-    contains(body, '"name":"C.CR3","rating":null,"selected":false,"flag":null,"ai":null')
-    contains(body, '"name":"A.CR3","rating":5,"selected":true,"flag":1,"ai":true')
-    contains(viewText(result.summary), 'WebP: 3.')
-    args.stopOnReject = true
-    local stopped = simulate(args)
-    rejected(stopped, 'LR_EXPORT_FOLDER_REJECTED')
-    assert(stopped.renderCalls == 0)
-    args.stopOnReject = false
-    args.exportRenditions[2] = exportRow('D.CR3', 2, 'D:\\Drugi')
-    rejected(simulate(args), 'LR_SELECTION_MIXED_FOLDERS')
-end)
-
 local function assertSourceDestination(s)
     assert(s.LR_export_destinationType == 'sourceFolder', 'Eksport u źródła ma wskazywać folder oryginałów')
     assert(s.LR_export_useSubfolder == false, 'Eksport u źródła ma wyłączać podfolder Adobe')
@@ -1790,7 +1824,7 @@ local function assertSourceDestination(s)
         'Eksport u źródła ma usuwać nieużywaną ścieżkę Adobe')
 end
 
-test('dołączony preset Oryginały RAW + WebP wybiera źródło bez podfolderu i kopii', function()
+test('dołączony preset Podglądy WebP wybiera źródło bez podfolderu i kopii', function()
     local value = exportPreset.value
     assert(value.previewScope == 'source', 'Dołączony preset ma wybierać podglądy u źródła')
     assert(value.export_destinationType == 'sourceFolder' and value.export_useSubfolder == false)
@@ -1805,9 +1839,38 @@ test('dołączony preset Oryginały RAW + WebP wybiera źródło bez podfolderu 
     assert(#result.jobs == 1 and result.jobs[1].mode == 'source_folder')
 end)
 
+test('zapisane tryby kopii pomijają render Adobe także przy eksporcie bez okna', function()
+    local row = exportRow('A.CR3', 5)
+    local other = { source .. '\\B.CR3', 3, false, 0 }
+    for _, scope in ipairs { 'selected', 'folder_copy', 'folder' } do
+        local result = simulate {
+            exportRenditions = { row }, photos = { row.photo }, skipDialog = true, scope = scope,
+            destinationType = 'specificFolder', destinationPrefix = destination,
+            useSubfolder = true, destinationSuffix = 'Stare kopie', stopOnReject = true, quality = 74,
+            previewDirectory = '.previews-local-proof',
+            files = { row.photo[1], other[1] }, catalogPhotos = { row.photo, other },
+        }
+        assertSourceDestination(result.settings)
+        assert(result.settings.previewScope == 'source')
+        assert(result.skipped == 1 and result.renderCalls == 0 and result.waited == 0)
+        local job = decodeTestJob(result.jobs[1].body)
+        assert(job.mode == 'source_folder' and job.folder == source and job.destination == nil)
+        assert(job.preview_directory == '.previews-local-proof' and job.quality == 74)
+        assert(job.full_snapshot and #job.photos == 2 and job.photos[2].rating == 3 and not job.photos[2].selected)
+    end
+end)
+
+test('menu Biblioteka zapisuje obok oryginałów bez wyboru lokalizacji', function()
+    local result = simulate()
+    assert(not find(result.config.contents, function(view) return view.kind == 'push_button' end),
+        'Biblioteka nie pokazuje wyboru lokalizacji zapisu')
+    local job = decodeTestJob(result.jobs[1].body)
+    assert(job.folder == source and job.destination == nil)
+    assert(not result.jobs[1].cmd:find('100%', 1, true))
+end)
+
 test('domyślny eksport zapisuje WebP dla całego folderu RAW u źródła, również bez okna Eksport', function()
     local row = exportRow('A.CR3', 5)
-    row.path = nil
     for _, skipDialog in ipairs { false, true } do
         local result = simulate {
             exportRenditions = { row }, useDefaultScope = true, skipDialog = skipDialog,
@@ -1821,7 +1884,7 @@ test('domyślny eksport zapisuje WebP dla całego folderu RAW u źródła, równ
         end))
         assertSourceDestination(result.settings)
         if not skipDialog then
-            assert(result.settings.previewScope == 'source' and result.settings.pgAtSource)
+            assert(result.settings.previewScope == 'source')
             assert(result.settings.pgPath == output and result.settings.pgWebP == '3')
         end
         assert(result.skipped == 1 and result.waited == 0 and result.renderCalls == 0)
@@ -1858,6 +1921,28 @@ test('po ponownym eksporcie u źródła bieżące oceny trafiają do zlecenia be
     end
 end)
 
+test('ponowny eksport wysyła zmienioną flagę bez zmiany oceny, AI i zaznaczenia', function()
+    local row = exportRow('A.CR3', 3)
+    row.photo[4] = 0
+    local other = { source .. '\\B.CR3', 3, false, 0 }
+    local args = {
+        exportRenditions = { row }, useDefaultScope = true, ai = 'import',
+        files = { row.photo[1], other[1] }, catalogPhotos = { row.photo, other },
+    }
+    for _, flag in ipairs { 0, 1, -1, 0, 'null' } do
+        other[4] = type(flag) == 'number' and flag or nil
+        local result = simulate(args)
+        assert(#result.jobs == 1 and result.jobs[1].mode == 'source_folder')
+        assert(result.skipped == 1 and result.renderCalls == 0 and result.waited == 0)
+        local body = result.jobs[1].body
+        local job = decodeTestJob(body)
+        assert(job.folder == source and job.ai_source == 'catalog_import' and job.destination == nil)
+        assert(job.full_snapshot and #job.photos == 2)
+        contains(body, '"name":"A.CR3","rating":3,"selected":true,"flag":0,"ai":true')
+        contains(body, '"name":"B.CR3","rating":3,"selected":false,"flag":' .. tostring(flag) .. ',"ai":true')
+    end
+end)
+
 test('stary tryb całego folderu wraca do źródła przy Temp, wyborze później i folderze oryginałów', function()
     local row = exportRow('A.CR3', 3)
     for _, skipDialog in ipairs { false, true } do
@@ -1876,28 +1961,8 @@ test('stary tryb całego folderu wraca do źródła przy Temp, wyborze później
     end
 end)
 
-test('stary preset kopii do podfolderu źródła zachowuje lokalizację', function()
-    local row = exportRow('A.CR3', 3)
-    row.photo[4] = 0
-    local copy = source .. '\\Kopie'
-    row.path = copy .. '\\A.CR3'
-    local result = simulate {
-        exportRenditions = { row }, scope = 'folder', destinationType = 'sourceFolder',
-        useSubfolder = true, destinationSuffix = 'Kopie',
-        files = { row.photo[1] }, catalogPhotos = { row.photo },
-        existingOutputDirectories = { copy },
-        responses = { folder_export = 'OK\nLR_JOB_DONE\nWebP: 1.\n' .. copy .. '\\.previews-local\n\n' },
-    }
-    assert(result.settings.previewScope == 'folder_copy' and result.settings.LR_export_useSubfolder)
-    assert(result.settings.LR_export_destinationPathSuffix == 'Kopie')
-    assert(result.renderCalls == 1 and #result.jobs == 1 and result.jobs[1].mode == 'folder_export',
-        viewText(result.summary))
-    assert(decodeTestJob(result.jobs[1].body).destination == copy)
-end)
-
 test('tryb podglądów u źródła omija renderowanie i wysyła oryginały oraz aktualne metadane do workera', function()
     local row = exportRow('A.CR3', 5)
-    row.path = nil
     row.photo[4] = 1
     local args = {
         exportRenditions = { row }, scope = 'source', ai = 'import', destinationType = 'chooseLater',
@@ -1945,6 +2010,88 @@ test('sesja źródłowa zapamiętuje listę Adobe przed pominięciem renderowani
     assert(decodeTestJob(result.jobs[1].body).folder == source)
 end)
 
+test('potwierdzone okno wykrywa zamianę oryginału na dysku bez zmiany liczby zdjęć', function()
+    local row = exportRow('A.CR3', 5)
+    for _, lang in ipairs { 'pl', 'en' } do
+        local result = simulate { exportRenditions = { row }, exportDialogResult = 'ok', lang = lang,
+            files = { row.photo[1], source .. '\\B.CR3' }, filesAfterApproval = { row.photo[1], source .. '\\C.CR3' } }
+        rejected(result, 'LR_EXPORT_SOURCE_CHANGED')
+        contains(viewText(result.summary), lang == 'pl' and 'Odśwież' or 'Refresh')
+        assert(#result.confirms == 0 and result.renderCalls == 0)
+    end
+end)
+
+test('potwierdzone okno wykrywa zamianę zdjęcia spoza zaznaczenia w katalogu', function()
+    local row, b, c = exportRow('A.CR3', 5), exportRow('B.CR3', 0).photo, exportRow('C.CR3', 0).photo
+    local result = simulate { exportRenditions = { row }, exportDialogResult = 'ok',
+        files = { row.photo[1], b[1], c[1] }, catalogPhotos = { row.photo, b }, catalogAfterApproval = { row.photo, c } }
+    rejected(result, 'LR_EXPORT_SOURCE_CHANGED')
+end)
+
+test('potwierdzony eksport wykrywa usunięcie zaznaczonego zdjęcia z katalogu mimo listy Adobe', function()
+    local row, other = exportRow('A.CR3', 5), exportRow('B.CR3', 0).photo
+    local result = simulate { exportRenditions = { row }, exportDialogResult = 'ok',
+        files = { row.photo[1], other[1] }, catalogPhotos = { row.photo, other }, catalogAfterApproval = { other } }
+    rejected(result, 'LR_EXPORT_SOURCE_CHANGED')
+end)
+
+test('potwierdzone okno wykrywa zmianę końcowego podfolderu', function()
+    local row = exportRow('A.CR3', 5)
+    local result = simulate { exportRenditions = { row }, exportDialogResult = 'ok', copyExportSettings = true,
+        previewDirectory = '.previews-local-proba', directoryAfterApproval = '.previews-local-druga' }
+    rejected(result, 'LR_EXPORT_SOURCE_CHANGED')
+end)
+
+test('potwierdzony cel pozostaje sprawdzony przy zmianie ustawień tuż przed uruchomieniem', function()
+    local result = simulate { exportRenditions = { exportRow('A.CR3', 5) }, exportDialogResult = 'ok',
+        onFirstCaption = function(settings) settings.previewDirectory = '.previews-local-inna' end }
+    rejected(result, 'LR_EXPORT_SOURCE_CHANGED')
+end)
+
+test('potwierdzony folder ogranicza nową listę Adobe przed eksportem', function()
+    local first, second = exportRow('A.CR3', 5), exportRow('B.CR3', 2, 'D:\\Drugi')
+    for _, sample in ipairs {
+        { rows = { second }, code = 'LR_EXPORT_SOURCE_CHANGED' },
+        { rows = { first, second }, code = 'LR_SELECTION_MIXED_FOLDERS' },
+    } do
+        local result = simulate { exportRenditions = sample.rows, exportDialogResult = 'ok', photos = { first.photo },
+            files = { first.photo[1] }, catalogPhotos = { first.photo } }
+        rejected(result, sample.code)
+    end
+end)
+
+test('potwierdzone okno porównuje katalog sesji i aktywny katalog Lightrooma', function()
+    local row = exportRow('A.CR3', 5)
+    for _, variant in ipairs { { otherExportCatalog = true }, { switchActiveCatalog = true },
+        { switchCatalogOnProgress = true } } do
+        variant.exportRenditions, variant.exportDialogResult = { row }, 'ok'
+        rejected(simulate(variant), 'LR_EXPORT_SOURCE_UNVERIFIED')
+    end
+end)
+
+test('niepusta sesja nie omija niedokończonego, niepełnego ani wygasłego potwierdzenia', function()
+    for _, variant in ipairs { { leaveInventoryPending = true }, { noFolderApi = true }, { ticketAge = 180 } } do
+        variant.exportRenditions, variant.exportDialogResult = { exportRow('A.CR3', 5) }, 'ok'
+        rejected(simulate(variant), 'LR_EXPORT_SOURCE_UNVERIFIED')
+    end
+end)
+
+test('potwierdzony częściowy import wysyła wszystkie oryginały oraz najnowsze oceny i flagi', function()
+    local row = exportRow('A.CR3', 5)
+    local other = source .. '\\B.CR3'
+    local result = simulate { exportRenditions = { row }, exportDialogResult = 'ok',
+        files = { row.photo[1], other }, filesAfterApproval = { other, row.photo[1] },
+        catalogPhotos = { row.photo }, copyExportSettings = true,
+        onApproval = function() row.photo[2], row.photo[4] = 2, -1 end }
+    assert(#result.jobs == 1 and result.renderCalls == 0)
+    local job = decodeTestJob(result.jobs[1].body)
+    assert(job.folder == source and job.ai_source == 'partial_import')
+    assert(job.photos[1].name == 'A.CR3' and job.photos[1].rating == 2 and job.photos[1].flag == -1
+        and job.photos[1].ai == true)
+    assert(job.photos[2].name == 'B.CR3' and job.photos[2].rating == nil and job.photos[2].ai == false)
+    assert(result.listed == 2 and result.folderCalls == 2, 'Zbędny dodatkowy skan dysku lub katalogu')
+end)
+
 test('wygasłe potwierdzenie i przeniesienie zaznaczonego oryginału nie uruchamiają zapisu', function()
     for _, problem in ipairs { 'moved', 'expired' } do
         local photo = { source .. '\\A.CR3', 5, false, 0 }
@@ -1956,13 +2103,12 @@ test('wygasłe potwierdzenie i przeniesienie zaznaczonego oryginału nie urucham
     end
 end)
 
-test('pusta sesja kopiowania nie przechodzi na zaznaczenie z katalogu', function()
+test('pusta sesja starego presetu kopii odzyskuje zatwierdzony folder z katalogu', function()
     local photo = exportRow('A.CR3', 5).photo
     for _, scope in ipairs { 'selected', 'folder_copy' } do
         local result = simulate { exportRenditions = {}, scope = scope, photos = { photo },
             files = { photo[1] }, catalogPhotos = { photo }, exportDialogResult = 'ok' }
-        rejected(result, 'LR_EXPORT_NO_OUTPUT')
-        assert(result.waited == 0)
+        assert(#result.jobs == 1 and result.jobs[1].mode == 'source_folder' and result.waited == 0)
     end
 end)
 
@@ -2002,6 +2148,16 @@ test('pusta sesja u źródła po zamknięciu okna eksportuje folder aktywnego zd
     end
 end)
 
+test('pusta sesja odzyskuje zatwierdzony folder bez ukrytych właściwości Adobe', function()
+    local photo = { source .. '\\A.CR3', 5, false, 0 }
+    local result = simulate {
+        exportRenditions = {}, photos = { photo }, files = { photo[1] }, catalogPhotos = { photo },
+        exportDialogResult = 'ok', omitHiddenAdobeSettings = true,
+    }
+    assert(#result.jobs == 1 and decodeTestJob(result.jobs[1].body).folder == source)
+    assert(result.renderCalls == 0 and result.waited == 0)
+end)
+
 test('pusta sesja Adobe, 1 zaznaczone, 322 w katalogu, 486 RAW, 59 flag i 3 oceny', function()
     local files, catalog = {}, {}
     for i = 1, 486 do
@@ -2011,8 +2167,10 @@ test('pusta sesja Adobe, 1 zaznaczone, 322 w katalogu, 486 RAW, 59 flag i 3 ocen
         end
     end
     local result = simulate { exportRenditions = {}, scope = 'source', photos = { catalog[90] },
-        files = files, catalogPhotos = catalog, exportDialogResult = 'ok', copyExportSettings = true }
-    assert(#result.jobs == 1 and result.renderCalls == 0 and result.waited == 0)
+        files = files, catalogPhotos = catalog, exportDialogResult = 'ok', copyExportSettings = true,
+        open = { 'Otwórz folder' } }
+    assert(result.renderCalls == 0 and result.waited == 0)
+    assertOpenedFolder(result, output, 'pl')
     local job = decodeTestJob(result.jobs[1].body)
     assert(job.folder == source and job.destination == nil and #job.photos == 486)
     local selected, ai, picked, rated = 0, 0, 0, 0
@@ -2026,7 +2184,10 @@ test('pusta sesja Adobe, 1 zaznaczone, 322 w katalogu, 486 RAW, 59 flag i 3 ocen
         if type(item.rating) == 'number' and item.rating > 0 then rated = rated + 1 end
     end
     assert(selected == 1 and ai == 322 and picked == 59 and rated == 3)
-    local counts = result.logs[#result.logs].counts
+    local counts
+    for _, event in ipairs(result.logs) do
+        if event.stage == 'export' and event.code == 'LR_JOB_DONE' then counts = event.counts end
+    end
     assert(counts.sourceUnc == 1 and counts.targetUnc == 1 and counts.defaultPreviewFolder == 1)
 end)
 
@@ -2090,6 +2251,13 @@ end)
 test('tryb źródłowy odrzuca błędne dane bez uruchamiania renderowania lub workera', function()
     local row = exportRow('A.CR3', 4)
     local args = { exportRenditions = { row }, scope = 'source', files = { row.photo[1] } }
+    for _, quality in ipairs { 0, 101, 2.5, 'x' } do
+        args.quality = quality
+        local result = simulate(args)
+        rejected(result, 'LR_EXPORT_QUALITY_INVALID')
+        assert(result.renderCalls == 0 and result.skipped == 1)
+    end
+    args.quality = nil
     for _, name in ipairs { '..', '.previews-local-', '.previews-local--x', '.previews-local-A',
         '.previews-local-x/y', '.previews-local-' .. string.rep('a', 33) } do
         args.previewDirectory = name
@@ -2117,73 +2285,37 @@ test('tryb źródłowy po błędzie kieruje do nowego eksportu i sprawdza folder
         exportRenditions = { row }, scope = 'source', photos = { row.photo },
         files = { row.photo[1] }, catalogPhotos = { row.photo },
         previewDirectory = '.previews-local-0_' .. string.rep('a', 30),
-        failFirstExport = true, retryPreviews = true,
+        failFirstExport = true,
     }
     local retried = simulate(args)
     assert(retried.skipped == 1 and retried.renderCalls == 0 and #retried.jobs == 1)
     assert(retried.summary.otherVerb == nil)
     contains(viewText(retried.summary), 'Otwórz ponownie Eksport')
-    args.failFirstExport, args.retryPreviews, args.wrongResult = false, false, true
+    args.failFirstExport, args.wrongResult = false, true
     local invalid = simulate(args)
     contains(viewText(invalid.summary), 'LR_WORKER_RESULT_INVALID')
     assert(not invalid.opened[1])
 
     args.dialogOnly, args.finishTasks, args.wrongResult = true, true, false
     local dialog = simulate(args)
-    local scope = find(dialog.sections[1], function(v) return v.kind == 'popup_menu' and v.value == 'previewScope' end)
-    assert(find(scope.items, function(v) return v.value == 'source' end))
-    local name = find(dialog.sections[1], function(v) return v.kind == 'edit_field' and v.value == 'previewDirectory' end)
-    local protect = find(dialog.sections[1], function(v) return v.kind == 'checkbox' and v.value == 'stopOnReject' end)
-    assert(name and dialog.settings[name.enabled])
-    assert(protect and not dialog.settings[protect.enabled])
+    assert(not find(dialog.sections[1], function(v) return v.value == 'previewScope' or v.value == 'stopOnReject' end))
+    assert(not dialog.provider.showSections and not dialog.provider.canExportToTemporaryLocation)
+    for _, key in ipairs { 'exportLocation', 'fileSettings' } do
+        local hidden
+        for _, name in ipairs(dialog.provider.hideSections) do
+            if name == key then hidden = true end
+        end
+        assert(hidden, key)
+    end
+    local directory = find(dialog.sections[1], function(v) return v.kind == 'edit_field' and v.value == 'previewDirectory' end)
+    assert(directory and directory.enabled ~= false)
     contains(dialog.settings.pgPath, source .. '\\' .. args.previewDirectory)
     dialog.settings.previewDirectory = '..'
     dialog.observers.previewDirectory()
     contains(dialog.settings.LR_cantExportBecause, '.previews-local')
     dialog.settings.previewScope = 'selected'
     dialog.observers.previewScope()
-    assert(not dialog.settings[name.enabled])
-    assert(dialog.settings[protect.enabled] and dialog.settings.LR_cantExportBecause == nil)
-    contains(dialog.settings.pgPath, destination .. '\\.previews-local')
-end)
-
-test('ponowne otwarcie eksportu zachowuje ustawienia źródła, a przełączenie na kopie dopuszcza wybór celu', function()
-    local dialog = simulate { exportRenditions = {}, dialogOnly = true, lang = 'en', stopOnReject = true,
-        scope = 'source', previewDirectory = '.previews-local-proof', destinationType = 'chooseLater',
-        quality = 74 }
-    local s, provider = dialog.settings, dialog.provider
-    local scope = find(dialog.sections[1], function(v) return v.kind == 'popup_menu' and v.value == 'previewScope' end)
-    assert(scope.items[1].title == 'At source, no copies')
-    assert(scope.items[2].title == 'Entire folder + copies' and scope.items[2].value == 'folder_copy')
-    assert(scope.items[3].title == 'Selected + copies')
-    local ai = find(dialog.sections[1], function(v) return v.kind == 'popup_menu' and v.value == 'pgAI' end)
-    assert(find(ai.items, function(item) return item.value == 'auto' end))
-    assert(find(ai.items, function(item) return item.value == 'keep' end))
-    contains(s.pgHint, 'Rating changes update the JSON only.')
-    local polish = simulate { exportRenditions = {}, dialogOnly = true, useDefaultScope = true, lang = 'pl' }
-    contains(polish.settings.pgHint, 'Zmiana ocen odświeża tylko JSON.')
-    assertSourceDestination(s)
-    provider.endDialog(s, 'ok')
-    assertSourceDestination(s)
-    provider.startDialog(s)
-    assert(s.previewScope == 'source' and s.previewDirectory == '.previews-local-proof' and s.previewQuality == 74)
-    assert(s.stopOnReject and s.pgAI == 'auto')
-    assertSourceDestination(s)
-    s.previewScope = 'folder_copy'
-    dialog.observers.previewScope()
-    provider.updateExportSettings(s)
-    assert(s.LR_export_destinationType == 'chooseLater')
-    assert(s.pgCopies and s.stopOnReject)
-    provider.endDialog(s, 'cancel')
-    assert(not next(dialog.observers))
-
-    local loaded = simulate { exportRenditions = {}, dialogOnly = true, scope = 'source',
-        previewDirectory = '.previews-local-proof', destinationPrefix = temp }
-    loaded.settings.previewScope = 'folder_copy'
-    loaded.observers.previewScope()
-    assert(loaded.settings.LR_export_destinationType == 'chooseLater')
-    assert(loaded.settings.LR_export_destinationPathPrefix ~= temp)
-    loaded.provider.endDialog(loaded.settings, 'cancel')
+    assert(dialog.settings.previewScope == 'source' and dialog.settings.LR_cantExportBecause)
 end)
 
 local function applyDialogSetting(dialog, key, value)
@@ -2191,27 +2323,11 @@ local function applyDialogSetting(dialog, key, value)
     dialog.observers[key]()
 end
 
-test('planowanie u źródła wybiera rename, a oba tryby kopii zachowują skip', function()
-    local dialog = simulate { exportRenditions = {}, dialogOnly = true, scope = 'source' }
-    local settings, provider = dialog.settings, dialog.provider
-    assert(settings.LR_collisionHandling == 'rename', 'startDialog ustawia obsługę kolizji dla źródła')
-    settings.LR_collisionHandling = 'overwrite'
-    provider.updateExportSettings(settings)
-    assert(settings.LR_collisionHandling == 'rename', 'updateExportSettings ustawia obsługę kolizji dla źródła')
-    for _, scope in ipairs { 'selected', 'folder_copy' } do
-        applyDialogSetting(dialog, 'previewScope', scope)
-        assert(settings.LR_collisionHandling == 'skip', 'Zmiana trybu na kopie przywraca skip')
-        settings.LR_collisionHandling = 'overwrite'
-        provider.updateExportSettings(settings)
-        assert(settings.LR_collisionHandling == 'skip', 'Planowanie kopii zachowuje skip')
-        applyDialogSetting(dialog, 'previewScope', 'source')
-        assert(settings.LR_collisionHandling == 'rename', 'Powrót do źródła przywraca rename')
-    end
-end)
-
 test('późne ustawienia lokalizacji z poprzedniego eksportu nie przywracają pytania ani Temp', function()
     local dialog = simulate { exportRenditions = {}, dialogOnly = true, useDefaultScope = true }
     for _, setting in ipairs {
+        { 'previewScope', 'folder_copy' },
+        { 'LR_collisionHandling', 'overwrite' },
         { 'LR_export_destinationType', 'chooseLater' },
         { 'LR_export_destinationPathPrefix', temp },
         { 'LR_export_useSubfolder', true },
@@ -2220,64 +2336,39 @@ test('późne ustawienia lokalizacji z poprzedniego eksportu nie przywracają py
     } do
         applyDialogSetting(dialog, setting[1], setting[2])
         assertSourceDestination(dialog.settings)
+        assert(dialog.settings.previewScope == 'source' and dialog.settings.LR_collisionHandling == 'rename')
     end
     dialog.provider.endDialog(dialog.settings, 'ok')
     assertSourceDestination(dialog.settings)
 end)
 
-test('późno wczytany stary preset bez osobnego celu wraca do źródła niezależnie od kolejności ustawień', function()
-    for _, mode in ipairs { 'chooseLater', 'sourceFolder' } do
-        for _, scopeFirst in ipairs { false, true } do
-            local dialog = simulate { exportRenditions = {}, dialogOnly = true, useDefaultScope = true }
-            if scopeFirst then applyDialogSetting(dialog, 'previewScope', 'folder') end
-            applyDialogSetting(dialog, 'LR_export_destinationType', mode)
-            if not scopeFirst then applyDialogSetting(dialog, 'previewScope', 'folder') end
-            for _, action in ipairs(dialog.tasks) do action() end
-            assert(dialog.settings.previewScope == 'source', 'Późno wczytany stary preset ma wrócić do źródła')
-            assertSourceDestination(dialog.settings)
-        end
-    end
-end)
-
-test('stary prywatny preset całego folderu z konkretnym celem pozostaje trybem kopii', function()
-    for _, scopeFirst in ipairs { false, true } do
-        local dialog = simulate { exportRenditions = {}, dialogOnly = true, scope = 'source' }
-        local custom = 'D:\\Docelowe kopie'
-        if scopeFirst then applyDialogSetting(dialog, 'previewScope', 'folder') end
-        applyDialogSetting(dialog, 'LR_export_destinationType', 'specificFolder')
-        applyDialogSetting(dialog, 'LR_export_destinationPathPrefix', custom)
-        if not scopeFirst then applyDialogSetting(dialog, 'previewScope', 'folder') end
-        for _, action in ipairs(dialog.tasks) do action() end
-        assert(dialog.settings.previewScope == 'folder_copy', 'Konkretna lokalizacja zachowuje tryb kopii')
-        assert(dialog.settings.LR_export_destinationType == 'specificFolder')
-        assert(dialog.settings.LR_export_destinationPathPrefix == custom)
-    end
-end)
-
-test('późne wczytanie własnego presetu kopii zachowuje jego cel po przełączeniu trybu', function()
-    local dialog = simulate {
-        exportRenditions = {}, dialogOnly = true, useDefaultScope = true, destinationType = 'chooseLater',
-    }
-    local s = dialog.settings
-    local custom = 'D:\\Moje eksporty'
-    applyDialogSetting(dialog, 'LR_export_destinationPathPrefix', custom)
-    applyDialogSetting(dialog, 'LR_export_destinationPathSuffix', 'Gotowe')
-    applyDialogSetting(dialog, 'LR_export_useSubfolder', true)
-    applyDialogSetting(dialog, 'LR_export_destinationType', 'specificFolder')
-    assertSourceDestination(s)
-    applyDialogSetting(dialog, 'previewScope', 'selected')
-    dialog.provider.updateExportSettings(s)
-    assert(s.LR_export_destinationType == 'specificFolder' and s.LR_export_destinationPathPrefix == custom)
-    assert(s.LR_export_useSubfolder and s.LR_export_destinationPathSuffix == 'Gotowe')
-
-    local manual = 'E:\\Inny cel'
-    applyDialogSetting(dialog, 'LR_export_destinationPathPrefix', manual)
-    applyDialogSetting(dialog, 'previewScope', 'source')
-    assertSourceDestination(s)
-    applyDialogSetting(dialog, 'previewScope', 'folder_copy')
-    dialog.provider.endDialog(s, 'ok')
-    assert(s.LR_export_destinationType == 'specificFolder' and s.LR_export_destinationPathPrefix == manual)
-    assert(s.LR_export_useSubfolder and s.LR_export_destinationPathSuffix == 'Gotowe')
+test('zmiany oryginałów wymagają świadomego zatwierdzenia tylko dla tego zestawu', function()
+    local row = exportRow('A.CR3', 4)
+    local token = string.rep('a', 64)
+    local challenge = 'REVIEW\nLR_SOURCE_REVIEW\nDodane (1) — B.CR3\n\n\n' .. token .. '\n'
+    local args = { exportRenditions = { row }, scope = 'source',
+        files = { row.photo[1], source .. '\\B.CR3' }, catalogPhotos = { row.photo },
+        responses = { source_folder = { challenge } } }
+    local declined = simulate(args)
+    assert(#declined.confirms == 1 and #declined.jobs == 1)
+    contains(declined.confirms[1].info, source)
+    contains(declined.confirms[1].info, '.previews-local')
+    contains(declined.confirms[1].info, 'B.CR3')
+    assert(declined.summary == nil)
+    args.confirm, args.lang = true, 'en'
+    local accepted = simulate(args)
+    assert(#accepted.jobs == 2 and #accepted.confirms == 1)
+    assert(decodeTestJob(accepted.jobs[1].body).source_guard == 'check')
+    assert(decodeTestJob(accepted.jobs[2].body).source_guard == token)
+    contains(viewText(accepted.summary), 'WebP: 2.')
+    args.responses.source_folder = { challenge, challenge }
+    local repeated = simulate(args)
+    assert(#repeated.jobs == 2 and #repeated.confirms == 1)
+    contains(viewText(repeated.summary), 'LR_SOURCE_REVIEW_STALE')
+    args.responses.source_folder = { challenge:gsub(token, 'bad') }
+    local invalid = simulate(args)
+    assert(#invalid.jobs == 1 and #invalid.confirms == 0)
+    contains(viewText(invalid.summary), 'LR_WORKER_RESULT_INVALID')
 end)
 
 test('obcy folder podglądów u źródła wskazuje alternatywną nazwę', function()
@@ -2289,146 +2380,10 @@ test('obcy folder podglądów u źródła wskazuje alternatywną nazwę', functi
     contains(viewText(result.summary), '.previews-local-nowe')
 end)
 
-test('eksport przekazuje wybraną jakość i odrzuca złą jakość lub błędny folder wyniku', function()
-    local rows = { exportRow('A.CR3', 4) }
-    local result = simulate { exportRenditions = rows, quality = 73 }
-    contains(result.jobs[1].body, '"quality":73,')
-    contains(viewText(result.summary), 'Oryginały: 1 z 1')
-    for _, quality in ipairs { 0, 101, 2.5, 'x' } do
-        local bad = simulate { exportRenditions = rows, quality = quality }
-        rejected(bad, 'LR_EXPORT_QUALITY_INVALID')
-        assert(bad.renderCalls == 0)
-    end
-    local denied = exportRow('R.CR3', 5)
-    denied.photo[4] = -1
-    local protected = simulate { exportRenditions = { denied }, stopOnReject = true }
-    rejected(protected, 'LR_EXPORT_REJECTED_SELECTED')
-    assert(protected.renderCalls == 0)
-    rejected(simulate { exportRenditions = rows, stopOnReject = true }, 'LR_EXPORT_FLAGS_UNKNOWN')
-    denied.photo[4] = 0
-    local accepted = simulate { exportRenditions = { denied }, stopOnReject = true }
-    assert(#accepted.jobs == 1 and #accepted.logs >= 3)
-    assert(accepted.logs[#accepted.logs].code == 'LR_JOB_DONE')
-    assert(accepted.logs[#accepted.logs].id == accepted.jobs[1].id)
-    local wrong = simulate { exportRenditions = rows, wrongResult = true }
-    contains(viewText(wrong.summary), 'LR_WORKER_RESULT_INVALID')
-end)
-
-test('wtyczka wymusza trwały eksport oryginałów bez przemianowania i nadpisania plików', function()
-    local result = simulate { exportRenditions = { exportRow('żuraw.CR3', 5) } }
-    local provider, settings = result.provider, result.settings
-    assert(provider.showSections[1] == 'exportLocation' and provider.showSections[2] == 'fileSettings')
-    assert(#provider.showSections == 2 and not provider.canExportToTemporaryLocation and not provider.canExportVideo)
-    assert(#provider.allowFileFormats == 1 and provider.allowFileFormats[1] == 'ORIGINAL')
-    assert(settings.LR_format == 'ORIGINAL' and settings.LR_collisionHandling == 'skip')
-    assert(settings.LR_renamingTokensOn == false and settings.LR_includeVideoFiles == false)
-    assert(settings.LR_removeLocationMetadata == false and settings.LR_embeddedMetadataOption == 'all')
-    assert(settings.LR_useWatermark == false and settings.LR_reimportExportedPhoto == false)
-    assert(settings.LR_export_destinationPathPrefix == destination, 'SDK zachowuje wybrany folder')
-    assert(settings.LR_export_destinationType == 'specificFolder')
-    assert(#result.jobs == 1 and result.jobs[1].mode == 'export')
-end)
-
-test('worker eksportu otrzymuje dokładnie 707 ukończonych zdjęć spośród 990 plików źródłowych', function()
-    local rows, files = {}, {}
-    for index = 1, 990 do
-        local name = ('Kadr-%04d.CR3'):format(index)
-        files[index] = source .. '\\' .. name
-        if index <= 707 then
-            rows[index] = exportRow(name, index == 707 and 5 or nil, index == 1 and 'D:\\Drugi folder' or source)
-        end
-    end
-    local result = simulate { exportRenditions = rows, files = files, lang = 'en' }
-    assert(result.waited == 707 and result.metadataRows == 707 and result.batchCalls == 1)
-    assert(result.listed == 0 and result.targetCalls == 0 and result.folderCalls == 0)
-    assert(#result.jobs == 1 and #result.dialogs == 1 and result.exportCancelable == true)
-    local body = result.jobs[1].body
-    local _, submitted = body:gsub('"selected":true', '')
-    assert(submitted == 707 and not body:find('Kadr-0708', 1, true))
-    contains(body, '"version":1,"lang":"en","mode":"export"')
-    contains(body, '"folder":"E:\\\\Katalog podglądów & !100%","destination":null,"quality":80')
-    contains(body, '{"name":"Kadr-0001.CR3","rating":0,"selected":true}')
-    contains(body, '{"name":"Kadr-0707.CR3","rating":5,"selected":true}')
-    contains(viewText(result.summary), '707')
-    contains(viewText(result.summary), 'WebP: 707.')
-end)
-
-test('eksport z błędem i pominięciem pokazuje liczby i nie zapisuje okrojonego zestawu', function()
-    local success, skipped, failed = exportRow('A.CR3', 3), exportRow('B.CR3', 2), exportRow('C.CR3', 1)
-    skipped.skipped = true
-    failed.failed = true
-    local result = simulate { exportRenditions = { success, skipped, failed } }
-    assert(result.waited == 2)
-    rejected(result, 'LR_EXPORT_RENDER_PARTIAL')
-    local view = viewText(result.summary)
-    contains(view, 'Oryginały: 1 z 3')
-    contains(view, 'Pominięte: 1')
-    contains(view, 'Błędy eksportu: 1')
-    contains(view, 'Nie utworzono podglądów')
-end)
-
-test('wszystkie pliki pominięte nie uruchamiają wyszukiwania zastępczego', function()
-    local row = exportRow('A.CR3')
-    row.skipped = true
-    local result = simulate { exportRenditions = { row } }
-    rejected(result, 'LR_EXPORT_NO_OUTPUT')
-    assert(result.waited == 0 and result.listed == 0 and result.targetCalls == 0)
-end)
-
-test('anulowana lub urwana sesja nigdy nie zapisuje przypadkowej części zaznaczenia', function()
-    local rows = { exportRow('A.CR3'), exportRow('B.CR3') }
-    local canceled = simulate { exportRenditions = rows, cancelAt = 1 }
-    assert(canceled.waited == 1 and #canceled.jobs == 0 and #canceled.dialogs == 0)
-    assert(canceled.progress == 1 and canceled.progressDone == 1 and #canceled.portions == 0)
-    assert(canceled.logs[#canceled.logs].code == 'LR_EXPORT_CANCELED')
-    rejected(simulate { exportRenditions = rows, truncateAt = 1 }, 'LR_EXPORT_RENDER_INTERRUPTED')
-end)
-
-test('niezgodność folderu, duplikaty i próba zapisu do źródła blokują export przed renderowaniem', function()
-    local secondFolder = exportRow('B.CR3')
-    secondFolder.path = 'E:\\Inny folder\\B.CR3'
-    local sourceOutput = exportRow('B.CR3')
-    sourceOutput.path = sourceOutput.photo[1]
-    for _, sample in ipairs {
-        { { exportRow('A.CR3'), secondFolder }, 'LR_EXPORT_MULTIPLE_FOLDERS' },
-        { { exportRow('A.CR3'), exportRow('a.cr3', 4, 'E:\\Drugi') }, 'LR_EXPORT_DUPLICATE_OUTPUT' },
-        { { sourceOutput }, 'LR_EXPORT_SOURCE_DESTINATION' },
-        { { exportRow('Film.MP4') }, 'LR_EXPORT_UNSUPPORTED_FILE' },
-    } do
-        local result = simulate { exportRenditions = sample[1] }
-        rejected(result, sample[2])
-        assert(result.waited == 0, 'Wadliwy eksport wystartował pomimo błędu ustawień')
-    end
-end)
-
-test('kolizja, zmiana nazwy lub brak już wyrenderowanego pliku blokują podglądy', function()
-    local renamed = exportRow('B.CR3')
-    renamed.actualPath = destination .. '\\B-2.CR3'
-    local moved = exportRow('B.CR3')
-    moved.actualPath = 'E:\\Inny folder\\B.CR3'
-    local missing = exportRow('B.CR3')
-    missing.missing = true
-    for _, sample in ipairs {
-        { renamed, 'LR_EXPORT_OUTPUT_CHANGED' },
-        { moved, 'LR_EXPORT_OUTPUT_CHANGED' },
-        { missing, 'LR_EXPORT_OUTPUT_MISSING' },
-    } do
-        rejected(simulate { exportRenditions = { exportRow('A.CR3'), sample[1] } }, sample[2])
-    end
-end)
-
-test('obecny plik lub jego XMP blokuje rozpoczęcie eksportu', function()
-    for _, name in ipairs { 'A.CR3', 'A.xmp' } do
-        local result = simulate { exportRenditions = { exportRow('A.CR3') }, existingOutputs = { destination .. '\\' .. name } }
-        rejected(result, 'LR_EXPORT_OUTPUT_EXISTS')
-        assert(result.waited == 0)
-    end
-end)
-
 test('wyjątek SDK przed renderowaniem pokazuje błąd z identyfikatorem i zamyka postęp', function()
     local id = '01234567-abcd-4567-89ab-000000000707'
     local result = simulate { exportRenditions = { exportRow('A.CR3') }, batchError = true, id = id }
-    rejected(result, 'LR_EXPORT_UNEXPECTED')
+    rejected(result, 'LR_EXPORT_METADATA_UNAVAILABLE')
     local view = viewText(result.summary)
     contains(view, id)
     assert(not view:find('prywatny-katalog', 1, true))
@@ -2443,121 +2398,109 @@ test('folder zarządzany lub jego podfolder blokuje eksport przed renderowaniem'
         destination .. '\\.kadrproof-previews\\do-zapisu',
         destination .. '\\.hayfoto-previews',
     } do
-        local row = exportRow('A.CR3')
-        row.path = folder .. '\\A.CR3'
+        local row = exportRow('A.CR3', 0, folder)
         local result = simulate { exportRenditions = { row } }
         assert(result.renderCalls == 0, 'Rozpoczęto eksport wewnątrz gotowego zestawu')
         rejected(result, 'LR_OUTPUT_OVERLAP')
     end
 end)
 
-test('istniejący .previews-local blokuje eksport oryginałów do tego samego katalogu', function()
-    local result = simulate {
-        exportRenditions = { exportRow('A.CR3') },
-        existingOutputDirectories = { destination .. '\\.PREVIEWS-LOCAL' },
-    }
-    assert(result.renderCalls == 0, 'Rozpoczęto eksport do katalogu z istniejącym zestawem')
-    rejected(result, 'LR_EXPORT_PREVIEWS_EXISTS')
-end)
-
-test('obecny ACR lub XMP o wspólnej nazwie blokuje RAW i JPEG przed renderowaniem', function()
-    for _, extension in ipairs { 'CR3', 'JPG', 'JPEG' } do
-        for _, name in ipairs { 'a.ACR', 'a.XMP' } do
-            local result = simulate {
-                exportRenditions = { exportRow('A.' .. extension) },
-                existingOutputs = { destination .. '\\' .. name },
-            }
-            assert(result.renderCalls == 0, 'Rozpoczęto eksport pomimo istniejącego ' .. name)
-            rejected(result, 'LR_EXPORT_OUTPUT_EXISTS')
-        end
-    end
-end)
-
-test('ten sam rdzeń nazwy w różnych formatach blokuje eksport przed renderowaniem', function()
-    local result = simulate { exportRenditions = { exportRow('A.CR3'), exportRow('a.JPG') } }
-    assert(result.renderCalls == 0, 'Rozpoczęto eksport mimo wspólnej nazwy plików towarzyszących')
-    rejected(result, 'LR_EXPORT_DUPLICATE_OUTPUT')
-end)
-
-test('wyjątek SDK po zapisaniu oryginału wskazuje nowy katalog do ponowienia', function()
-    local result = simulate {
-        exportRenditions = { exportRow('A.CR3'), exportRow('B.CR3') },
-        renderIteratorError = 2,
-    }
-    rejected(result, 'LR_EXPORT_UNEXPECTED')
-    local view = viewText(result.summary)
-    contains(view, 'nowy')
-    assert(not view:find('prywatny-katalog', 1, true))
-    assert(result.waited == 1 and result.progressDone == 1)
-end)
-
 test('drugi równoległy eksport do tego samego folderu kończy się czytelnym błędem', function()
     local result = simulate { exportRenditions = { exportRow('A.CR3') }, reenterExport = true }
-    assert(result.waited == 1 and #result.jobs == 1)
+    assert(result.waited == 0 and result.renderCalls == 0 and #result.jobs == 1)
     contains(viewText(result.dialogs[1]), 'LR_EXPORT_DESTINATION_BUSY')
     assert(#result.dialogs == 2)
 end)
 
-test('dwa pliki RAW o wspólnej nazwie XMP nie trafiają do jednego eksportu', function()
-    local result = simulate { exportRenditions = { exportRow('A.CR3'), exportRow('A.NEF') } }
-    rejected(result, 'LR_EXPORT_DUPLICATE_OUTPUT')
-    assert(result.waited == 0)
+local function successWithCounts(counts, folder)
+    return 'OK\nLR_JOB_DONE\nOriginal worker message.\n' .. (folder or output) .. '\n\nCOUNTS_V1 ' .. counts .. '\n'
+end
+
+local function assertSummaryRows(result, expected)
+    local contents = result.summary.contents
+    for rowIndex, rowValues in ipairs(expected) do
+        local row = contents[rowIndex]
+        assert(row and row.kind == 'row' and #row == 5, 'Okno wyniku ma zaczynać się dwoma rzędami po pięć metryk')
+        local totalWidth = 0
+        for index = 1, #rowValues, 2 do
+            local metric = row[(index + 1) / 2]
+            assert(metric[1].title == rowValues[index], metric[1].title)
+            assert(metric[2].title == rowValues[index + 1], metric[2].title)
+            assert(metric[2].font == '<system/bold>')
+            totalWidth = totalWidth + metric[2].width
+        end
+        assert(totalWidth + row.spacing * (#row - 1) <= 560, 'Rząd metryk poszerza okno wyniku')
+    end
+end
+
+test('natywny wynik eksportu pokazuje dwa rzędy metryk PL i zachowuje przycisk folderu', function()
+    local result = simulate { exportRenditions = { exportRow('A.CR3') }, open = { 'Otwórz folder' },
+        responses = { source_folder = successWithCounts('486 486 0 80 486 322 3 59 0 164') } }
+    assertSummaryRows(result, {
+        { 'Podglądy', '486', 'Utworzone', '486', 'Aktualne', '0', 'Jakość', '80%', 'Sprawdzone', '486' },
+        { 'Preselekcja AI', '322', 'Z gwiazdkami', '3', 'Z flagą', '59', 'Odrzucone', '0', 'Bez oznaczeń', '164' },
+    })
+    assert(not viewText(result.summary):find('Original worker message.', 1, true))
+    assertOpenedFolder(result, output, 'pl')
 end)
 
-test('zdjęcie bez rendycji w sesji blokuje zapis niepełnego zestawu', function()
-    local result = simulate { exportRenditions = { exportRow('A.CR3') }, unrepresentedPhoto = exportRow('B.CR3').photo }
-    rejected(result, 'LR_EXPORT_RENDER_INTERRUPTED')
-    assert(result.waited == 0)
+test('wynik EN mieści duże liczby i odróżnia nieznaną kategorię od zera', function()
+    local result = simulate { lang = 'en', responses = {
+        generate = successWithCounts('1200000 200000 1000000 100 1200000 - 0 - 13 1199987'),
+    } }
+    assertSummaryRows(result, {
+        { 'Previews', '1200000', 'Created', '200000', 'Up to date', '1000000', 'Quality', '100%', 'Verified', '1200000' },
+        { 'AI shortlist', '—', 'Starred', '0', 'Flagged', '—', 'Rejected', '13', 'Unmarked', '1199987' },
+    })
+    assert(result.summary.title == 'WebP previews ready')
 end)
 
-test('nieprawidłowa ocena oraz folder tymczasowy blokują tryb pełnego eksportu', function()
-    rejected(simulate { exportRenditions = { exportRow('A.CR3', 6) } }, 'LR_EXPORT_METADATA_UNAVAILABLE')
-    rejected(simulate { exportRenditions = { exportRow('A.CR3') }, destinationType = 'tempFolder' },
-        'LR_EXPORT_INVALID_DESTINATION')
-end)
-
-test('tryby kopii blokują Temp jako cel ustawiony lub wybrany później przed renderowaniem', function()
-    for _, scope in ipairs { 'selected', 'folder_copy' } do
-        local row = exportRow('A.CR3')
-        local configured = simulate { exportRenditions = { row }, scope = scope, liveDestinationPrefix = temp }
-        rejected(configured, 'LR_EXPORT_INVALID_DESTINATION')
-        assert(configured.settings.previewScope == scope and configured.settings.LR_cantExportBecause)
-        assert(configured.renderCalls == 0 and configured.waited == 0)
-
-        row.path = temp .. '\\Podfolder\\A.CR3'
-        local chosen = simulate { exportRenditions = { row }, scope = scope, destinationType = 'chooseLater' }
-        rejected(chosen, 'LR_EXPORT_INVALID_DESTINATION')
-        assert(chosen.renderCalls == 0 and chosen.waited == 0)
+test('wynik odświeżenia i zastąpienia pokazuje właściwy nagłówek oraz brak danych', function()
+    for mode, title in pairs { ratings = 'Odświeżono dane z Lightrooma', replace = 'Zastąpiono zapisaną selekcję' } do
+        local result = simulate { mode = mode, confirm = true,
+            responses = { [mode] = successWithCounts('24 0 24 80 0 - - - - 24') } }
+        assert(result.summary.title == title)
+        assertSummaryRows(result, {
+            { 'Podglądy', '24', 'Utworzone', '0', 'Aktualne', '24', 'Jakość', '80%', 'Sprawdzone', '0' },
+            { 'Preselekcja AI', '—', 'Z gwiazdkami', '—', 'Z flagą', '—', 'Odrzucone', '—', 'Bez oznaczeń', '24' },
+        })
     end
 end)
 
-test('po zapisaniu RAW ponowienie dotyczy tylko WebP, ma nowe ID i czytelny opis', function()
-    local result = simulate {
-        exportRenditions = { exportRow('IMG_0001(kopia).cr3', 4) },
-        failFirstExport = true, retryPreviews = true,
-    }
-    assert(result.dialogs[1].otherVerb == 'Ponów tylko WebP')
-    assert(find(result.dialogs[1].contents, function(view)
-        return view.kind == 'static_text' and view.height_in_lines == -1 and view.title:find('Oryginały: 1 z 1', 1, true)
-    end), 'Opis po błędzie nadal jest ucięty')
-    assert(result.waited == 1 and result.renderCalls == 1 and #result.jobs == 2)
-    assert(result.jobs[1].id ~= result.jobs[2].id and result.jobs[1].body == result.jobs[2].body)
-    assert(#result.bezels == 0 and #result.dialogs == 2 and result.progressDone == 2)
+test('odświeżenie starszego zestawu zachowuje legalną jakość WebP równą zero', function()
+    local result = simulate { mode = 'ratings', responses = {
+        ratings = successWithCounts('1 0 1 0 1 - 0 0 0 1'),
+    } }
+    contains(viewText(result.summary), '0%')
 end)
 
-test('zamknięcie błędu nie powtarza operacji, niepełny eksport nie proponuje ponowienia', function()
-    local fail = simulate { exportRenditions = { exportRow('A.CR3') }, failFirstExport = true }
-    assert(#fail.jobs == 1 and #fail.bezels == 0 and fail.summary.otherVerb == 'Ponów tylko WebP')
-    local skipped = exportRow('B.CR3')
-    skipped.skipped = true
-    local partial = simulate { exportRenditions = { exportRow('A.CR3'), skipped }, retryPreviews = true }
-    assert(not partial.summary.otherVerb and #partial.jobs == 0)
+test('liczniki poza zakresem, błędna wersja i nadmiarowe linie są odrzucane', function()
+    for _, counts in ipairs {
+        '10 5 4 80 10 5 0 0 0 5',
+        '10 5 5 -1 10 5 0 0 0 5',
+        '10 5 5 101 10 5 0 0 0 5',
+        '10 5 5 80 11 5 0 0 0 5',
+        '10 5 5 80 10 11 0 0 0 5',
+        '10 5 5 80 10 5 0 0 0 11',
+        '10 5 5 80 10 5 -1 0 0 5',
+        '9007199254740992 9007199254740992 0 80 0 - - - - 0',
+        '10 5 5 80 10 5 0 0 0 5\nExtra',
+    } do
+        local result = simulate { responses = { generate = successWithCounts(counts) } }
+        contains(viewText(result.summary), 'LR_WORKER_RESULT_INVALID')
+    end
+    local invalidVersion = successWithCounts('10 5 5 80 10 5 0 0 0 5'):gsub('COUNTS_V1', 'COUNTS_V2')
+    local errorWithCounts = successWithCounts('10 5 5 80 10 5 0 0 0 5'):gsub('^OK\nLR_JOB_DONE', 'ERROR\nFAILURE')
+    for _, response in ipairs { invalidVersion, errorWithCounts } do
+        local result = simulate { responses = { generate = response }, exitCode = 1 }
+        contains(viewText(result.summary), 'LR_WORKER_RESULT_INVALID')
+    end
 end)
 
 test('błąd workera zachowuje jego identyfikator, opis i ścieżkę raportu', function()
     local result = simulate {
         exportRenditions = { exportRow('A.CR3', 2) },
-        responses = { export = 'ERROR\nLR_EXPORT_TEST\nSprawdź raport.\n\n' .. reportFile .. '\n' },
+        responses = { source_folder = 'ERROR\nLR_EXPORT_TEST\nSprawdź raport.\n\n' .. reportFile .. '\n' },
         exitCode = 4,
     }
     assert(#result.jobs == 1)
@@ -2570,27 +2513,60 @@ end)
 print(string.format('%d testów zaliczonych w %s', passed, _VERSION))
 
 if runInstalledWorker then
+    local function expectCount(result, row, column, label, value)
+        local metric = result.summary.contents[row][column]
+        assert(metric and metric[1] and metric[1].title == label and metric[2].title == value,
+            'Niepoprawny licznik ' .. label .. ' w oknie wyniku: ' .. viewText(result.summary))
+    end
     source = installedFolder
-    local pick = { source .. '\\KADR2.CR3', 0 }
-    local star = { source .. '\\Łąka.CR3', 5 }
+    local pick = { source .. '\\KADR2.CR3', 0, false, 1 }
+    local star = { source .. '\\Łąka.CR3', 5, false, -1 }
     local sample = simulate {
         native = true, pluginPath = installedPlugin,
         photos = { pick }, catalogPhotos = { pick, star },
         files = { pick[1], star[1], source .. '\\KADR3.CR3' },
     }
     assert(#sample.jobs == 1, 'Nie uruchomiono silnika')
-    contains(viewText(sample.summary), 'Podglądy: 3. Utworzono: 3.')
+    expectCount(sample, 1, 1, 'Podglądy', '3')
+    expectCount(sample, 1, 2, 'Utworzone', '3')
+    expectCount(sample, 2, 2, 'Z gwiazdkami', '1')
+    expectCount(sample, 2, 3, 'Z flagą', '1')
+    expectCount(sample, 2, 4, 'Odrzucone', '1')
+    expectCount(sample, 2, 5, 'Bez oznaczeń', '1')
     print('PASS: installed Lua plug-in to native Rust worker and back')
-    local sampleName = 'Łąka (kopia).cr3'
+    source = installedExportFolder
+    local sampleName = 'Łąka źródłowa.cr3'
     local export = simulate {
-        native = true, pluginPath = installedPlugin, quality = 73,
-        exportRenditions = { { photo = { source .. '\\' .. sampleName, 4 },
-            path = installedExportFolder .. '\\' .. sampleName } },
+        native = true, pluginPath = installedPlugin, quality = 73, scope = 'selected',
+        skipDialog = true, destinationType = 'specificFolder',
+        exportRenditions = { { photo = { source .. '\\' .. sampleName, 4 } } },
     }
-    assert(export.renderCalls == 1 and export.waited == 1 and #export.jobs == 1)
+    assert(export.skipped == 1 and export.renderCalls == 0 and export.waited == 0 and #export.jobs == 1)
     assert(#export.bezels == 0 and #export.dialogs == 1, export.summary and viewText(export.summary))
-    contains(viewText(export.summary), 'Jakość: 73. Sprawdzono: 1.')
+    expectCount(export, 1, 4, 'Jakość', '73%')
+    expectCount(export, 1, 5, 'Sprawdzone', '1')
     print('PASS: installed Export provider to native Rust worker and back')
+    source = installedReviewFolder
+    local row = exportRow('A.jpg', 1)
+    local args = { native = true, pluginPath = installedPlugin, scope = 'source', exportDialogResult = 'ok',
+        exportRenditions = { row }, photos = { row.photo }, catalogPhotos = { row.photo }, files = { row.photo[1] } }
+    expectCount(simulate(args), 1, 2, 'Utworzone', '1')
+    addReviewPhoto()
+    args.files[2] = source .. '\\B.jpg'
+    local declined = simulate(args)
+    assert(#declined.confirms == 1 and #declined.jobs == 1 and not declined.summary)
+    contains(declined.confirms[1].info, 'B.jpg')
+    args.confirm = true
+    local accepted = simulate(args)
+    assert(#accepted.confirms == 1 and #accepted.jobs == 2)
+    expectCount(accepted, 1, 2, 'Utworzone', '1')
+    expectCount(accepted, 1, 3, 'Aktualne', '1')
+    row.photo[2] = 4
+    local refreshed = simulate(args)
+    assert(#refreshed.confirms == 0 and #refreshed.jobs == 1)
+    expectCount(refreshed, 1, 2, 'Utworzone', '0')
+    expectCount(refreshed, 1, 3, 'Aktualne', '2')
+    print('PASS: installed Lightroom Lua + worker review, cancel, approve and rating-only refresh')
     if runInstalledCheck then
         for _, lang in ipairs { 'pl', 'en' } do
             local check = simulate { check = true, nativeCheck = true, lang = lang,

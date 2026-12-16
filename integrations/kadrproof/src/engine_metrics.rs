@@ -13,6 +13,8 @@ pub struct Metrics(Mutex<MetricsData>);
 #[derive(Default, Serialize)]
 pub struct MetricsData {
     pub counts: Counts,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publication: Option<Publication>,
     pub phases: BTreeMap<&'static str, Phase>,
     pub errors: Vec<Failure>,
     pub additional_errors: usize,
@@ -22,6 +24,24 @@ pub struct MetricsData {
     last_progress: Option<Instant>,
     #[serde(skip)]
     destination_error: Option<&'static str>,
+}
+
+// Never store a user's paths, file names, server names or file contents here.
+#[derive(Clone, Default, Serialize)]
+pub struct Publication {
+    pub target: &'static str,
+    pub protocol: Option<u32>,
+    pub protocol_major: Option<u16>,
+    pub protocol_minor: Option<u16>,
+    pub protocol_error: Option<i32>,
+    pub path_units: usize,
+    pub attempts: usize,
+    pub wait_ms: u64,
+    pub native_code: Option<i32>,
+    pub last_code: Option<i32>,
+    pub delete_probe: Option<i32>,
+    pub exclusive_probe: Option<i32>,
+    pub outcome: &'static str,
 }
 
 #[derive(Default, Serialize)]
@@ -40,6 +60,10 @@ pub struct Counts {
     rejected: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     ai_known: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decode_workers: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verify_workers: Option<usize>,
 }
 
 #[derive(Default, Serialize)]
@@ -47,6 +71,8 @@ pub struct Phase {
     operations: usize,
     failures: usize,
     elapsed_ms: u64,
+    #[serde(skip)]
+    elapsed: Duration,
     max_ms: u64,
     slow_operations: usize,
 }
@@ -77,6 +103,24 @@ pub fn milliseconds(duration: Duration) -> u64 {
 }
 
 impl Metrics {
+    pub(super) fn decode_workers(&self, n: usize) {
+        if let Ok(mut data) = self.0.lock() {
+            data.counts.decode_workers = Some(n);
+        }
+    }
+
+    pub(super) fn verify_workers(&self, n: usize) {
+        if let Ok(mut data) = self.0.lock() {
+            data.counts.verify_workers = Some(n);
+        }
+    }
+
+    pub(super) fn publication(&self, evidence: &Publication) {
+        if let Ok(mut data) = self.0.lock() {
+            data.publication = Some(evidence.clone());
+        }
+    }
+
     pub fn selection(&self, selected: usize, rejected: usize, ai_known: usize) {
         if let Ok(mut data) = self.0.lock() {
             data.counts.selected = Some(selected);
@@ -134,7 +178,8 @@ impl Metrics {
             let elapsed_ms = milliseconds(duration);
             phase.operations += 1;
             phase.failures += usize::from(failed);
-            phase.elapsed_ms = phase.elapsed_ms.saturating_add(elapsed_ms);
+            phase.elapsed = phase.elapsed.saturating_add(duration);
+            phase.elapsed_ms = milliseconds(phase.elapsed);
             phase.max_ms = phase.max_ms.max(elapsed_ms);
             phase.slow_operations += usize::from(elapsed_ms >= SLOW_OPERATION_MS);
         }
@@ -156,11 +201,35 @@ impl Metrics {
                 .and_then(|codec| codec.libraw_status),
         };
         if let Ok(mut data) = self.0.lock() {
-            if diagnostic.code == "KADR_OUTPUT_WRITE" {
-                data.destination_error = Some(match diagnostic.os_code {
-                    Some(32 | 33) => "LR_DESTINATION_LOCKED",
-                    Some(5) => "LR_DESTINATION_ACCESS_DENIED",
-                    Some(112) => "LR_DESTINATION_FULL",
+            if cause.operation == Some("cancel_publication") {
+                data.counts.cancelled = true;
+                data.destination_error.get_or_insert("LR_JOB_CANCELLED");
+                return;
+            }
+            if diagnostic.code == "KADR_OUTPUT_WRITE" && data.destination_error.is_none() {
+                data.destination_error = Some(match (cause.operation, diagnostic.os_code) {
+                    (Some("index_in_use"), _) => "LR_INDEX_IN_USE",
+                    (Some("index_changed"), _) => "LR_INDEX_CHANGED",
+                    (
+                        Some(
+                            "read_manifest"
+                            | "read_index_before_publish"
+                            | "verify_replacement_target",
+                        ),
+                        Some(32 | 33),
+                    ) => "LR_INDEX_READ_LOCKED",
+                    (Some("replace_index"), Some(32 | 33)) => "LR_INDEX_RENAME_LOCKED",
+                    (Some("replace_index"), Some(5)) => "LR_INDEX_RENAME_DENIED",
+                    (Some("rename_output_directory"), Some(32 | 33)) => "LR_GALLERY_RENAME_LOCKED",
+                    (Some("rename_output_directory"), Some(5)) => "LR_GALLERY_RENAME_DENIED",
+                    (Some("rename_output"), Some(32 | 33)) => "LR_FILE_RENAME_LOCKED",
+                    (
+                        Some("create_staged" | "write_staged" | "flush_staged" | "finish_staged"),
+                        Some(32 | 33),
+                    ) => "LR_STAGED_WRITE_LOCKED",
+                    (_, Some(32 | 33)) => "LR_DESTINATION_LOCKED",
+                    (_, Some(5)) => "LR_DESTINATION_ACCESS_DENIED",
+                    (_, Some(112)) => "LR_DESTINATION_FULL",
                     _ => "LR_DESTINATION_WRITE_FAILED",
                 });
             }
@@ -214,6 +283,15 @@ impl Metrics {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn submillisecond_work_is_counted_across_many_images() {
+        let metrics = Metrics::default();
+        for _ in 0..500 {
+            metrics.record("generate_webp", Duration::from_micros(450), false);
+        }
+        assert_eq!(metrics.finish(500).phases["generate_webp"].elapsed_ms, 225);
+    }
 
     #[test]
     fn counts_slow_operations_and_reports_aggregate_timings() {

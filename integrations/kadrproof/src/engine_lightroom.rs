@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 
 #[path = "engine_lightroom_compact.rs"]
 mod compact;
+pub use compact::PhotoCounts;
 
 const SELECTION_NAME: &str = "lightroom-selection.json";
 const SELECTION_SCHEMA: &str = "lightroom-preview-generator-selection";
@@ -105,6 +106,8 @@ pub fn folder_export(
     }
     let sources = metrics.measure("inspect_sources", || discover(&source, cancel))?;
     let mut summary = Summary {
+        review: None,
+        counts: None,
         total: sources.len(),
         generated: 0,
         skipped: 0,
@@ -164,6 +167,7 @@ pub fn folder_export(
         sources: &sources,
         names: &names,
         exported: Some(&source_stamps),
+        source_guard: None,
         ratings: &BTreeMap::new(),
         folder_selection: Some(&scope),
         source_annotations: None,
@@ -176,6 +180,7 @@ pub fn folder_export(
 }
 
 pub struct SourceFolderRequest<'a> {
+    pub source_guard: Option<&'a str>,
     pub folder: &'a Path,
     pub preview_directory: Option<&'a str>,
     pub quality: u8,
@@ -191,6 +196,7 @@ pub fn source_folder_export(
     mut emit: impl FnMut(Progress),
 ) -> Result<Summary, String> {
     let SourceFolderRequest {
+        source_guard,
         folder,
         preview_directory,
         quality,
@@ -213,6 +219,8 @@ pub fn source_folder_export(
     }
     let sources = metrics.measure("inspect_sources", || discover(&source, cancel))?;
     let summary = Summary {
+        review: None,
+        counts: None,
         total: sources.len(),
         generated: 0,
         skipped: 0,
@@ -246,6 +254,7 @@ pub fn source_folder_export(
         sources: &sources,
         names: &names,
         exported: None,
+        source_guard,
         ratings: &BTreeMap::new(),
         folder_selection: None,
         source_annotations: Some(&photos),
@@ -279,10 +288,23 @@ fn lightroom(
 ) -> Result<Summary, String> {
     lightroom_observed(
         LightroomRequest {
+            source_guard: None,
             folder,
             destination,
             quality,
-            ratings,
+            ratings: &ratings
+                .iter()
+                .map(|(name, &(rating, selected))| {
+                    (
+                        name.clone(),
+                        CatalogMark {
+                            rating,
+                            selected,
+                            flag: None,
+                        },
+                    )
+                })
+                .collect(),
             mode,
         },
         cancel,
@@ -291,11 +313,18 @@ fn lightroom(
     )
 }
 
+pub struct CatalogMark {
+    pub rating: u8,
+    pub selected: bool,
+    pub flag: Option<i8>,
+}
+
 pub struct LightroomRequest<'a> {
+    pub source_guard: Option<&'a str>,
     pub folder: &'a Path,
     pub destination: Option<&'a Path>,
     pub quality: u8,
-    pub ratings: &'a BTreeMap<String, (u8, bool)>,
+    pub ratings: &'a BTreeMap<String, CatalogMark>,
     pub mode: &'a str,
 }
 
@@ -306,6 +335,7 @@ pub fn lightroom_observed(
     mut emit: impl FnMut(Progress),
 ) -> Result<Summary, String> {
     let LightroomRequest {
+        source_guard,
         folder,
         destination,
         quality,
@@ -371,6 +401,8 @@ pub fn lightroom_observed(
         None => metrics.measure("inspect_sources", || discover(&source, cancel))?,
     };
     let mut summary = Summary {
+        review: None,
+        counts: None,
         total: sources.len(),
         generated: 0,
         skipped: 0,
@@ -395,6 +427,7 @@ pub fn lightroom_observed(
         sources: &sources,
         names: &names,
         exported: exported.as_ref(),
+        source_guard,
         ratings,
         folder_selection: None,
         source_annotations: None,
@@ -410,6 +443,13 @@ pub fn lightroom_observed(
         && compact::is_compact(output)?
     {
         return batch.update(output, summary, &mut emit);
+    }
+    if source_guard.is_some_and(|value| value != "check") {
+        // An approval for a compact set cannot authorize a different or legacy set.
+        return Err(lr_error(
+            "LR_SOURCE_REVIEW_STALE",
+            "Nie znaleziono zatwierdzonego zestawu.",
+        ));
     }
 
     let existing = if mode == Mode::Export {
@@ -518,6 +558,7 @@ pub fn lightroom_observed(
                 manifest,
                 exported.as_ref(),
                 cancel,
+                metrics,
             )
         })?;
         summary.cancelled = !verified;
@@ -553,6 +594,7 @@ pub fn lightroom_observed(
                 check_published_selection(&output, &next)?;
             }
             summary.skipped = summary.total;
+            summary.counts = Some(PhotoCounts::from_annotations(&next.files));
             summary.available_output = Some((summary.quality, images.path.clone()));
         }
         emit(summary.progress(None));
@@ -639,6 +681,7 @@ pub fn lightroom_observed(
             &manifest,
             exported.as_ref(),
             cancel,
+            metrics,
         )
     })?;
     summary.cancelled |= cancel.load(Ordering::Relaxed);
@@ -655,6 +698,7 @@ pub fn lightroom_observed(
         if mode == Mode::Export {
             check_published_selection(&output, &selection)?;
         }
+        summary.counts = Some(PhotoCounts::from_annotations(&selection.files));
         summary.available_output = Some((summary.quality, images.path.clone()));
         if mode == Mode::Export {
             emit(summary.progress(None));
@@ -689,19 +733,24 @@ fn valid_source_output_name(name: &str) -> bool {
             })
 }
 
+pub(crate) fn preview_folder_name(name: &str) -> bool {
+    [
+        OUTPUT_DIRECTORY,
+        COMPAT_LOCAL_DIRECTORY,
+        PREVIOUS_OUTPUT_DIRECTORY,
+        LEGACY_DIRECTORY,
+    ]
+    .iter()
+    .any(|entry| name.eq_ignore_ascii_case(entry))
+        || valid_source_output_name(name)
+}
+
 fn managed_folder(path: &Path) -> bool {
     path.components().any(|component| {
-        component.as_os_str().to_str().is_some_and(|name| {
-            [
-                OUTPUT_DIRECTORY,
-                COMPAT_LOCAL_DIRECTORY,
-                PREVIOUS_OUTPUT_DIRECTORY,
-                LEGACY_DIRECTORY,
-            ]
-            .iter()
-            .any(|entry| name.eq_ignore_ascii_case(entry))
-                || valid_source_output_name(name)
-        })
+        component
+            .as_os_str()
+            .to_str()
+            .is_some_and(preview_folder_name)
     })
 }
 
@@ -728,15 +777,15 @@ fn source_names(sources: &[PathBuf]) -> Result<BTreeSet<&str>, String> {
 
 fn export_stamps<'a>(
     source: &Path,
-    ratings: &'a BTreeMap<String, (u8, bool)>,
+    ratings: &'a BTreeMap<String, CatalogMark>,
     cancel: &AtomicBool,
 ) -> Result<BTreeMap<&'a str, SourceStamp>, String> {
     let mut stamps = BTreeMap::new();
-    for (name, &(_, selected)) in ratings {
+    for (name, mark) in ratings {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
-        if !selected || !valid_source_name(name) {
+        if !mark.selected || !valid_source_name(name) {
             return Err(unmatched_names());
         }
         stamps.insert(name.as_str(), exported_stamp(&source.join(name))?);
@@ -777,19 +826,28 @@ fn exported_stamp(path: &Path) -> Result<SourceStamp, String> {
 }
 
 fn check_ratings(
-    ratings: &BTreeMap<String, (u8, bool)>,
+    ratings: &BTreeMap<String, CatalogMark>,
     names: &BTreeSet<&str>,
 ) -> Result<(), String> {
-    if !ratings.values().any(|&(_, selected)| selected) {
+    if !ratings.values().any(|mark| mark.selected) {
         return Err(lr_error(
             "LR_SELECTION_EMPTY",
             "Zaznacz co najmniej jedno zdjęcie w Lightroomie.",
         ));
     }
-    if ratings.values().any(|&(rating, _)| rating > 5) {
+    if ratings.values().any(|mark| mark.rating > 5) {
         return Err(lr_error(
             "LR_SELECTION_RATING",
             "Lightroom zwrócił ocenę spoza zakresu 0–5. Odczytaj zaznaczenie ponownie.",
+        ));
+    }
+    if ratings
+        .values()
+        .any(|mark| mark.flag.is_some_and(|flag| !(-1..=1).contains(&flag)))
+    {
+        return Err(lr_error(
+            "LR_JOB_SELECTION",
+            "Nieprawidłowa flaga Lightrooma. Odczytaj zaznaczenie ponownie.",
         ));
     }
     if ratings.keys().any(|name| !names.contains(name.as_str())) {
@@ -914,6 +972,26 @@ fn load_manifest(output: &Directory, name: &str) -> io::Result<(String, Manifest
     Ok((hash, manifest))
 }
 
+// Keep the first error in manifest order. No writes or publication in these workers.
+fn check_files(
+    jobs: usize,
+    width: usize,
+    cancel: &AtomicBool,
+    check: impl Fn(usize) -> Result<(), String> + Sync,
+) -> Result<bool, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
+    let mut outcome = Ok(());
+    ordered_workers(jobs, width, cancel, check, |_, result| {
+        outcome = result;
+        outcome.is_err()
+    })
+    .map_err(|error| error.display())?;
+    outcome?;
+    Ok(!cancel.load(Ordering::Relaxed))
+}
+
 fn verify_set(
     source: &Path,
     names: &BTreeSet<&str>,
@@ -921,20 +999,32 @@ fn verify_set(
     manifest: &Manifest,
     exported: Option<&BTreeMap<&str, SourceStamp>>,
     cancel: &AtomicBool,
+    metrics: &Metrics,
 ) -> Result<bool, String> {
-    if !verify_sources(source, names, manifest, exported, cancel)? {
+    let width = verification_width(manifest.files.len());
+    metrics.verify_workers(width);
+    if !metrics.measure("verify_sources", || {
+        verify_sources(source, names, manifest, exported, cancel, width)
+    })? {
         return Ok(false);
     }
-    let mut previews = BTreeSet::new();
-    for preview in manifest.files.values() {
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(false);
+    metrics.measure("verify_webp", || {
+        let previews: Vec<_> = manifest.files.values().collect();
+        let mut paths = BTreeSet::new();
+        for preview in &previews {
+            if cancel.load(Ordering::Relaxed) {
+                return Ok(false);
+            }
+            if !paths.insert(&preview.preview) {
+                return Err(unverified_output());
+            }
         }
-        if !previews.insert(&preview.preview) || !verified_manifest_preview(images, preview) {
-            return Err(unverified_output());
-        }
-    }
-    Ok(!cancel.load(Ordering::Relaxed))
+        check_files(previews.len(), width, cancel, |i| {
+            verified_manifest_preview(images, previews[i])
+                .then_some(())
+                .ok_or_else(unverified_output)
+        })
+    })
 }
 
 fn verify_sources(
@@ -943,6 +1033,7 @@ fn verify_sources(
     manifest: &Manifest,
     exported: Option<&BTreeMap<&str, SourceStamp>>,
     cancel: &AtomicBool,
+    width: usize,
 ) -> Result<bool, String> {
     if cancel.load(Ordering::Relaxed) {
         return Ok(false);
@@ -964,10 +1055,9 @@ fn verify_sources(
             return Err(stale_output());
         }
     }
-    for (name, preview) in &manifest.files {
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(false);
-        }
+    let entries: Vec<_> = manifest.files.iter().collect();
+    check_files(entries.len(), width, cancel, |i| {
+        let (name, preview) = entries[i];
         // Request attribute access only. Refreshing ratings never opens a RAW for data access.
         let path = source.join(name);
         let stamp = if let Some(exported) = exported {
@@ -983,8 +1073,8 @@ fn verify_sources(
         if stamp != preview.source {
             return Err(stale_output());
         }
-    }
-    Ok(!cancel.load(Ordering::Relaxed))
+        Ok(())
+    })
 }
 
 fn unverified_output() -> String {
@@ -998,7 +1088,7 @@ fn updated_selection(
     manifest: String,
     manifest_sha256: String,
     files: &BTreeMap<String, Preview>,
-    ratings: &BTreeMap<String, (u8, bool)>,
+    ratings: &BTreeMap<String, CatalogMark>,
     previous: Option<&SelectionSnapshot>,
     mode: Mode,
 ) -> Selection {
@@ -1014,16 +1104,19 @@ fn updated_selection(
                         .is_some_and(|previous_preview| previous_preview.source == preview.source)
                 })
                 .and_then(|previous| previous.selection.files.get(name));
-            let (catalog_rating, catalog_selected) = ratings.get(name).copied().unzip();
+            let mark = ratings.get(name);
             let annotation = Annotation {
                 selected: if previous.is_none() || matches!(mode, Mode::Replace | Mode::Export) {
-                    catalog_selected.unwrap_or(false)
+                    mark.is_some_and(|m| m.selected)
                 } else {
                     existing.is_some_and(|annotation| annotation.selected)
                 },
-                rating: catalog_rating
+                rating: mark
+                    .map(|m| m.rating)
                     .or_else(|| existing.and_then(|annotation| annotation.rating)),
-                flag: existing.and_then(|annotation| annotation.flag),
+                flag: mark
+                    .and_then(|m| m.flag)
+                    .or_else(|| existing.and_then(|annotation| annotation.flag)),
                 ai: existing.and_then(|annotation| annotation.ai),
                 rendered_name: None,
             };
@@ -1049,7 +1142,7 @@ struct SelectionSession<'a> {
 fn commit_selection(
     session: SelectionSession<'_>,
     manifest: &Manifest,
-    ratings: &BTreeMap<String, (u8, bool)>,
+    ratings: &BTreeMap<String, CatalogMark>,
     mode: Mode,
 ) -> Result<Selection, String> {
     let previous_notes = session.previous.map(|previous| &previous.selection);

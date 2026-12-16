@@ -1,6 +1,6 @@
 [package]
 name = "lightroom-preview-generator"
-version = "1.8.8"
+version = "1.8.16"
 edition = "2024"
 publish = false
 
@@ -18,7 +18,8 @@ serde_json = "1"
 sha2 = "0.10"
 windows-sys = { version = "0.61", features = [
   "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_SystemInformation", "Win32_Security",
-  "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_System_LibraryLoader"
+  "Win32_System_Threading", "Win32_System_WindowsProgramming", "Win32_System_LibraryLoader",
+  "Win32_System_Com", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"
 ] }
 
 [dev-dependencies]

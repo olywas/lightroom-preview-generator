@@ -3,6 +3,20 @@ use image::codecs::jpeg::JpegEncoder;
 use image::{ExtendedColorType, ImageEncoder};
 use std::fs;
 
+#[test]
+fn guarded_decode_uses_the_open_file_without_reopening_by_name() {
+    let root = tempfile::tempdir().unwrap();
+    let original = root.path().join("photo.jpg");
+    write_jpeg(&original, 256, 200, 1);
+    let expected = encode(&original, 80).unwrap();
+    let source = File::open(&original).unwrap();
+    let same_kind = root.path().join("unopened.jpg");
+    assert_eq!(
+        encode_observed(&same_kind, 80, Some(&source), None).unwrap(),
+        expected
+    );
+}
+
 fn write_jpeg(path: &Path, width: u32, height: u32, orientation: u8) {
     let pixels = RgbImage::from_fn(width, height, |x, y| {
         image::Rgb([(x * 97 % 251) as u8, (y * 71 % 241) as u8, (x ^ y) as u8])

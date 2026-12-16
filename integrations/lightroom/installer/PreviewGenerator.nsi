@@ -12,6 +12,7 @@ SetCompressor /SOLID lzma
 !define PLUGIN_DIR "PreviewGenerator.lrplugin"
 !define DEFAULT_PLUGIN_DIR "$APPDATA\Adobe\Lightroom\Modules\${PLUGIN_DIR}"
 !define PRESET_SUBDIR "Adobe\Lightroom\Export Presets\Preview Generator"
+; Retain the package and installed path so setup can update an owned preset in place.
 !define PRESET_FILE "Oryginały RAW + WebP.lrtemplate"
 !define PRESET_OWNER_STREAM "PreviewGenerator.owner"
 !define OWNER_FILE "PreviewGenerator.owner"
@@ -70,12 +71,12 @@ LangString UninstallRestore ${LANG_POLISH} "Nie udało się przywrócić odinsta
 LangString UninstallRestore ${LANG_ENGLISH} "Could not restore the Preview Generator uninstaller. Run setup with the same folder to rebuild it. LR_UNINSTALL_RESTORE"
 LangString ConcurrentSetup ${LANG_POLISH} "Instalacja lub odinstalowanie Preview Generator już trwa. Zakończ je i uruchom tę operację ponownie. LR_SETUP_CONCURRENT"
 LangString ConcurrentSetup ${LANG_ENGLISH} "Preview Generator is already being installed or uninstalled. Finish that operation and try again. LR_SETUP_CONCURRENT"
-LangString PresetConflict ${LANG_POLISH} "Wtyczka jest zainstalowana. Istniejący preset eksportu Oryginały RAW + WebP został zachowany. LR_SETUP_PRESET_CONFLICT"
-LangString PresetConflict ${LANG_ENGLISH} "The plug-in is installed. The existing RAW + WebP Originals export preset was kept. LR_SETUP_PRESET_CONFLICT"
-LangString PresetWrite ${LANG_POLISH} "Wtyczka jest zainstalowana. Nie udało się dodać lub zaktualizować presetu Oryginały RAW + WebP. Sprawdź dostęp do pliku i katalogu $PresetDirectory, a następnie uruchom instalator ponownie. LR_SETUP_PRESET_WRITE"
-LangString PresetWrite ${LANG_ENGLISH} "The plug-in is installed. Could not add or update the RAW + WebP Originals preset. Check access to the file and to $PresetDirectory, then run setup again. LR_SETUP_PRESET_WRITE"
-LangString PresetUninstall ${LANG_POLISH} "Nie udało się usunąć presetu Oryginały RAW + WebP. Zamknij program używający pliku lub sprawdź dostęp do folderu $PresetDirectory, a następnie ponów odinstalowanie. LR_UNINSTALL_PRESET_WRITE"
-LangString PresetUninstall ${LANG_ENGLISH} "Could not remove the RAW + WebP Originals preset. Close any program using the file or check access to $PresetDirectory, then retry uninstalling. LR_UNINSTALL_PRESET_WRITE"
+LangString PresetConflict ${LANG_POLISH} "Wtyczka jest zainstalowana. Istniejący preset eksportu został zachowany. LR_SETUP_PRESET_CONFLICT"
+LangString PresetConflict ${LANG_ENGLISH} "The plug-in is installed. The existing export preset was kept. LR_SETUP_PRESET_CONFLICT"
+LangString PresetWrite ${LANG_POLISH} "Wtyczka jest zainstalowana. Nie udało się dodać lub zaktualizować presetu „Podglądy WebP”. Sprawdź dostęp do pliku i katalogu $PresetDirectory, a następnie uruchom instalator ponownie. LR_SETUP_PRESET_WRITE"
+LangString PresetWrite ${LANG_ENGLISH} "The plug-in is installed. Could not add or update the “Podglądy WebP” export preset. Check access to the file and to $PresetDirectory, then run setup again. LR_SETUP_PRESET_WRITE"
+LangString PresetUninstall ${LANG_POLISH} "Nie udało się usunąć presetu eksportu. Zamknij program używający pliku lub sprawdź dostęp do folderu $PresetDirectory, a następnie ponów odinstalowanie. LR_UNINSTALL_PRESET_WRITE"
+LangString PresetUninstall ${LANG_ENGLISH} "Could not remove the export preset. Close any program using the file or check access to $PresetDirectory, then retry uninstalling. LR_UNINSTALL_PRESET_WRITE"
 Var Stage
 Var Parent
 Var Saved

@@ -1,7 +1,7 @@
 s = {
     id = "39F685DC-B936-4497-9DC2-4A1A30F05B2A",
-    internalName = "Oryginały RAW + WebP",
-    title = "Oryginały RAW + WebP",
+    internalName = "Podglądy WebP",
+    title = "Podglądy WebP",
     type = "Export",
     value = {
         exportServiceProvider = "com.previewgenerator.lightroom",

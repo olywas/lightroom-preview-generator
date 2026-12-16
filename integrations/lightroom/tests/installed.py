@@ -39,7 +39,10 @@ def job(**data):
     assert not path.with_suffix('.progress').exists()
     reply = path.with_suffix('.result').read_text('utf-8').split('\n')
     assert result.returncode == (1 if reply[0] == 'ERROR' else 0), reply
-    assert len(reply) == (7 if reply[0]=='UPDATE' else 6) and reply[-1] == '', reply
+    completed = reply[:2] == ['OK', 'LR_JOB_DONE']
+    assert len(reply) == (7 if completed or reply[0] in ('UPDATE', 'REVIEW') else 6) and reply[-1] == '', reply
+    if completed:
+        assert reply[5].startswith('COUNTS_V1 ') and len(reply[5].split()) == 11, reply
     print(data['mode'], *reply[:3])
     return reply, path
 
@@ -156,9 +159,9 @@ with tempfile.TemporaryDirectory(dir=root / 'work',prefix='lr-setup-') as scratc
     (sources/'Łąka.xmp').write_text('original')
     originals={p:checksum(p) for p in sources.iterdir()}
     batch=dict(folder=str(sources),quality=80,photos=[record(names[0],5,False),record(names[1],0,True)])
-    single = test/'Eksport jednego RAW'
+    single = test/'Skrót presetu RAW'
     single.mkdir()
-    raw = single/'Łąka (kopia).cr3'
+    raw = single/'Łąka źródłowa.cr3'
     sidecar = raw.with_suffix('.xmp')
     shutil.copyfile(fixture, raw)
     sidecar.write_text('<xmp>preserve</xmp>', 'utf-8')
@@ -170,7 +173,8 @@ with tempfile.TemporaryDirectory(dir=root / 'work',prefix='lr-setup-') as scratc
     assert lua.returncode==0 and 'PASS: installed Lua' in lua.stdout, (lua.stdout[-500:],lua.stderr)
     print(lua.stdout.splitlines()[-5:])
     index = selection_index(single/'.previews-local')
-    assert index == {raw.name: dict(rating=4, selected=True)}
+    assert index == {raw.name: dict(rating=4, selected=True, flag=None, ai=None)}, index
+    assert {p for p in single.iterdir() if p.is_file()} == set(untouched)
     assert all(checksum(p) == digest for p, digest in untouched.items())
     webp, = (single/'.previews-local').glob('*.webp')
     assert webp.read_bytes()[8:12] == b'WEBP'
@@ -179,14 +183,14 @@ with tempfile.TemporaryDirectory(dir=root / 'work',prefix='lr-setup-') as scratc
     def selection():
         return selection_index(out)
     files=selection()
-    assert files[names[0]]==dict(selected=False,rating=5)
-    assert files[names[1]]==dict(selected=True,rating=0)
+    assert files[names[0]]==dict(selected=False,rating=5,flag=-1)
+    assert files[names[1]]==dict(selected=True,rating=0,flag=1)
     assert files[names[2]]==dict(selected=False,rating=None)
     previews={p:(checksum(p),p.stat().st_mtime_ns) for p in out.glob('*.webp')}
     assert len(previews)==3
     batch.update(photos=[record(names[0],3,True)])
     assert job(mode='ratings',**batch)[0][0]=='OK'
-    assert selection()[names[0]]==dict(selected=False,rating=3)
+    assert selection()[names[0]]==dict(selected=False,rating=3,flag=-1)
     assert selection()[names[1]]['selected']
     assert job(mode='replace',**batch)[0][0]=='OK'
     assert selection()[names[0]]['selected'] and not selection()[names[1]]['selected']
@@ -207,31 +211,51 @@ with tempfile.TemporaryDirectory(dir=root / 'work',prefix='lr-setup-') as scratc
         assert (checksum(p),p.stat().st_mtime_ns)==stamp
     assert all(checksum(p)==sha for p,sha in originals.items())
     print('PASS: setup, reinstall, unowned destination, updates PL+EN, UTF-8 CR3, XMP, selection, ratings, retry')
-    # Simulate the output of Lightroom's render step. The worker must ignore
-    # every file outside its invocation, even if it is otherwise supported.
-    exported = test/'Eksport 707 z 990'
-    exported.mkdir()
-    items = [record(f'image-{i:04}.jpg', i % 6, True) for i in range(707)]
+    # A selection of 707 photos still creates a full index and WebP for all 990 originals.
+    full_folder = test/'707 zaznaczonych z 990 oryginałów'
+    full_folder.mkdir()
+    items = [record(f'image-{i:04}.jpg', i % 6 if i < 707 else None, i < 707) for i in range(990)]
     for i in range(990):
-        shutil.copyfile(root/'tests/fixtures/gradient-landscape.jpg', exported/f'image-{i:04}.jpg')
-    result,_ = job(mode='export', folder=str(exported), quality=80, photos=items)
+        shutil.copyfile(root/'tests/fixtures/gradient-landscape.jpg', full_folder/f'image-{i:04}.jpg')
+    originals_before = {p.name: (checksum(p), p.stat().st_mtime_ns) for p in full_folder.iterdir()}
+    result,_ = job(mode='source_folder', folder=str(full_folder), quality=80, photos=items,
+                   full_snapshot=True, preview_directory='.previews-local')
     assert result[0] == 'OK'
-    previews = exported/'.previews-local'
+    assert result[5] == 'COUNTS_V1 990 990 0 80 990 - 589 - - 401', result
+    previews = full_folder/'.previews-local'
+    assert Path(result[3]).samefile(previews)
     saved = selection_index(previews)
-    assert len(list(previews.glob('*.webp'))) == 707
-    assert saved == {item['name']:dict(rating=item['rating'], selected=True) for item in items}
-    print('PASS: native export of 707/990, names, selection and ratings')
+    assert len(list(previews.glob('*.webp'))) == 990
+    assert saved == {item['name']:dict(rating=item['rating'], selected=item['selected'],
+                                       flag=None, ai=None) for item in items}
+    paths = json.loads(next(previews.glob('manifest-*.json')).read_bytes())['files']
+    for name, row in paths.items():
+        number = Path(name).stem.split('-')[-1]
+        assert row['preview'].endswith(f'-1600-80-{number}.webp')
+        assert (previews/row['preview']).is_file()
+    assert {p.name: (checksum(p), p.stat().st_mtime_ns) for p in full_folder.iterdir() if p.is_file()} == originals_before
+    print('PASS: all 990 originals have WebP, complete index, 707 selected, no copied originals')
     if len(sys.argv)>2:
-        # Optional small synthetic source on SMB. All output stays inside the scratch directory.
+        # Optional small synthetic source in a writable, isolated SMB fixture directory.
         network=Path(sys.argv[2])
         assert str(network).startswith('\\\\') and 'testerraw' in network.parts
         candidates=list(network.glob('*.CR3'))
         assert 1<=len(candidates)<=5
-        dest=test/'Network result'
-        dest.mkdir()
-        state={p.name:(p.stat().st_mtime_ns,p.stat().st_size) for p in network.iterdir()}
-        args=dict(lang='en',folder=str(network),destination=str(dest),quality=80,photos=[record(candidates[0].name,5,True)])
-        assert job(mode='generate',**args)[0][0]=='OK'
-        assert job(mode='ratings',**args)[0][0]=='OK'
-        assert state=={p.name:(p.stat().st_mtime_ns,p.stat().st_size) for p in network.iterdir()}
-        print('PASS: read-only SMB input, separate destination, metadata refresh')
+        with tempfile.TemporaryDirectory(dir=network, prefix='lr-test-') as scratch_network:
+            smb_source = Path(scratch_network)
+            for candidate in candidates:
+                shutil.copyfile(candidate, smb_source/candidate.name)
+            output = smb_source/'.previews-local'
+            originals = {p.name: (p.stat().st_mtime_ns, checksum(p)) for p in smb_source.iterdir()}
+            args = dict(lang='en', folder=str(smb_source), quality=80,
+                        photos=[record(candidates[0].name, 5, True)])
+            reply,_ = job(mode='generate', **args)
+            assert reply[0] == 'OK' and Path(reply[3]).samefile(output)
+            images = {p.name: (p.stat().st_mtime_ns, checksum(p)) for p in output.glob('*.webp')}
+            args['photos'] = [record(candidates[0].name, 1, True)]
+            assert job(mode='ratings', **args)[0][0] == 'OK'
+            assert selection_index(output)[candidates[0].name]['rating'] == 1
+            assert images == {p.name: (p.stat().st_mtime_ns, checksum(p)) for p in output.glob('*.webp')}
+            assert originals == {p.name: (p.stat().st_mtime_ns, checksum(p))
+                                 for p in smb_source.iterdir() if p.is_file()}
+        print('PASS: WebP at SMB source and JSON-only rating refresh, originals unchanged')

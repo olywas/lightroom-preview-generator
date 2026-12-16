@@ -49,7 +49,17 @@ pub struct Progress {
 }
 
 #[derive(Debug)]
+pub struct SourceReview {
+    pub token: String,
+    pub added: Vec<String>,
+    pub missing: Vec<String>,
+    pub modified: Vec<String>,
+}
+
+#[derive(Debug)]
 pub struct Summary {
+    pub review: Option<SourceReview>,
+    pub counts: Option<PhotoCounts>,
     pub total: usize,
     pub generated: usize,
     pub skipped: usize,
@@ -86,8 +96,8 @@ struct Session {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 struct Preview {
-    source: SourceStamp,
     preview: String,
+    source: SourceStamp,
     size: u64,
     sha256: String,
 }
@@ -274,7 +284,7 @@ pub fn sample_selected(path: &Path, quality: u8) -> Result<Vec<u8>, String> {
 
 fn encode_sample(path: &Path, quality: u8) -> Result<Vec<u8>, String> {
     let (guard, stamp) = open_source(path).map_err(|error| error.display())?;
-    let result = encode(path, quality, None).map_err(|error| error.display())?;
+    let result = encode(path, &guard, quality, None).map_err(|error| error.display())?;
     ensure_unchanged(&guard, &stamp).map_err(|error| error.display())?;
     Ok(result)
 }
@@ -368,6 +378,8 @@ fn run_batch(
         |(output, _)| images_path(&output.path),
     );
     let mut summary = Summary {
+        review: None,
+        counts: None,
         total: sources.len(),
         generated: 0,
         skipped: 0,
@@ -536,23 +548,26 @@ fn collect_previews(
         .as_ref()
         .map(checkpoints)
         .transpose()
-        .map_err(|error| output_problem(&error).display())?
-        .unwrap_or_default();
+        .map_err(|error| output_problem(&error).display())?;
     emit(summary.progress(None));
 
     let mut failures = Vec::new();
     let mut files = BTreeMap::new();
     let mut streak = WriteStreak::default();
+    let width = worker_limit().min(sources.len());
+    if let Some(metrics) = metrics {
+        metrics.decode_workers(width);
+    }
     ordered_workers(
         sources.len(),
-        worker_limit(),
+        width,
         cancel,
         |index| {
             prepare_preview(
                 &sources[index],
                 quality,
                 images,
-                &checkpoints,
+                checkpoints.as_ref(),
                 active,
                 metrics,
             )
@@ -564,7 +579,7 @@ fn collect_previews(
                 .to_string_lossy()
                 .into_owned();
             let stop = match prepared.and_then(|prepared| {
-                let pending = matches!(prepared.payload, Payload::Pending { .. });
+                let pending = matches!(prepared.payload, Payload::Pending(_));
                 let finish =
                     || prepared.finish(images, state.as_ref(), published.as_deref_mut(), metrics);
                 if let Some(metrics) = metrics.filter(|_| pending) {
@@ -644,11 +659,32 @@ fn source_folder(folder: &Path) -> Result<(PathBuf, Vec<Directory>), String> {
 }
 
 fn worker_limit() -> usize {
-    let cpu = thread::available_parallelism().map_or(1, |count| count.get() / 2);
+    decode_limit(
+        thread::available_parallelism().map_or(1, |n| n.get()),
+        storage::available_memory(),
+    )
+}
+
+fn decode_limit(logical_cpus: usize, available: u64) -> usize {
     // Reserve 2 GiB for Windows and the UI and 1.5 GiB for each active decode.
-    let remainder = storage::available_memory().saturating_sub(2 * 1024 * 1024 * 1024);
+    let remainder = available.saturating_sub(2 * 1024 * 1024 * 1024);
     let memory = (remainder / (1536 * 1024 * 1024)) as usize;
-    cpu.min(memory).clamp(1, 3)
+    (logical_cpus / 2).min(memory).clamp(1, 6)
+}
+
+fn verify_limit(logical_cpus: usize, available: u64) -> usize {
+    // Checks read a bounded WebP, never a full decoded image. Limit concurrent SMB requests.
+    let remainder = available.saturating_sub(2 * 1024 * 1024 * 1024);
+    let memory = (remainder / (2 * MAX_WEBP_BYTES)) as usize;
+    logical_cpus.min(memory).clamp(1, 4)
+}
+
+fn verification_width(jobs: usize) -> usize {
+    verify_limit(
+        thread::available_parallelism().map_or(1, |n| n.get()),
+        storage::available_memory(),
+    )
+    .min(jobs)
 }
 
 fn ordered_workers<T: Send>(
@@ -989,7 +1025,59 @@ struct Prepared {
 
 enum Payload {
     Current(Preview),
-    Pending { key: String, bytes: Vec<u8> },
+    Pending(EncodedWebp),
+}
+
+// The two hash fields are verified by the gallery. Both readers also accept
+// three numeric groups. Keep the searchable frame number next to ".webp".
+fn frame_number(name: &str) -> Option<&str> {
+    let stem = Path::new(name).file_stem()?.to_str()?;
+    let numbers = || {
+        stem.rsplit(|c: char| !c.is_ascii_digit())
+            .filter(|s| !s.is_empty())
+    };
+    // An OS copy suffix such as "(1)" should not hide a four-digit camera number.
+    numbers()
+        .find(|s| (3..=12).contains(&s.len()))
+        .or_else(|| numbers().find(|s| s.len() <= 2))
+}
+
+struct EncodedWebp {
+    identity: String,
+    suffix: String,
+    sha256: String,
+    bytes: Vec<u8>,
+}
+
+impl EncodedWebp {
+    fn new(key: &str, bytes: Vec<u8>) -> Self {
+        let sha256 = digest(&bytes);
+        Self {
+            identity: format!("{key}-{}", &sha256[..16]),
+            suffix: String::new(),
+            sha256,
+            bytes,
+        }
+    }
+
+    fn for_gallery(&mut self, name: &str, quality: u8, previous: Option<&Preview>) {
+        // A lost preview may be regenerated while an existing gallery still
+        // references its old path. Never take a path directly from the JSON.
+        if let Some(old) = previous
+            && old.sha256 == self.sha256
+            && let Some(suffix) = old
+                .preview
+                .strip_suffix(".webp")
+                .and_then(|stem| stem.strip_prefix(&self.identity))
+            && (suffix.is_empty() || suffix.starts_with('-'))
+            && suffix.len() <= 79
+            && suffix.bytes().all(|b| hex(b) || b == b'-')
+        {
+            self.suffix = suffix.to_owned();
+        } else if let Some(number) = frame_number(name) {
+            self.suffix = format!("-{MAX_EDGE}-{quality}-{number}");
+        }
+    }
 }
 
 impl Prepared {
@@ -1003,8 +1091,8 @@ impl Prepared {
         ensure_unchanged(&self.guard, &self.stamp)?;
         match self.payload {
             Payload::Current(preview) => Ok((preview, false)),
-            Payload::Pending { key, bytes } => {
-                store_preview(profile, state, &key, self.stamp, &bytes, published, metrics)
+            Payload::Pending(webp) => {
+                store_preview(profile, state, &webp, self.stamp, published, metrics)
                     .map(|preview| (preview, true))
                     .map_err(|error| output_problem(&error))
             }
@@ -1016,7 +1104,7 @@ fn prepare_preview(
     path: &Path,
     quality: u8,
     profile: &Directory,
-    checkpoints: &BTreeMap<String, Vec<PathBuf>>,
+    checkpoints: Option<&BTreeMap<String, Vec<PathBuf>>>,
     active: Option<&Manifest>,
     metrics: Option<&Metrics>,
 ) -> Result<Prepared, Diagnostic> {
@@ -1039,7 +1127,7 @@ fn prepare_preview(
             payload: Payload::Current(preview.clone()),
         });
     }
-    if let Some(existing) = checkpoints.get(&key) {
+    if let Some(existing) = checkpoints.and_then(|cache| cache.get(&key)) {
         for path in existing {
             if let Ok(Some(preview)) = read_json::<Preview>(path)
                 && preview.source == stamp
@@ -1054,11 +1142,14 @@ fn prepare_preview(
         }
     }
 
-    let bytes = encode(path, quality, metrics)?;
+    let mut webp = EncodedWebp::new(&key, encode(path, &guard, quality, metrics)?);
+    if checkpoints.is_none() {
+        webp.for_gallery(name, quality, active.and_then(|m| m.files.get(name)));
+    }
     Ok(Prepared {
         guard,
         stamp,
-        payload: Payload::Pending { key, bytes },
+        payload: Payload::Pending(webp),
     })
 }
 
@@ -1086,11 +1177,17 @@ fn ensure_unchanged(file: &File, stamp: &SourceStamp) -> Result<(), Diagnostic> 
     Ok(())
 }
 
-fn encode(path: &Path, quality: u8, metrics: Option<&Metrics>) -> Result<Vec<u8>, Diagnostic> {
+fn encode(
+    path: &Path,
+    guard: &File,
+    quality: u8,
+    metrics: Option<&Metrics>,
+) -> Result<Vec<u8>, Diagnostic> {
     let bytes = match metrics {
         Some(metrics) => codec::encode_observed(
             path,
             quality,
+            Some(guard),
             Some(&mut |phase, duration, failed| {
                 let stage = match phase {
                     codec::CodecPhase::Read => "read_source",
@@ -1099,7 +1196,7 @@ fn encode(path: &Path, quality: u8, metrics: Option<&Metrics>) -> Result<Vec<u8>
                 metrics.record(stage, duration, failed);
             }),
         ),
-        None => codec::encode(path, quality),
+        None => codec::encode_observed(path, quality, Some(guard), None),
     }
     .map_err(|error| decode_problem(&error))?;
     if is_webp(&bytes) && bytes.len() as u64 <= MAX_WEBP_BYTES {
@@ -1170,19 +1267,21 @@ fn decode_problem(error: &str) -> Diagnostic {
 fn store_preview(
     profile: &Directory,
     state: Option<&Directory>,
-    key: &str,
+    webp: &EncodedWebp,
     stamp: SourceStamp,
-    data: &[u8],
     mut published: Option<&mut Vec<storage::PublishedFile>>,
     metrics: Option<&Metrics>,
 ) -> io::Result<Preview> {
-    let sha256 = digest(data);
+    let data = &webp.bytes;
+    let sha256 = &webp.sha256;
     let size = data.len() as u64;
-    let identity = format!("{key}-{}", &sha256[..16]);
+    let identity = &webp.identity;
     for attempt in 0..8 {
         let stem = if attempt == 0 {
-            identity.clone()
+            format!("{identity}{}", webp.suffix)
         } else {
+            // Replace the optional suffix on collision. Stacking suffixes
+            // would make the filename unreadable to older gallery importers.
             format!("{identity}-{}", incident_id())
         };
         let preview = Preview {
@@ -1200,7 +1299,7 @@ fn store_preview(
                 _ => continue,
             }
         }
-        if !matches!(read_verified(&destination, size, &sha256), Ok(Some(_))) {
+        if !matches!(read_verified(&destination, size, sha256), Ok(Some(_))) {
             let name = OsStr::new(&preview.preview);
             let saved = if let Some(files) = published.as_deref_mut() {
                 storage::publish_recorded(profile, name, data, metrics).map(|file| files.push(file))
@@ -1543,7 +1642,17 @@ mod tests;
 #[path = "engine_lightroom.rs"]
 mod lightroom_engine;
 #[allow(unused_imports)]
+pub(crate) use lightroom_engine::preview_folder_name;
+
+pub(crate) fn with_readable_directory<T>(path: &Path, action: impl FnOnce() -> T) -> io::Result<T> {
+    let _guards = storage::guard_ancestors(path)?;
+    // Attribute access alone doesn't imply permission to list a network folder.
+    let _listing = fs::read_dir(path)?;
+    Ok(action())
+}
+
+#[allow(unused_imports)]
 pub use lightroom_engine::{
-    AiSource, Annotation, FolderExportRequest, LightroomRequest, SourceFolderRequest,
-    folder_export, lightroom_observed, source_folder_export,
+    AiSource, Annotation, CatalogMark, FolderExportRequest, LightroomRequest, PhotoCounts,
+    SourceFolderRequest, folder_export, lightroom_observed, source_folder_export,
 };

@@ -1,16 +1,16 @@
 # Preview Generator for Lightroom Classic
 
-[Polski](README.md) · **English** · 1.8.8 for Windows x64 and Lightroom Classic 15
+[Polski](README.md) · **English** · 1.8.16 for Windows x64 and Lightroom Classic 15
 
-Preview Generator creates WebP previews of exported photos or a complete folder. It records the current selection and star ratings separately. Files stay on the drive you choose. You can work offline without a website account.
+Preview Generator creates WebP previews of a complete folder. One JSON file records selections, star ratings and flags. RAW, JPEG and XMP files stay untouched. You can work offline.
 
-[Download version 1.8.8 for Windows x64](https://github.com/olywas/lightroom-preview-generator/releases/tag/v1.8.8)
+[Download 1.8.16 for Windows](https://github.com/olywas/lightroom-preview-generator/releases/download/v1.8.16/PreviewGenerator-Setup-1.8.16-x64.exe) · [All releases](https://github.com/olywas/lightroom-preview-generator/releases)
 
-## Install or upgrade to 1.8.8
+## Install or upgrade to 1.8.16
 
-Run **PreviewGenerator-Setup-1.8.8-x64.exe** from the release page to install, upgrade or repair the plug-in. It supports a direct upgrade from the original HayFoto 0.1.0 and Preview Generator 0.1.1 and 0.1.2 releases, even when their built-in updater fails.
+Use **PreviewGenerator-Setup-1.8.16-x64.exe** to install, upgrade or repair the plug-in. It supports a direct upgrade from the original HayFoto 0.1.0 and Preview Generator 0.1.1 and 0.1.2 releases.
 
-1. Start the 1.8.8 installer. Check the detected folder and version. If you added the plug-in manually, choose the same folder shown in **File → Plug-in Manager**. A new destination creates a separate installation.
+1. Start the installer. Check the detected folder and version. If you added the plug-in manually, choose the same folder shown in **File → Plug-in Manager**.
 2. Choose **Update**. The same version offers **Repair**. A new installation offers **Install**. For later signed updates, choose **Library → Plug-in Extras → Preview Generator – Check for updates → Update**. The window downloads and verifies the package after that one confirmation.
 3. When prompted, save your work, allow preview generation to finish and close Lightroom Classic. Leave the installer open. It resumes automatically. You can cancel before files are replaced. Once it confirms success, reopen Lightroom Classic and check the version in Plug-in Manager.
 
@@ -18,13 +18,13 @@ If a swap is interrupted, run the same installer again. For an interrupted in-ap
 
 ## Previews alongside originals
 
-The **Oryginały RAW + WebP** preset defaults to **At source, no copies** and **Same folder as original photo**. After rating photos, select one photo in that folder, press **Ctrl+Shift+E** and click the preset name. Check the settings and keep the existing WebP folder name. Click **Export** to refresh the ratings.
+Select a photo from the source folder and press **Ctrl+Shift+E**. Choose **Export To → Preview Generator** or the **Podglądy WebP** preset. Check the photo count and WebP quality. Click **Export**.
 
-When only ratings change, the plug-in refreshes `.previews-local/manifest-00000000000000000001.json` for the whole folder. Find each photo’s rating under `lightroom.files`. The index uses indentation and line breaks when the formatted file fits within 8 MiB. Originals and up-to-date WebPs stay untouched.
+When only ratings change, repeat the export with the same WebP folder name. The plug-in refreshes `.previews-local/manifest-00000000000000000001.json` for the whole folder. Current WebPs stay untouched.
 
-Setup upgrades the unmodified factory preset and keeps custom preset files. A legacy whole-folder preset with **Choose folder later** now opens in source mode. For copies, explicitly pick a copy mode and a separate output folder.
+Setup upgrades the unmodified factory preset and keeps custom preset files. Older copy presets now create previews for the entire source folder.
 
-In Export, choose **Preview Generator → At source, no copies**. The generator processes every supported photo in one folder, including those outside the Lightroom catalog. Originals remain unchanged. Leave **WebP folder** at `.previews-local` or choose a name such as `.previews-local-studio`. Changing the name creates a separate set.
+The generator processes every supported photo in one folder, including those outside the Lightroom catalog. Leave **WebP folder** at `.previews-local` or choose a name such as `.previews-local-studio`. Changing the name creates a separate set.
 
 ### Checking counts after Assisted Culling
 
@@ -40,32 +40,53 @@ On network storage, let copying finish and click **Refresh** to recalculate the 
 
 In the index, `files.<original>.preview` points to the physical WebP file. `display_names.<original>` is a label, such as `IMG_0001.CR3__AI__3gw.webp`. Labels use `AI`, `POZA_AI` (outside the AI picks) or `AI_NIEZNANE` (unknown) and can also reflect the reject flag and rating. Changing stars updates the JSON label while the existing file keeps its physical name.
 
+After export, click **Open folder** to view the contents of the WebP folder in File Explorer, even when the folder is hidden. If the drive stops responding, check your connection and paste the displayed path into File Explorer’s address bar (**Ctrl+L**, **Ctrl+V**, **Enter**). You do not need to export again.
+
+### Reading the result
+
+The first row shows total previews, newly created and up-to-date files, WebP quality and the number verified. The second row uses the saved index.
+
+- **AI shortlist** includes retained AI marks. **Starred** counts photos rated from 1 to 5.
+- **Flagged** counts white pick flags. **Rejected** counts black reject flags. Selecting a photo for export does not set a flag.
+- **Unmarked** counts each photo with none of these four marks on record, including photos outside the catalog. Other groups can overlap. A dash means no data was available for a category. Zero means no matching mark was found in the available data.
+
+The index stores pick (1), reject (−1) or no flag (0) in `lightroom.files.<filename>.flag`. A missing field or `null` means the flag is unknown. Export again to refresh marks without re-encoding current WebP files.
+
+On repeat exports, an unchanged photo in the catalog keeps its last known flag if Lightroom temporarily omits the flag status. Removing the flag explicitly saves `0`. Photos outside the catalog have `flag: null`. A replacement original does not inherit the previous flag. Star ratings (`rating`) and export selection (`selected`) are stored separately. Only the optional flag-based AI source uses picks to determine the shortlist.
+
+### Folder check
+
+Check **Save to** before the first export. There is no earlier index for that set yet. If the catalog, folder or photo list changes after the dialog scan, reopen **Export** and click **Refresh**.
+
+When regenerating an existing set, the plug-in shows the path, counts and up to three names each for added, missing or changed originals. Choose **Update previews** only if you expect the changes. Otherwise choose **Cancel** and check the originals. If no unchanged originals match or the index points to a different photo’s WebP, the plug-in stops. Keep the old set and choose a separate folder for a different session.
+
+The check uses names and available file attributes, including sizes, timestamps and file IDs. It does not need to read every byte of the RAW files. Exports without a dialog use the list provided by Lightroom and a current scan of the folder.
+
 ## Add the plug-in without an installer
 
 1. Keep the complete, prebuilt `PreviewGenerator.lrplugin` folder in a permanent location. It should include both `Info.lua` and `bin\PreviewGeneratorWorker.exe`. The Lua source folder alone does not include the generator.
 2. In Lightroom Classic choose **File → Plug-in Manager → Add**. Select the **entire folder** named `PreviewGenerator.lrplugin`. Leave it in place so Lightroom can continue to load it. A download link is only for obtaining the files.
-3. For the sidebar preset, close Lightroom and copy `ExportPresets\Oryginały RAW + WebP.lrtemplate` from the plug-in into `%APPDATA%\Adobe\Lightroom\Export Presets\Preview Generator`. Keep any existing preset. You can also choose the export destination directly.
+3. For the sidebar preset, close Lightroom and copy `ExportPresets\Oryginały RAW + WebP.lrtemplate` from the plug-in into `%APPDATA%\Adobe\Lightroom\Export Presets\Preview Generator`. Keep any existing preset. Lightroom displays the new preset as **Podglądy WebP**. You can also choose the export destination directly.
 
 Use one installation method. When updating a manually added plug-in, keep the same plug-in path.
 
 ## Install with the EXE
 
 1. Close Lightroom Classic and wait for any active generation to finish.
-2. Run `PreviewGenerator-Setup-1.8.8-x64.exe`. The installer includes the plug-in, generator and codecs. The installer and updater require Windows .NET Framework 4.8.
+2. Run `PreviewGenerator-Setup-1.8.16-x64.exe`. It includes the plug-in, generator and codecs. Setup and the updater require .NET Framework 4.8.
 3. Open **File → Export**. Setup installs the preset in your Windows profile.
 
 Setup installs the plug-in for the current user at `%APPDATA%\Adobe\Lightroom\Modules\PreviewGenerator.lrplugin`. If the menu is missing, open **File → Plug-in Manager** and check whether Preview Generator is enabled. If it is missing, click **Add** and select the entire `PreviewGenerator.lrplugin` folder. [Adobe instructions](https://helpx.adobe.com/lightroom-classic/desktop/export-photos/export-presets-settings-plug-ins.html)
 
-## Optional copies of originals with WebP previews
+## Reading the index
 
-1. Start with a separate source folder containing four test RAW or JPEG files. Select two originals in Library. Open **File → Export** and choose **Export To → Preview Generator** at the top. Alternatively click the **Oryginały RAW + WebP** preset name, leaving the batch checkbox clear.
-2. Choose **Entire folder + copies** for four WebP previews or **Selected + copies** for two. Both export two originals. **Entire folder + copies** includes rejected and uncatalogued photos. Check before sharing. Enable the rejection check to stop before copying if rejects occur in scope.
-3. In **Entire folder + copies**, set **AI source** based on how you imported the photos, as described above. **Auto from catalog** uses folder matches, while Lightroom copies the current selection.
-4. Set WebP quality (1–100, default 80). Click **Export** and choose a new empty folder. Check the completion dialog. In Explorer turn on **View → Show → Hidden items**. Look for the WebP files and one JSON index under `.previews-local`. Lightroom may write its own XMP sidecars. Use **Retry WebP only** if preview generation failed after copying all originals.
+Open `manifest-00000000000000000001.json` in a UTF-8 editor and search for the full file name, such as `HAY_0027.CR3`. Each section orders the records by original name.
 
-In entire-folder exports `lightroom.files` records selection, ratings and known values of `flag` (1, 0, −1) and `ai`. Missing fields mean unknown. Selected-only exports store selection and ratings.
+- `summary` gives counts. In `lightroom.files`, check `rating` (0–5), `ai`, `flag` and `selected` (the Lightroom selection). A value of `null` means unknown.
+- The top-level `files` section lists the physical WebP under `preview`. The labels under `display_names` can change with ratings.
+- At quality 80 a new preview for `HAY_0027.CR3` ends in `-1600-80-0027.webp`. 1600 is the long-edge limit in pixels. Search for `*0027.webp` in Explorer. Files with the same number have different prefixes. Existing previews retain their paths. Originals without numbers retain technical names.
 
-Virtual copies, conflicting file names and skipped photos prevent a partial selection from being published. If rendering started, keep any files already exported and select a fresh folder to retry.
+Edit ratings in Lightroom. Changing paths, checksums or source identifiers by hand can invalidate the set. Re-exporting may replace manual rating edits. Large indexes reduce indentation to stay within the gallery reader’s 8 MiB limit.
 
 ## Previews for a complete folder
 
@@ -73,7 +94,7 @@ Start with copies of a few photos. The generator has been tested with a simulate
 
 1. In Library, select the keepers from **one folder**. Select originals and leave out virtual copies. After AI culling, select exactly the photos you kept. Preview Generator records the current selection. It cannot infer how you chose the photos.
 2. Open **Preview Generator – Generate previews**. Check the original count, selection, rated photos and destination.
-3. Choose **Generate WebP previews**. By default the first run creates a hidden `.previews-local` folder alongside the originals. Use **Change save location** to pick another parent folder, such as a local destination for photos on a NAS. Use a separate location per session. Choose the same parent folder on future runs.
+3. Choose **Generate WebP previews**. Previews are stored in the hidden `.previews-local` folder alongside the originals.
 4. Click **Run**, then **Open folder**. Keep the WebP files with the single JSON manifest. Preserve separate metadata files in older sets. For older sessions, the plug-in recognizes the existing `.kadrproof-previews` layout with images in `webp`.
 
 For example, if the folder contains 3,000 supported originals and you select 1,000 in Lightroom, a successful run creates 3,000 previews with 1,000 entries marked as selected. Preview Generator reads RAW and JPEG files directly from the folder, including originals outside the catalog. It skips subfolders. New sets use quality 80 and a maximum long edge of 1,600 px. Existing sets keep their original quality. Previews are for choosing frames and do not include Lightroom Develop edits.
@@ -93,12 +114,12 @@ In the index, `selected` records membership in the saved selection. A `rating` o
 ## Troubleshooting
 
 - If decoding fails, copy the file names from the result window. Check access to originals, free space and the NAS connection. Fix the issue and run generation again. An incomplete run does not publish a new selection.
-- If a set is damaged or belongs to another session, select a new, empty parent folder. Keep the old files.
+- If a set is damaged or belongs to another session, keep the old files and enter a new WebP folder name in Export, such as `.previews-local-new`.
 - When reporting a problem, include the error code and incident ID. Use **Show report**, when available, to locate the report for that job. See also [how to save a combined diagnostic report](#local-diagnostics).
 
 ## Upgrading older releases and recovering a swap
 
-- If the detected version is correct, choose **Update** once. If you already have the plug-in and see **Install**, use **Browse** to select its existing directory as shown in Plug-in Manager. Close any older installer before starting 1.8.8.
+- If the detected version is correct, choose **Update** once. If you already have the plug-in and see **Install**, use **Browse** to select its existing directory as shown in Plug-in Manager. Close any older installer before starting 1.8.16.
 - The 0.1.0 folder was named **HayFoto.lrplugin**. Setup detects it beside the suggested **PreviewGenerator.lrplugin** destination. If both exist, check the active path in Lightroom. Setup keeps the two copies separate.
 - Setup checks the previous plug-in, moves the directory to a sibling **PreviewGenerator-….previous** folder and verifies the backup before installing the new files. Select **Open backup** after the upgrade. This backup covers the plug-in only. Photos, the Lightroom catalog and external presets are outside its scope.
 - If the swap was interrupted, close Lightroom, run the same installer again and use the proposed path. Setup restores the previous plug-in and resumes the upgrade or verifies the completed swap. If files changed and verification fails, keep both folders, the recovery journal and the error code and incident ID.
@@ -106,13 +127,13 @@ In the index, `selected` records membership in the saved selection. A `rating` o
 
 ## Future updates
 
-Open **Library → Plug-in Extras → Preview Generator – Check for updates (1.8.8)**. The menu shows the loaded version. A successful check also shows the version available on the public GitHub channel. For `LR_UPDATE_VERSION_MISMATCH`, restart Lightroom and check the plug-in path in Plug-in Manager. A connection error leaves the online version unknown. Copy the code and incident ID and open the report when available.
+Open **Library → Plug-in Extras → Preview Generator – Check for updates (1.8.16)**. The menu shows the loaded version. A successful check also shows the version available on the public GitHub channel. For `LR_UPDATE_VERSION_MISMATCH`, restart Lightroom and check the plug-in path in Plug-in Manager. A connection error leaves the online version unknown. Copy the code and incident ID and open the report when available.
 
 Checks no longer require Lightroom to write a request file. The worker still needs an accessible temporary directory to respond and to process preview jobs. You can retry failed checks on the same day.
 
 ### Update window
 
-Choose **Library → Plug-in Extras → Preview Generator – Check for updates (1.8.8)**. If a newer release is available, choose **Update**. The Windows window shows bytes downloaded, signature verification, extraction and installation. The optional daily check only notifies you.
+Choose **Library → Plug-in Extras → Preview Generator – Check for updates (1.8.16)**. If a newer release is available, choose **Update**. The Windows window shows bytes downloaded, signature verification, extraction and installation. The optional daily check only notifies you.
 
 When prompted, save your work and close Lightroom Classic. Let any preview jobs finish. The updater waits for up to 24 hours. You can cancel until the file swap starts. Reopen Lightroom after the success message. Windows can stay running.
 
@@ -131,6 +152,16 @@ When prompted, save your work and close Lightroom Classic. Let any preview jobs 
 Version 0.1.0 appears separately as **HayFoto**. For a manually added copy, select that entry only in Plug-in Manager and choose **Remove**. If the folder is already gone from Modules, restart Lightroom and check again.
 
 ## Local diagnostics
+
+### Generation time
+
+The generator automatically selects 1 to 6 workers to prepare photos, based on the processor and available memory. Final checks run separately on up to 4 files at a time. Writes remain ordered. If an embedded preview is unavailable, the generator processes one full sensor image at a time to limit memory use.
+
+Creating a new WebP reads the entire source file. Network throughput can limit speed on shared drives. Export to the same subfolder after changing ratings or flags to reuse current WebP files.
+
+In the job report, check `counts.decode_workers` and `counts.verify_workers`. Under `phases`, `run_job.elapsed_ms` measures elapsed worker time. `verify_sources` and `verify_webp` break down the final checks. `read_source` and `generate_webp` sum time across threads and can exceed the elapsed job time.
+
+### Investigating errors
 
 When Lightroom passes an empty list during an export at source, the plug-in can recheck the selection from the confirmed export dialog once within two minutes. If the selection changed, a filter is detected or confirmation is missing, reopen Export, verify the folder and wait for the counters.
 

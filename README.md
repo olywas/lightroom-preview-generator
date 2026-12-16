@@ -6,7 +6,7 @@
 Windows x64 &nbsp;·&nbsp; Lightroom Classic 15 &nbsp;·&nbsp; Polski / English</p>
 
 <p align="center">
-  <a href="https://github.com/olywas/lightroom-preview-generator/releases/download/v1.8.8/PreviewGenerator-Setup-1.8.8-x64.exe"><strong>Pobierz 1.8.8 dla Windows</strong></a> &nbsp;·&nbsp;
+  <a href="https://github.com/olywas/lightroom-preview-generator/releases/download/v1.8.16/PreviewGenerator-Setup-1.8.16-x64.exe"><strong>Pobierz 1.8.16 dla Windows</strong></a> &nbsp;·&nbsp;
   <a href="integrations/lightroom/README.md">Instalacja i obsługa</a> &nbsp;·&nbsp;
   <a href="integrations/lightroom/README.en.md">English guide</a> &nbsp;·&nbsp;
   <a href="CHANGELOG.md">Co nowego</a> &nbsp;·&nbsp;
@@ -15,17 +15,21 @@ Windows x64 &nbsp;·&nbsp; Lightroom Classic 15 &nbsp;·&nbsp; Polski / English<
 
 ---
 
-Zaznacz jedno zdjęcie z sesji i otwórz **Plik → Eksportuj… → Eksportuj do → Preview Generator**. W trybie **U źródła, bez kopii** powstaną podglądy wszystkich obsługiwanych RAW i JPEG z tego folderu. Oryginały pozostaną na miejscu.
+W wersji 1.8.16 zaznacz jedno zdjęcie z sesji i otwórz **Plik → Eksportuj… → Eksportuj do → Preview Generator**. Wtyczka zapisuje wyłącznie WebP i indeks JSON w podfolderze przy oryginałach.
 
-> **Przed udostępnieniem sprawdź zakres.** Cały folder obejmuje również odrzucone i niezaimportowane zdjęcia. Jeżeli chcesz wyeksportować podglądy wyłącznie zaznaczonych kadrów, wybierz **Zaznaczone z kopiami** i osobny folder docelowy.
+> **Przed udostępnieniem sprawdź zakres w galerii.** Generator obejmuje również odrzucone i niezaimportowane zdjęcia z tego folderu.
 
 ## Pierwsze uruchomienie
 
-1. Pobierz [instalator dla Windows x64](https://github.com/olywas/lightroom-preview-generator/releases/download/v1.8.8/PreviewGenerator-Setup-1.8.8-x64.exe). Otwórz EXE i sprawdź wskazany folder. Jeśli masz starszą wersję, wskaż dotychczasową wtyczkę. Instalator poczeka na zamknięcie Lightrooma i zachowa kopię poprzedniej wersji.
-2. W Lightroomie wybierz **Plik → Eksportuj…** (Ctrl+Shift+E), a następnie **Preview Generator** w polu **Eksportuj do**. Preset **Oryginały RAW + WebP** domyślnie przygotowuje podglądy u źródła, bez kopiowania oryginałów.
-3. Sprawdź zakres, miejsce zapisu i jakość WebP. Jeśli kopiujesz oryginały, wskaż pusty folder. Kliknij **Eksportuj**. Po zakończeniu sprawdź liczbę podglądów.
+1. Uruchom pobrany instalator 1.8.16 i sprawdź wskazany folder. Jeśli masz starszą wersję, wskaż dotychczasową wtyczkę. Instalator poczeka na zamknięcie Lightrooma i zachowa kopię poprzedniej wersji.
+2. W Lightroomie wybierz **Plik → Eksportuj…** (Ctrl+Shift+E), a następnie **Preview Generator** w polu **Eksportuj do**. Preset **Podglądy WebP** przygotowuje podglądy przy oryginałach.
+3. Sprawdź liczbę zdjęć, nazwę podfolderu i jakość WebP. Kliknij **Eksportuj**. Po zakończeniu sprawdź wynik.
 
 ## Jak odczytać liczniki
+
+Po eksporcie pierwszy rząd pokazuje wszystkie podglądy, nowe i aktualne pliki, jakość WebP oraz liczbę sprawdzonych podglądów. Drugi podsumowuje oznaczenia zapisane w indeksie. **Z flagą** oznacza białą flagę wyboru w Lightroomie. **Bez oznaczeń** obejmuje zdjęcia bez zapisanej preselekcji AI, gwiazdek, flagi wyboru ani odrzucenia, również spoza katalogu. Kreska oznacza brak danych dla całej kategorii.
+
+W oknie przed eksportem zobaczysz także dane o folderze i katalogu.
 
 | Licznik | Przykład | Znaczenie |
 | --- | ---: | --- |
@@ -53,20 +57,22 @@ Wybierz **Biblioteka → Dodatki do wtyczki → Preview Generator – Sprawdź a
 
 ## Gdzie trafiają zdjęcia
 
-Nowe zestawy powstają w ukrytym podfolderze `.previews-local`. Możesz wskazać inny dysk lub osobny katalog docelowy. Dla każdej sesji zachowaj oddzielny folder.
+Nowe zestawy powstają w ukrytym podfolderze `.previews-local` w folderze ze zdjęciami. Można nadać podfolderowi własną nazwę z przyrostkiem, np. `.previews-local-studio`.
 
 - **WebP** · dłuższy bok do 1600 px, jakość 1–100 w eksporcie, domyślnie 80.
 - **Jeden plik JSON** · `manifest-00000000000000000001.json` łączy nazwy oryginałów z WebP, zaznaczeniem i ocenami. Starsze zestawy zachowują swój format.
 
-Lightroom może dołączyć własny XMP do kopii RAW. Wtyczka go zachowuje. Jeśli zapis oryginałów zakończył się pomyślnie, a podglądy się nie udały, użyj **Ponów tylko WebP** w oknie błędu. [Instrukcja krok po kroku](integrations/lightroom/README.md#opcjonalne-kopiowanie-wybranych-oryginałów-z-webp)
+Dla `HAY_0027.CR3` możesz wyszukać nowy podgląd po `*0027.webp`. W indeksie pole `files["HAY_0027.CR3"].preview` wskazuje dokładny plik. Wcześniejsze zestawy zachowują swoje nazwy. [Jak czytać indeks](integrations/lightroom/README.md#jak-czytać-indeks)
 
 Generowanie działa lokalnie i nie wymaga logowania. Wtyczka nie publikuje galerii ani zdjęć.
 
 ## English
 
-[Download for Windows x64](https://github.com/olywas/lightroom-preview-generator/releases/download/v1.8.8/PreviewGenerator-Setup-1.8.8-x64.exe) · [Installation and usage](integrations/lightroom/README.en.md)
+[Download 1.8.16 for Windows x64](https://github.com/olywas/lightroom-preview-generator/releases/download/v1.8.16/PreviewGenerator-Setup-1.8.16-x64.exe) · [Installation and usage](integrations/lightroom/README.en.md)
 
-Open **File → Export → Export To → Preview Generator**. **At source, no copies** creates WebP previews of all supported photos in one folder, including rejects and uncatalogued originals. Use **Selected + copies** with a separate destination to export previews of only the selected photos. **In catalog** counts matching originals. **AI shortlist** can reflect a partial import after culling. If you imported only part of the folder for another reason, pick **Keep existing marks**. [Local diagnostic reports](integrations/lightroom/README.en.md#local-diagnostics)
+In version 1.8.16 open **File → Export → Export To → Preview Generator**. The plug-in creates WebP previews of all supported photos in one folder, including rejects and uncatalogued originals. It writes one JSON index and leaves the originals in place. **In catalog** counts matching originals. **AI shortlist** can reflect a partial import after culling. If you imported only part of the folder for another reason, pick **Keep existing marks**. [Local diagnostic reports](integrations/lightroom/README.en.md#local-diagnostics)
+
+After export, the first row shows preview totals, new and up-to-date files, quality and verified previews. The second row shows the saved AI shortlist, star ratings, pick and reject flags, and photos with no recorded marks. A dash means no data was available for that category.
 
 ## Dla programistów
 
