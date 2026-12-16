@@ -619,7 +619,7 @@ pub fn lightroom_observed(
         }) {
             summary.available_output = Some((current.quality, images.path.clone()));
         }
-        record_failures(&output, &mut summary, &failures);
+        record_failures(&output, &mut summary, &failures, ReportPolicy::Session);
         return Ok(summary);
     }
 

@@ -478,7 +478,7 @@ fn run_batch(
             Err(error) => failures.push(error),
         }
     }
-    record_failures(&output, &mut summary, &failures);
+    record_failures(&output, &mut summary, &failures, ReportPolicy::Session);
     Ok(summary)
 }
 
@@ -604,12 +604,22 @@ fn collect_previews(
     Ok((files, failures))
 }
 
-fn record_failures(output: &Directory, summary: &mut Summary, failures: &[Diagnostic]) {
+enum ReportPolicy {
+    Session,
+    Temporary,
+}
+
+fn record_failures(
+    output: &Directory,
+    summary: &mut Summary,
+    failures: &[Diagnostic],
+    policy: ReportPolicy,
+) {
     if !failures.is_empty() {
         summary
             .errors
             .extend(failures.iter().map(Diagnostic::display));
-        match write_report(output, summary, failures) {
+        match write_report(output, summary, failures, policy) {
             Ok(path) => summary.report_path = Some(path),
             Err(error) => summary.errors.push(error.display()),
         }
@@ -1325,10 +1335,77 @@ fn json_bytes(value: &impl Serialize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
+// Only the shared Lightroom TEMP directory rotates. Session reports remain immutable.
+fn reserve_temporary_report(dir: &Directory, incoming: u64) -> io::Result<()> {
+    let mut entries = Vec::new();
+    let mut bytes = incoming;
+    for item in fs::read_dir(&dir.path)? {
+        let item = item?;
+        if entries.len() >= MAX_REPORTS * 2 || incoming > MAX_REPORT_BYTES {
+            return Ok(()); // Leave unexpected contents alone. Normal limits still apply.
+        }
+        let info = item.metadata()?;
+        bytes = bytes.saturating_add(info.len());
+        entries.push((info.modified()?, item.path(), info.len()));
+    }
+    let mut count = entries.len();
+    entries.sort_unstable();
+    let mut owned = Vec::new();
+    for (_, path, size) in entries {
+        if count < MAX_REPORTS && bytes <= MAX_REPORT_BYTES {
+            break;
+        }
+        let Some(id) = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .and_then(|n| n.strip_prefix("report-"))
+            .and_then(|n| n.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        if id.split('-').count() != 3
+            || !id.split('-').all(|part| {
+                !part.is_empty() && part.len() <= 32 && part.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+            || size > MAX_REPORT_BYTES
+        {
+            continue;
+        }
+        let Ok(file) = storage::open_for_cleanup(&path) else {
+            continue;
+        };
+        if file.metadata()?.len() != size {
+            continue;
+        }
+        let Ok(row) = serde_json::from_reader::<_, serde_json::Value>(&file) else {
+            continue;
+        };
+        if row["schema"] == "kadrproof-report"
+            && row["component"] == "engine"
+            && row["version"].is_string()
+            && row["utc_unix_seconds"].is_u64()
+            && row["failed"].is_u64()
+            && row["errors"].is_array()
+        {
+            owned.push(file);
+            count -= 1;
+            bytes -= size;
+        }
+    }
+    // Don't sacrifice old reports if unknown files alone prevent a new one.
+    if count < MAX_REPORTS && bytes <= MAX_REPORT_BYTES {
+        for file in owned {
+            storage::delete_file(&file)?;
+        }
+    }
+    Ok(())
+}
+
 fn write_report(
     output: &Directory,
     summary: &Summary,
     errors: &[Diagnostic],
+    policy: ReportPolicy,
 ) -> Result<PathBuf, Diagnostic> {
     let report_write_error = |error: io::Error| {
         Diagnostic::new(
@@ -1364,6 +1441,9 @@ fn write_report(
         .map_err(io::Error::other)
         .map_err(report_write_error)?;
     let mut bytes = payload.len() as u64;
+    if matches!(policy, ReportPolicy::Temporary) {
+        reserve_temporary_report(&directory, bytes).map_err(report_write_error)?;
+    }
     // The session lock serializes publishers. Budget existing entries conservatively, including
     // incomplete staging files. Their names alone cannot prove that they may be overwritten.
     for (index, entry) in fs::read_dir(&directory.path)

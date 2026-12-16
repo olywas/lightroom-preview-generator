@@ -195,6 +195,85 @@ fn sanitize(input: &Value) -> Value {
     out
 }
 
+fn sanitize_counts(input: &Value) -> Value {
+    let mut counts = sanitize(input);
+    for key in [
+        "renditionCount",
+        "renditionRows",
+        "sessionPhotoCount",
+        "skipRenderCount",
+        "dialogSelectedCount",
+        "activeSelectedCount",
+        "sourceMode",
+        "sourceDestination",
+        "collisionRename",
+        "useSubfolder",
+        "originalFormat",
+        "filterPresent",
+        "snapshotMatched",
+        "selectionRecovered",
+        "exportFailed",
+    ] {
+        if let Some(value) = input[key]
+            .as_u64()
+            .filter(|value| *value <= i32::MAX as u64)
+        {
+            counts[key] = value.into();
+        }
+    }
+    counts
+}
+
+fn lightroom_version(value: &str) -> bool {
+    let parts = value.split('.');
+    value == "unknown"
+        || (value.len() <= 32
+            && (2..=4).contains(&parts.clone().count())
+            && parts
+                .into_iter()
+                .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())))
+}
+
+fn add_lightroom_counts(input: &Value, counts: &mut Value) {
+    for (keys, max) in [
+        (
+            &[
+                "sourcePathLength",
+                "targetPathLength",
+                "sourceDepth",
+                "targetDepth",
+                "sdkLine",
+            ][..],
+            i32::MAX as u64,
+        ),
+        (
+            &[
+                "sourceUnc",
+                "targetUnc",
+                "sourceNonAscii",
+                "targetNonAscii",
+                "sourceDrive",
+                "targetDrive",
+                "defaultPreviewFolder",
+                "sdkException",
+            ][..],
+            1,
+        ),
+    ] {
+        for key in keys {
+            if let Some(value) = input[*key].as_u64().filter(|value| *value <= max) {
+                counts[*key] = value.into();
+            }
+        }
+    }
+    if let Some(reason) = input["sdkReason"]
+        .as_u64()
+        .filter(|reason| (1..=7).contains(reason))
+    {
+        counts["sdkReason"] = reason.into();
+    }
+}
+
 fn event(raw: &[u8], id: Option<&str>) -> Option<Value> {
     let source: Value = serde_json::from_slice(raw).ok()?;
     let mut row = sanitize(&source);
@@ -216,10 +295,21 @@ fn event(raw: &[u8], id: Option<&str>) -> Option<Value> {
         None if row["component"] == LIGHTROOM && row["code"].is_string() => {}
         _ => return None,
     }
-    for field in ["counts", "statuses"] {
-        if source[field].is_object() {
-            row[field] = sanitize(&source[field]);
+    if source["counts"].is_object() {
+        row["counts"] = sanitize_counts(&source["counts"]);
+        if id.is_none() {
+            add_lightroom_counts(&source["counts"], &mut row["counts"]);
         }
+    }
+    if id.is_none()
+        && let Some(version) = source["lightroom_version"]
+            .as_str()
+            .filter(|version| lightroom_version(version))
+    {
+        row["lightroom_version"] = version.into();
+    }
+    if source["statuses"].is_object() {
+        row["statuses"] = sanitize(&source["statuses"]);
     }
     if let Some(errors) = source["errors"].as_array() {
         row["errors"] = Value::Array(errors.iter().take(8).map(sanitize).collect());
@@ -238,6 +328,191 @@ fn event(raw: &[u8], id: Option<&str>) -> Option<Value> {
         }
     }
     Some(row)
+}
+
+type Guidance = (&'static str, &'static str);
+
+fn sdk_guidance(reason: u64) -> Option<Guidance> {
+    Some(match reason {
+        1 => (
+            "Przerwanie lub anulowanie operacji.",
+            "Otwórz ponownie okno Eksport i spróbuj jeszcze raz.",
+        ),
+        2 => (
+            "Odmowa dostępu.",
+            "Sprawdź uprawnienia do odczytu oryginałów i zapisu w folderze docelowym.",
+        ),
+        3 => (
+            "Wykryto blokadę pliku lub folderu.",
+            "Zamknij inne zadania korzystające z tego folderu i ponów eksport.",
+        ),
+        4 => (
+            "Brakuje pliku lub folderu.",
+            "Sprawdź, czy oryginały i folder docelowy są dostępne w Lightroomie.",
+        ),
+        5 => (
+            "Przekroczono czas oczekiwania.",
+            "Sprawdź połączenie z dyskiem i ponów eksport, gdy będzie dostępny.",
+        ),
+        6 => (
+            "Lightroom odrzucił argument przekazany do SDK.",
+            "Otwórz ponownie okno Eksport i sprawdź ustawienia eksportu.",
+        ),
+        7 => (
+            "Inny błąd SDK.",
+            "Otwórz ponownie okno Eksport. Jeśli błąd się powtórzy, przekaż raport do pomocy technicznej.",
+        ),
+        _ => return None,
+    })
+}
+
+fn lightroom_error(row: &Value) -> Value {
+    let (explanation, mut next_step) = match row["code"].as_str().unwrap_or_default() {
+        "LR_SELECTION_EMPTY" => (
+            "Lightroom przekazał pustą sesję eksportu.",
+            "Zaznacz oryginały z jednego folderu i ponownie otwórz okno Eksport.",
+        ),
+        "LR_EXPORT_SOURCE_UNVERIFIED" => (
+            "Lightroom przekazał pustą sesję eksportu i nie udało się potwierdzić folderu źródłowego.",
+            "Otwórz Eksport, wybierz Preview Generator i kliknij „Odśwież”. Poczekaj na liczniki przed eksportem.",
+        ),
+        "LR_EXPORT_SOURCE_FILTERED" => (
+            "Lightroom przekazał pustą sesję przy włączonym filtrze eksportu.",
+            "Sprawdź filtry w oknie Eksport i ponów próbę.",
+        ),
+        "LR_EXPORT_SOURCE_NO_ACTIVE" => (
+            "Lightroom nie wskazał aktywnego zdjęcia.",
+            "Kliknij jeden oryginał w Bibliotece i otwórz ponownie okno Eksport.",
+        ),
+        "LR_EXPORT_SOURCE_SELECTION_INCOMPLETE" => (
+            "Lightroom nie przekazał pełnego zaznaczenia zdjęć.",
+            "Zaznacz ponownie oryginały z jednego folderu i ponów eksport.",
+        ),
+        "LR_EXPORT_SKIP_RENDER_FAILED" => (
+            "Lightroom nie potwierdził pominięcia renderowania wszystkich zdjęć.",
+            "Otwórz ponownie okno Eksport i spróbuj jeszcze raz.",
+        ),
+        "LR_EXPORT_PROGRESS_UNAVAILABLE" => (
+            "Lightroom nie uruchomił paska postępu eksportu.",
+            "Otwórz ponownie okno Eksport i spróbuj jeszcze raz.",
+        ),
+        "LR_EXPORT_PREVIEW_DIRECTORY_INVALID" => (
+            "Nazwa folderu podglądów jest nieprawidłowa.",
+            "Użyj domyślnej nazwy .previews-local i ponów eksport.",
+        ),
+        "LR_EXPORT_FOLDER_PATH_MISMATCH" => (
+            "Lightroom zwrócił różne ścieżki folderu źródłowego.",
+            "Sprawdź mapowanie dysku i wybierz zdjęcia z jednego folderu.",
+        ),
+        "LR_EXPORT_OUTPUT_MISSING"
+        | "LR_EXPORT_RENDER_PARTIAL"
+        | "LR_EXPORT_RENDER_INTERRUPTED"
+        | "LR_EXPORT_NO_OUTPUT" => (
+            "Lightroom nie zwrócił kompletu wyeksportowanych oryginałów.",
+            "Sprawdź dostęp do oryginałów i ponów eksport do nowego folderu.",
+        ),
+        _ => (
+            "Lightroom przerwał eksport.",
+            "Sprawdź dostęp do oryginałów i zapisu w folderze docelowym, a następnie ponów eksport.",
+        ),
+    };
+    let mut error = row.clone();
+    if let Some((reason, hint)) = row["counts"]["sdkReason"].as_u64().and_then(sdk_guidance) {
+        error["sdk_reason"] = reason.into();
+        next_step = hint;
+    }
+    error["explanation"] = explanation.into();
+    error["next_step"] = next_step.into();
+    error
+}
+
+fn windows_guidance(code: i64) -> Option<Guidance> {
+    Some(match code {
+        2 | 3 => (
+            "Windows nie znalazł pliku lub folderu.",
+            "Sprawdź dostępność oryginałów i folderu docelowego.",
+        ),
+        5 => (
+            "Windows odmówił dostępu do pliku lub folderu.",
+            "Sprawdź uprawnienia do tworzenia i zmiany nazw plików w folderze docelowym.",
+        ),
+        32 | 33 => (
+            "Windows zgłosił blokadę pliku.",
+            "Zamknij inne zadania używające folderu docelowego i ponów operację.",
+        ),
+        39 | 112 => (
+            "Windows zgłosił brak miejsca na dysku.",
+            "Zwolnij miejsce lub sprawdź limit zapisu na dysku docelowym.",
+        ),
+        123 | 206 => (
+            "Windows odrzucił nazwę pliku lub folderu.",
+            "Wybierz folder docelowy z krótszą ścieżką i poprawnymi nazwami.",
+        ),
+        1460 => (
+            "Windows przekroczył czas oczekiwania.",
+            "Sprawdź połączenie z dyskiem docelowym i ponów operację.",
+        ),
+        _ => return None,
+    })
+}
+
+fn worker_guidance(code: &str) -> Option<Guidance> {
+    match code {
+        "LR_DESTINATION_LOCKED" => windows_guidance(32),
+        "LR_DESTINATION_ACCESS_DENIED" => windows_guidance(5),
+        "LR_DESTINATION_FULL" => windows_guidance(112),
+        "LR_SELECTION_EMPTY" | "LR_SOURCE_EMPTY" => Some((
+            "Nie znaleziono obsługiwanych zdjęć w przekazanym zestawie.",
+            "Zaznacz dostępne oryginały RAW lub JPEG z jednego folderu i ponów operację.",
+        )),
+        "LR_DESTINATION_WRITE_FAILED"
+        | "LR_SELECTION_WRITE"
+        | "KADR_OUTPUT_WRITE"
+        | "KADR_REPORT_WRITE" => Some((
+            "Moduł nie zapisał wyników.",
+            "Sprawdź dostęp do folderu docelowego, uprawnienia do zapisu i wolne miejsce.",
+        )),
+        "LR_OUTPUT_UNVERIFIED" | "KADR_OUTPUT_VERIFY" | "KADR_MANIFEST_INVALID" => Some((
+            "Moduł nie potwierdził kompletności wyników.",
+            "Sprawdź dostęp do folderu docelowego i ponów operację w nowym, pustym folderze.",
+        )),
+        "KADR_SESSION_BUSY" => Some((
+            "Inne zadanie używa folderu docelowego.",
+            "Poczekaj na jego zakończenie, a następnie ponów operację.",
+        )),
+        _ => None,
+    }
+}
+
+fn worker_error(row: &Value) -> Value {
+    let (explanation, next_step) = row["errors"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find_map(|error| error["os_code"].as_i64().and_then(windows_guidance))
+        .or_else(|| {
+            row["communication_errors"]
+                .as_object()
+                .into_iter()
+                .flat_map(|errors| errors.values())
+                .find_map(|value| value.as_i64().and_then(windows_guidance))
+        })
+        .or_else(|| row["code"].as_str().and_then(worker_guidance))
+        .or_else(|| {
+            row["errors"].as_array().into_iter().flatten().find_map(|error| {
+                error["cause_code"].as_str().and_then(worker_guidance)
+                    .or_else(|| error["code"].as_str().and_then(worker_guidance))
+            })
+        })
+        .unwrap_or((
+            "Moduł nie dokończył operacji.",
+            "Sprawdź dostęp do oryginałów i folderu docelowego. Jeśli błąd się powtórzy, przekaż raport do pomocy technicznej.",
+        ));
+    json!({
+        "job_id":row["job_id"], "unix_time":row["unix_time"], "code":row["code"],
+        "errors":row["errors"], "communication_errors":row["communication_errors"],
+        "explanation":explanation, "next_step":next_step
+    })
 }
 
 fn snapshot(dir: &Path, id: &str) -> io::Result<Vec<u8>> {
@@ -318,18 +593,30 @@ fn snapshot(dir: &Path, id: &str) -> io::Result<Vec<u8>> {
     }
     skipped += events.len() - kept;
     events.drain(..events.len() - kept);
-    let last_failure = events.iter().rev().find(|row| row["status"] == "ERROR");
-    let last_error = last_failure.map(|row| {
-        json!({
-            "job_id":row["job_id"], "unix_time":row["unix_time"], "code":row["code"],
-            "errors":row["errors"], "communication_errors":row["communication_errors"]
+    let last_worker_error = events
+        .iter()
+        .rev()
+        .find(|row| row["component"] == COMPONENT && row["status"] == "ERROR")
+        .map(worker_error);
+    let last_lightroom_error = events
+        .iter()
+        .rev()
+        .find(|row| {
+            row["component"] == LIGHTROOM
+                && ((row["stage"] == "export" && row["code"] == "LR_SELECTION_EMPTY")
+                    || (matches!(row["stage"].as_str(), Some("export" | "progress"))
+                        && row["counts"]["exportFailed"] == 1
+                        && row["code"]
+                            .as_str()
+                            .is_some_and(|code| code.starts_with("LR_"))))
         })
-    });
+        .map(lightroom_error);
     let mut snapshot = json!({
         "schema":SCHEMA,"report_id":id,"version":env!("CARGO_PKG_VERSION"),
         "unix_time":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
         "platform":std::env::consts::OS,"arch":std::env::consts::ARCH,
-        "events":events,"skipped":skipped,"last_worker_error":last_error
+        "events":events,"skipped":skipped,"last_worker_error":last_worker_error,
+        "last_lightroom_error":last_lightroom_error
     });
     loop {
         let bytes = serde_json::to_vec_pretty(&snapshot)?;

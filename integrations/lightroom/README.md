@@ -1,18 +1,18 @@
 # Preview Generator do Lightroom Classic
 
-**Polski** · [English](README.en.md) · 1.8.7 dla Windows x64 i Lightroom Classic 15
+**Polski** · [English](README.en.md) · 1.8.8 dla Windows x64 i Lightroom Classic 15
 
 Wtyczka tworzy podglądy WebP eksportowanych zdjęć albo całego folderu. Osobno zapisuje zaznaczenie i gwiazdki z katalogu Lightrooma. Wszystko zostaje na wybranym dysku. Możesz pracować bez połączenia z internetem i bez konta w panelu strony.
 
-[Pobierz wersję 1.8.7 dla Windows x64](https://github.com/olywas/lightroom-preview-generator/releases/tag/v1.8.7)
+[Pobierz wersję 1.8.8 dla Windows x64](https://github.com/olywas/lightroom-preview-generator/releases/tag/v1.8.8)
 
-## Instalacja i aktualizacja do 1.8.7
+## Instalacja i aktualizacja do 1.8.8
 
-Uruchom **PreviewGenerator-Setup-1.8.7-x64.exe** z wydania na GitHubie. Ten sam plik obsługuje nową instalację, aktualizację i naprawę. Możesz przejść od razu z pierwszego wydania HayFoto 0.1.0 lub Preview Generator 0.1.1 i 0.1.2. Stary aktualizator nie musi działać.
+Uruchom **PreviewGenerator-Setup-1.8.8-x64.exe** z wydania na GitHubie. Ten sam plik obsługuje nową instalację, aktualizację i naprawę. Możesz przejść od razu z pierwszego wydania HayFoto 0.1.0 lub Preview Generator 0.1.1 i 0.1.2. Stary aktualizator nie musi działać.
 
-1. Uruchom instalator 1.8.7. Sprawdź folder i numer wykrytej wersji. Przy wtyczce dodanej ręcznie wybierz dotychczasowy folder z **Plik → Menedżer wtyczek**. Wskazanie nowej ścieżki oznacza osobną instalację.
+1. Uruchom instalator 1.8.8. Sprawdź folder i numer wykrytej wersji. Przy wtyczce dodanej ręcznie wybierz dotychczasowy folder z **Plik → Menedżer wtyczek**. Wskazanie nowej ścieżki oznacza osobną instalację.
 2. Kliknij **Aktualizuj**. Dla tej samej wersji zobaczysz **Napraw**, a dla nowej instalacji **Zainstaluj**. Przy kolejnych aktualizacjach z podpisanego kanału wybierz **Biblioteka → Dodatki do wtyczki → Preview Generator – Sprawdź aktualizacje → Aktualizuj**. Ta zgoda wystarczy. Okno samo pobierze i sprawdzi pakiet.
-3. Na prośbę instalatora zapisz pracę, dokończ generowanie podglądów i zamknij Lightroom Classic. Pozostaw okno instalatora otwarte. Wznowi pracę automatycznie. Możesz anulować przed podmianą plików. Po komunikacie **Zainstalowano wersję 1.8.7** otwórz Lightroom ponownie i sprawdź wersję w Menedżerze wtyczek.
+3. Na prośbę instalatora zapisz pracę, dokończ generowanie podglądów i zamknij Lightroom Classic. Pozostaw okno instalatora otwarte. Wznowi pracę automatycznie. Możesz anulować przed podmianą plików. Po komunikacie **Zainstalowano wersję 1.8.8** otwórz Lightroom ponownie i sprawdź wersję w Menedżerze wtyczek.
 
 W razie przerwania podmiany uruchom ponownie ten sam instalator. Po przerwaniu aktualizacji uruchomionej z wtyczki możesz użyć programu odzyskiwania opisanego niżej. Zachowaj folder kopii obok wtyczki oraz kod i ID z okna. Jeżeli wydanie zmieniło się po zatwierdzeniu, sprawdź aktualizacje ponownie. Instalator EXE nie ma podpisu Authenticode. Podpis CMS chroni paczki automatycznych aktualizacji.
 
@@ -51,7 +51,7 @@ Użyj jednej metody. Aktualizując wtyczkę dodaną ręcznie, zachowaj jej dotyc
 ## Instalacja z użyciem EXE
 
 1. Zamknij Lightroom Classic i poczekaj na zakończenie generowania.
-2. Uruchom `PreviewGenerator-Setup-1.8.7-x64.exe`. Instalator zawiera wtyczkę, generator oraz kodeki. Instalator i aktualizator wymagają systemowego .NET Framework 4.8.
+2. Uruchom `PreviewGenerator-Setup-1.8.8-x64.exe`. Instalator zawiera wtyczkę, generator oraz kodeki. Instalator i aktualizator wymagają systemowego .NET Framework 4.8.
 3. Otwórz Lightroom Classic i wybierz **Plik → Eksportuj…**. Instalator dodaje preset do standardowego katalogu ustawień eksportu bieżącego użytkownika.
 
 Wtyczka jest instalowana dla bieżącego użytkownika w `%APPDATA%\Adobe\Lightroom\Modules\PreviewGenerator.lrplugin`. Jeśli menu nie widać, otwórz **Plik → Menedżer wtyczek** (File → Plug-in Manager) i sprawdź, czy Preview Generator jest włączona. Jeśli jej brakuje, użyj **Dodaj** i wskaż cały folder `PreviewGenerator.lrplugin`. [Instrukcja Adobe](https://helpx.adobe.com/pl/lightroom-classic/desktop/export-photos/export-presets-settings-plug-ins.html)
@@ -102,7 +102,7 @@ W spisie `selected` oznacza przynależność do selekcji. Pole `rating` to ocena
 
 ## Aktualizacja starej wtyczki i odzyskiwanie
 
-- Gdy widzisz **Aktualizuj** i poprawną wersję źródłową, kliknij przycisk raz. Jeżeli wtyczka jest już w Lightroomie, a widzisz **Zainstaluj**, użyj **Wybierz folder** i wskaż jej katalog z Menedżera wtyczek. W razie błędu starego instalatora zamknij jego okno i uruchom 1.8.7.
+- Gdy widzisz **Aktualizuj** i poprawną wersję źródłową, kliknij przycisk raz. Jeżeli wtyczka jest już w Lightroomie, a widzisz **Zainstaluj**, użyj **Wybierz folder** i wskaż jej katalog z Menedżera wtyczek. W razie błędu starego instalatora zamknij jego okno i uruchom 1.8.8.
 - Stara nazwa **HayFoto.lrplugin** dotyczy 0.1.0. Instalator wykrywa ten folder także obok proponowanej lokalizacji **PreviewGenerator.lrplugin**. Ten drugi folder będzie docelowy. Jeśli oba już istnieją, sprawdź aktywną ścieżkę w Lightroomie. Instalator nie scala obu kopii.
 - Instalator sprawdza zawartość, przenosi poprzedni katalog w całości do **PreviewGenerator-….previous** obok wtyczki i weryfikuje zachowaną kopię przed wstawieniem nowej wersji. **Otwórz kopię** pokazuje ten katalog po udanej aktualizacji. Kopia dotyczy wtyczki. Zdjęcia, katalog Lightrooma i presety zewnętrzne pozostają poza nią.
 - Po przerwanej podmianie zamknij Lightroom, uruchom ten sam EXE i użyj wskazanego przez instalator folderu. Przywróci sprawdzoną wcześniejszą wersję i wznowi aktualizację albo potwierdzi kompletność już wstawionej wersji. Jeżeli pliki zostały zmienione i instalator nie może ich potwierdzić, zachowaj oba foldery oraz kod i ID z komunikatu. Nie usuwaj kopii ani dziennika.
@@ -110,13 +110,13 @@ W spisie `selected` oznacza przynależność do selekcji. Pole `rating` to ocena
 
 ## Kolejne aktualizacje
 
-Wybierz **Biblioteka → Dodatki do wtyczki → Preview Generator – Sprawdź aktualizacje (1.8.7)**. Numer w menu wskazuje wersję wczytaną przez Lightroom. Po sprawdzeniu pojawi się także wersja z publicznego kanału GitHuba. Jeśli pliki pochodzą z różnych wydań (`LR_UPDATE_VERSION_MISMATCH`), uruchom Lightroom ponownie i sprawdź folder w Menedżerze wtyczek. Błąd połączenia oznacza, że nie udało się potwierdzić dostępnej wersji. Skopiuj kod i ID do zgłoszenia. Przycisk raportu pojawia się, gdy moduł Windows zapisał raport.
+Wybierz **Biblioteka → Dodatki do wtyczki → Preview Generator – Sprawdź aktualizacje (1.8.8)**. Numer w menu wskazuje wersję wczytaną przez Lightroom. Po sprawdzeniu pojawi się także wersja z publicznego kanału GitHuba. Jeśli pliki pochodzą z różnych wydań (`LR_UPDATE_VERSION_MISMATCH`), uruchom Lightroom ponownie i sprawdź folder w Menedżerze wtyczek. Błąd połączenia oznacza, że nie udało się potwierdzić dostępnej wersji. Skopiuj kod i ID do zgłoszenia. Przycisk raportu pojawia się, gdy moduł Windows zapisał raport.
 
 Sprawdzanie aktualizacji nie wymaga zapisywania przez Lightroom pliku zlecenia. Odpowiedź programu i zlecenia generowania nadal wymagają dostępnego folderu tymczasowego. Po błędzie możesz ponowić próbę jeszcze tego samego dnia.
 
 ### Okno aktualizacji
 
-Wybierz **Biblioteka → Dodatki do wtyczki → Preview Generator – Sprawdź aktualizacje (1.8.7)**. Jeśli jest nowsze wydanie, kliknij **Aktualizuj**. W oknie Windows zobaczysz liczbę pobranych bajtów, weryfikację podpisu, rozpakowanie i stan instalacji. Sprawdzanie raz dziennie jest opcjonalne i tylko powiadamia.
+Wybierz **Biblioteka → Dodatki do wtyczki → Preview Generator – Sprawdź aktualizacje (1.8.8)**. Jeśli jest nowsze wydanie, kliknij **Aktualizuj**. W oknie Windows zobaczysz liczbę pobranych bajtów, weryfikację podpisu, rozpakowanie i stan instalacji. Sprawdzanie raz dziennie jest opcjonalne i tylko powiadamia.
 
 Zapisz pracę i zamknij Lightroom Classic, gdy pojawi się prośba. Poczekaj na zakończenie generowania podglądów. Aktualizator czeka do 24 godzin. Możesz anulować do chwili podmiany plików. Po komunikacie o sukcesie otwórz Lightroom ponownie. Nie musisz uruchamiać ponownie Windows.
 
@@ -135,6 +135,10 @@ Zapisz pracę i zamknij Lightroom Classic, gdy pojawi się prośba. Poczekaj na 
 Wersja 0.1.0 figuruje jako osobna wtyczka **HayFoto**. Jeśli dodano ją ręcznie, wybierz wyłącznie ten wpis w Menedżerze wtyczek i kliknij **Usuń**. Jeśli folder został już usunięty z Modules, uruchom Lightroom ponownie i sprawdź listę.
 
 ## Diagnostyka lokalna
+
+Jeżeli masz zaznaczone zdjęcie, a Lightroom przekazuje pustą listę do eksportu u źródła, wtyczka ponownie sprawdza zaznaczenie z zatwierdzonego okna. Może użyć go tylko raz, w ciągu dwóch minut. Przy zmianie wyboru, wykrytym filtrze lub braku potwierdzenia zatrzyma eksport. Otwórz ponownie okno eksportu, sprawdź folder i poczekaj na liczniki.
+
+Raport rozdziela ostatni błąd Lightrooma i silnika. Zawiera opis i podpowiedź po polsku, liczbę zdjęć przekazanych do eksportu, ustawienia kolizji oraz wersję Lightrooma, jeśli jest dostępna. Dla ścieżek źródła i celu zapisuje m.in. długość, liczbę poziomów, znaki spoza ASCII i rodzaj zapisu. Litera dysku może oznaczać także dysk sieciowy. Jeśli wystąpi wyjątek SDK, wtyczka próbuje określić jego kategorię i numer wiersza skryptu. Treść wyjątku i nazwy folderów są pomijane.
 
 1. Otwórz **Plik → Menedżer wtyczek → Preview Generator → Diagnostyka → Zapisz raport diagnostyczny**.
 2. Eksplorator wskaże plik `%LOCALAPPDATA%\PreviewGenerator\Reports\diagnostics-ID.json`. To jeden raport z ostatnimi błędami, kodami Windows, czasami operacji i ostatnim dostępnym stanem zadań, w tym zgłoszeniem anulowania.

@@ -43,7 +43,10 @@ local function sandbox(options)
                 return options.exitCode or 0
             end,
         },
-        LrApplication = {},
+        LrApplication = { versionTable = function()
+            if options.noVersion then error(private) end
+            return { major = 15, minor = 1, revision = 2, build_version = private }
+        end },
         LrBinding = {},
         LrFunctionContext = {},
         LrPrefs = {},
@@ -128,6 +131,28 @@ local function sandbox(options)
 end
 
 do
+    for _, unavailable in ipairs { false, true } do
+        local load, files = sandbox { noVersion = unavailable }
+        local d = load('PreviewGeneratorDiagnostics')
+        local source = '\\\\NAS\\Prywatna sesja\\Żółć'
+        local counts = {}
+        d.paths(counts, source, 'T:\\Klient\\.previews-local')
+        d.exception(counts, 'PreviewGeneratorExport.lua:120: Access denied ' .. private)
+        assert(d.log(eventId, 'export', 'LR_EXPORT_UNEXPECTED', 3, counts))
+        local _, file = next(files)
+        assert(file.body:find('"lightroom_version":"' .. (unavailable and 'unknown' or '15.1.2') .. '"', 1, true))
+        for _, tag in ipairs {
+            '"sourceUnc":1', '"sourceDrive":0', '"sourceNonAscii":1', '"sourceDepth":3',
+            '"sourcePathLength":25', '"targetDrive":1', '"targetUnc":0', '"defaultPreviewFolder":1',
+            '"sdkException":1', '"sdkLine":120', '"sdkReason":2',
+        } do assert(file.body:find(tag, 1, true), tag) end
+        for _, secret in ipairs { 'Prywatna', 'Klient', 'NAS', 'Żółć', 'denied', 'lua:120' } do
+            assert(not file.body:find(secret, 1, true))
+        end
+    end
+end
+
+do
     local load, files, revealed = sandbox()
     local diagnostics = load('PreviewGeneratorDiagnostics')
     assert(diagnostics.log(eventId, 'export', 'LR_EXPORT_OUTPUT_MISSING', 21.6, {
@@ -159,6 +184,36 @@ do
     local sections = diagnostics.sectionsForTopOfDialog(view)
     sections[1][2].action()
     assert(revealed[2] == path, 'Plug-in Manager reveals the same diagnostic destination')
+end
+
+do
+    local load, files = sandbox()
+    local diagnostics = load('PreviewGeneratorDiagnostics')
+    local counts = {
+        renditionCount = 8, renditionRows = 8, sessionPhotoCount = 0, skipRenderCount = 8,
+        dialogSelectedCount = 8, activeSelectedCount = 8, sourceMode = 1, sourceDestination = 0,
+        collisionRename = 1, useSubfolder = 1, originalFormat = 1, filterPresent = 0,
+        snapshotMatched = 1, selectionRecovered = 0, exportFailed = 1,
+        unknownCounter = 50, sourceFolder = private,
+    }
+    assert(diagnostics.log(eventId, 'export', 'LR_EXPORT_SOURCE_SELECTION_INCOMPLETE', 55, counts))
+    assert(diagnostics.log(eventId, 'export', 'LR_EXPORT_SOURCE_UNVERIFIED', 60, {
+        dialogSelectedCount = private, renditionRows = math.huge, skipRenderCount = -1,
+    }))
+
+    local _, file = next(files)
+    local first, second = file.body:match('([^\n]+)\n([^\n]+)\n')
+    local counters = assert(first:match('"counts":(%b{})'), 'Export diagnostics must preserve numeric counts')
+    assert(first:find('"stage":"export"', 1, true))
+    for key, value in pairs(counts) do
+        if key ~= 'unknownCounter' and key ~= 'sourceFolder' then
+            assert(counters:find(('"%s":%d'):format(key, value), 1, true), 'Missing export count ' .. key)
+        end
+    end
+    assert(not file.body:find('unknownCounter', 1, true))
+    assert(not file.body:find('sourceFolder', 1, true))
+    assert(not file.body:find('Prywatna', 1, true))
+    assert(not second:find('"counts"', 1, true), 'Invalid count values must be omitted')
 end
 
 do

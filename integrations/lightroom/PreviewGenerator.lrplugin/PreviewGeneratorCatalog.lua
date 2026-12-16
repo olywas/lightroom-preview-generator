@@ -472,14 +472,49 @@ local function collectExportStats()
         stats.catalogError = stats.catalogError or incompleteCatalogMetadata
     end
     stats.catalogStatus = statsStatus(catalogData, membershipComplete and stats.catalogError == nil)
-    return stats
+    -- Retain identities only in this dialog's private Lua state. Never persist
+    -- paths or Lightroom objects in the preset, telemetry or job diagnostics.
+    local snapshot
+    if #folders == 1 and stats.selectionStatus == 'complete'
+        and stats.selectedVirtualCount == 0 and stats.selectedUnknownCount == 0 then
+        snapshot = { catalog = catalog, active = active, count = #selection, folder = folders[1].path, paths = {} }
+        for _, photo in ipairs(selection) do
+            snapshot.paths[photo] = Catalog.pathKey(metadata[photo].path)
+        end
+    end
+    return stats, nil, snapshot
 end
 
 -- Call from a Lightroom task. Diagnostics here are independent of Catalog.collect and export renditions.
 function Catalog.exportStats()
-    local ok, stats, code = LrTasks.pcall(collectExportStats)
-    if ok then return stats, code end
+    local ok, stats, code, snapshot = LrTasks.pcall(collectExportStats)
+    if ok then return stats, code, snapshot end
     return nil, 'LR_EXPORT_STATS_SELECTION_READ_FAILED'
+end
+
+-- Only for an empty export session, and only with a one-use dialog snapshot.
+function Catalog.verifySourceSelection(catalog, snapshot, counts)
+    counts.snapshotMatched = 0
+    if not snapshot or snapshot.catalog ~= catalog or LrApplication.activeCatalog() ~= catalog then
+        return nil, 'LR_EXPORT_SOURCE_UNVERIFIED'
+    end
+    local active = catalog:getTargetPhoto()
+    if not active then return nil, 'LR_EXPORT_SOURCE_NO_ACTIVE' end
+    -- When there is no active photo getTargetPhotos can return the entire filmstrip.
+    local selected = catalog:getTargetPhotos()
+    if type(selected) ~= 'table' then return nil, 'LR_SELECTION_READ_FAILED' end
+    counts.activeSelectedCount = #selected
+    if active ~= snapshot.active or #selected ~= snapshot.count or catalog:getTargetPhoto() ~= active then
+        return nil, 'LR_SELECTION_CHANGED'
+    end
+    local seen = {}
+    for _, photo in ipairs(selected) do
+        if seen[photo] or not snapshot.paths[photo] then return nil, 'LR_SELECTION_CHANGED' end
+        seen[photo] = true
+    end
+    if not seen[active] then return nil, 'LR_SELECTION_CHANGED' end
+    counts.snapshotMatched = 1
+    return selected
 end
 
 -- Older presets store "unknown" even when the user has never chosen a source.
@@ -570,7 +605,7 @@ local function applyExportMetadata(scan, folderKey, entries, auto)
     return matched
 end
 
--- Uses the render plan's selection, never the active filmstrip. Optional metadata is from that same plan.
+-- The caller supplies the verified selection. Optional metadata is from that same plan.
 function Catalog.folderExport(catalog, sourceFolder, selectedPhotos, aiSource, selectedMetadata)
     if type(selectedPhotos) ~= 'table' or #selectedPhotos == 0 then return nil, 'LR_SELECTION_EMPTY' end
     if type(sourceFolder) ~= 'string' or not LrPathUtils.isAbsolute(sourceFolder) then

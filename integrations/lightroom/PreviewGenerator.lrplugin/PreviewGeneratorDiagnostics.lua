@@ -21,6 +21,12 @@ local counterKeys = {
     'rawCount', 'jpegCount', 'xmpCount', 'otherCount', 'catalogCount', 'pickedCount',
     'rejectedCount', 'ratedCount', 'selectedCount', 'selectedRatedCount', 'selectedVirtualCount', 'selectedUnknownCount',
     'processed', 'idleMs', 'exitCode',
+    'renditionCount', 'renditionRows', 'sessionPhotoCount', 'skipRenderCount', 'dialogSelectedCount', 'activeSelectedCount',
+    'sourceMode', 'sourceDestination', 'collisionRename', 'useSubfolder', 'originalFormat', 'filterPresent',
+    'snapshotMatched', 'selectionRecovered', 'exportFailed',
+    'sourcePathLength', 'targetPathLength', 'sourceDepth', 'targetDepth', 'sourceUnc', 'targetUnc',
+    'sourceNonAscii', 'targetNonAscii', 'sourceDrive', 'targetDrive', 'defaultPreviewFolder',
+    'sdkException', 'sdkReason', 'sdkLine',
 }
 local statusKeys = { 'entryStatus', 'diskStatus', 'catalogStatus', 'membershipStatus', 'ratingsStatus', 'flagsStatus', 'selectionStatus' }
 local knownStatuses = { complete = true, partial = true, unavailable = true }
@@ -32,6 +38,57 @@ local function boundedInteger(value)
     return type(value) == 'number' and value >= 0 and value <= 2147483647 and math.floor(value + 0.5)
 end
 
+-- Never copy a path or the raw exception text into a shareable log.
+local function pathInfo(counts, prefix, path)
+    if type(path) ~= 'string' or path == '' then return end
+    local normalized = path:gsub('/', '\\')
+    local units, depth = 0, 0
+    -- UTF-16 code units, including two units for supplementary characters.
+    for i = 1, #path do
+        local b = path:byte(i)
+        if b < 128 or b >= 192 then units = units + (b >= 240 and 2 or 1) end
+    end
+    for _ in normalized:gmatch('[^\\]+') do depth = depth + 1 end
+    counts[prefix .. 'PathLength'] = units
+    counts[prefix .. 'Depth'] = depth
+    counts[prefix .. 'Unc'] = normalized:sub(1, 2) == '\\\\' and 1 or 0
+    counts[prefix .. 'Drive'] = normalized:match('^%a:\\') and 1 or 0
+    counts[prefix .. 'NonAscii'] = normalized:find('[\128-\255]') and 1 or 0
+end
+
+function Diagnostics.paths(counts, source, target)
+    pathInfo(counts, 'source', source)
+    pathInfo(counts, 'target', target)
+    if type(target) == 'string' then
+        counts.defaultPreviewFolder = target:match('[\\/](%.previews%-local)$') and 1 or 0
+    end
+end
+
+function Diagnostics.exception(counts, err)
+    local text = type(err) == 'string' and err:sub(1, 2048):lower() or ''
+    counts.sdkException = 1
+    counts.sdkLine = tonumber(text:match('%.lua:(%d+):'))
+    -- Numeric categories shared with worker/src/diagnostics/report.rs.
+    if text:find('cancel') or text:find('anulow') then counts.sdkReason = 1
+    elseif text:find('denied') or text:find('permission') or text:find('odmowa dost') then counts.sdkReason = 2
+    elseif text:find('sharing violation') or text:find('in use') or text:find('locked') then counts.sdkReason = 3
+    elseif text:find('not found') or text:find('cannot find') or text:find('no such file') then counts.sdkReason = 4
+    elseif text:find('timed?%s*out') then counts.sdkReason = 5
+    elseif text:find('argument') or text:find('must be') then counts.sdkReason = 6
+    else counts.sdkReason = 7 end
+end
+
+local hostVersion
+local function lightroomVersion()
+    if hostVersion then return hostVersion end
+    local ok, value = LrTasks.pcall(function()
+        local v = (import 'LrApplication').versionTable()
+        return string.format('%d.%d.%d', v.major, v.minor, v.revision or 0)
+    end)
+    hostVersion = ok and value or 'unknown'
+    return hostVersion
+end
+
 local function record(id, stage, code, elapsedMs, counts, unixTime)
     if not stages[stage] then stage = 'unknown' end
     if code ~= 'OK' and (type(code) ~= 'string' or #code > 96 or not code:match('^LR_[A-Z0-9_]+$')) then
@@ -39,6 +96,7 @@ local function record(id, stage, code, elapsedMs, counts, unixTime)
     end
     local fields = {
         component,
+        '"lightroom_version":"' .. lightroomVersion() .. '"',
         string.format('"version":"%s","stage":"%s","code":"%s","unix_time":%.0f',
             version, stage, code, math.floor(unixTime)),
     }

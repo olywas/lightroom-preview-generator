@@ -12,7 +12,7 @@ setfenv(preset, presetEnv)()
 local exportPreset = assert(presetEnv.s)
 assert(exportPreset.type == 'Export' and exportPreset.title == 'Oryginały RAW + WebP')
 assert(exportPreset.value.exportServiceProvider == manifest.LrToolkitIdentifier)
-assert(exportPreset.value.format == 'ORIGINAL' and exportPreset.value.collisionHandling == 'skip')
+assert(exportPreset.value.format == 'ORIGINAL')
 assert(not exportPreset.value.renamingTokensOn)
 
 for key in pairs(exportPreset.value) do
@@ -554,18 +554,18 @@ local function simulate(options)
     end
     local oldRequire = require
     result.logs = {}
-    local modules = { PreviewGeneratorDiagnostics = {
-        open = function() end,
-        log = function(id, stage, code, ms, counts)
-            result.logs[#result.logs+1] = { id = id, stage = stage, code = code, ms = ms, counts = counts }
-            return true
-        end,
-    } }
+    local modules = {}
+    local function captureLog(id, stage, code, ms, counts)
+        result.logs[#result.logs+1] = { id = id, stage = stage, code = code, ms = ms, counts = counts }
+        return true
+    end
     function require(name)
         if name == 'PreviewGeneratorVersion' and options.pluginVersion then return options.pluginVersion end
         modules[name] = modules[name] or dofile(plugin .. name:gsub('%.lua$', '') .. '.lua')
         return modules[name]
     end
+    local diagnostics = require 'PreviewGeneratorDiagnostics'
+    diagnostics.open, diagnostics.log = function() end, captureLog
     if options.exportRenditions then
         local service = assert(manifest.LrExportServiceProvider, 'Brakuje dostawcy eksportu w oknie Eksport Lightrooma')
         assert(service.title == 'Preview Generator' and not service.builtInPresetsDir)
@@ -584,6 +584,7 @@ local function simulate(options)
             LR_export_destinationPathPrefix = options.destinationPrefix or destination,
             LR_export_useSubfolder = options.useSubfolder,
             LR_export_destinationPathSuffix = options.destinationSuffix,
+            LR_exportFiltersFromThisPlugin = options.exportFilters,
             LR_collisionHandling = 'overwrite',
             LR_format = 'JPEG',
             LR_renamingTokensOn = true,
@@ -612,6 +613,27 @@ local function simulate(options)
         assert(#result.dialogs == 0 and #result.confirms == 0, 'Otwieranie Eksportu ma odbywać się bez dodatkowych okien')
 
         if not options.dialogOnly then
+            local function copySettings()
+                local copy = {}
+                for key, value in pairs(settings) do
+                    local kind = type(value)
+                    if kind == 'string' or kind == 'number' or kind == 'boolean' then copy[key] = value end
+                end
+                return copy
+            end
+            if options.exportDialogResult then
+                for _, action in ipairs(result.tasks) do action() end
+                result.tasks = {}
+                provider.endDialog(settings, options.exportDialogResult)
+                if options.ticketAge then result.clock = result.clock + options.ticketAge end
+                if options.moveAfterApproval then firstActive[1] = 'D:\\Nowa sesja\\A.CR3' end
+                if options.photosAfterDialog then
+                    firstActive = options.photosAfterDialog[1]
+                    -- With no active photo the SDK still exposes the filmstrip.
+                    selected = firstActive and options.photosAfterDialog or options.catalogPhotos or selected
+                end
+            end
+            if options.copyExportSettings then settings = copySettings() end
             provider.updateExportSettings(settings)
             local renditions = {}
             result.waited, result.renderCalls = 0, 0
@@ -653,13 +675,17 @@ local function simulate(options)
             end
 
             local session = {
-                catalog = catalog,
-                countRenditions = function() return #renditions end,
+                catalog = options.otherExportCatalog and setmetatable({}, { __index = catalog }) or catalog,
+                countRenditions = function()
+                    if options.hideSkipped and result.skipped > 0 then return 0 end
+                    return #renditions
+                end,
                 renditions = function() return iterator() end,
                 photosToExport = function()
                     local index = 0
                     return function()
                         index = index + 1
+                        if options.hideSkipped and result.skipped > 0 then return nil end
                         if renditions[index] then return renditions[index].photo end
                         if index == #renditions + 1 then return options.unrepresentedPhoto end
                     end
@@ -692,7 +718,12 @@ local function simulate(options)
                 for _, handler in ipairs(cleanup) do handler() end
             end
             if options.reenterExport then reenterExport = runExport end
+            local replay = options.repeatExport and copySettings()
             runExport()
+            if replay then
+                exportContext.propertyTable = replay
+                runExport()
+            end
         end
     else
         dofile(plugin .. manifest.LrLibraryMenuItems[options.check and 2 or 1].file)
@@ -1524,6 +1555,8 @@ test('błąd uruchomienia postępu SDK kończy oba eksporty czytelnym komunikate
         rejected(result, 'LR_EXPORT_PROGRESS_UNAVAILABLE')
         assert(result.renderCalls == 0 and result.waited == 0)
         assert(result.logs[#result.logs].code == 'LR_EXPORT_PROGRESS_UNAVAILABLE')
+        local c = result.logs[#result.logs].counts
+        assert(c and c.exportFailed == 1 and c.sdkException == 1 and c.sdkReason == 7)
     end
 end)
 
@@ -1761,6 +1794,7 @@ test('dołączony preset Oryginały RAW + WebP wybiera źródło bez podfolderu 
     local value = exportPreset.value
     assert(value.previewScope == 'source', 'Dołączony preset ma wybierać podglądy u źródła')
     assert(value.export_destinationType == 'sourceFolder' and value.export_useSubfolder == false)
+    assert(value.collisionHandling == 'rename', 'Preset źródłowy zachowuje zdjęcia na etapie planowania')
     local row = exportRow('A.CR3', 3)
     local result = simulate {
         exportRenditions = { row }, scope = value.previewScope, destinationType = value.export_destinationType,
@@ -1903,6 +1937,156 @@ test('tryb podglądów u źródła omija renderowanie i wysyła oryginały oraz 
     rejected(simulate(args), 'LR_EXPORT_FLAGS_UNKNOWN')
 end)
 
+test('sesja źródłowa zapamiętuje listę Adobe przed pominięciem renderowania', function()
+    local row = exportRow('A.CR3', 5)
+    local result = simulate { exportRenditions = { row }, scope = 'source', photos = { row.photo },
+        files = { row.photo[1] }, catalogPhotos = { row.photo }, skipDialog = true, hideSkipped = true }
+    assert(#result.jobs == 1 and result.skipped == 1 and result.renderCalls == 0 and result.waited == 0)
+    assert(decodeTestJob(result.jobs[1].body).folder == source)
+end)
+
+test('wygasłe potwierdzenie i przeniesienie zaznaczonego oryginału nie uruchamiają zapisu', function()
+    for _, problem in ipairs { 'moved', 'expired' } do
+        local photo = { source .. '\\A.CR3', 5, false, 0 }
+        local result = simulate { exportRenditions = {}, scope = 'source', photos = { photo },
+            files = { photo[1] }, catalogPhotos = { photo }, exportDialogResult = 'ok',
+            ticketAge = problem == 'expired' and 180 or nil, moveAfterApproval = problem == 'moved' }
+        rejected(result, problem == 'expired' and 'LR_EXPORT_SOURCE_UNVERIFIED' or 'LR_SELECTION_CHANGED')
+        assert(result.renderCalls == 0 and result.waited == 0)
+    end
+end)
+
+test('pusta sesja kopiowania nie przechodzi na zaznaczenie z katalogu', function()
+    local photo = exportRow('A.CR3', 5).photo
+    for _, scope in ipairs { 'selected', 'folder_copy' } do
+        local result = simulate { exportRenditions = {}, scope = scope, photos = { photo },
+            files = { photo[1] }, catalogPhotos = { photo }, exportDialogResult = 'ok' }
+        rejected(result, 'LR_EXPORT_NO_OUTPUT')
+        assert(result.waited == 0)
+    end
+end)
+
+test('niepełna sesja u źródła nie przechodzi na zaznaczenie z katalogu', function()
+    local row = exportRow('A.CR3', 5)
+    local other = exportRow('B.CR3', 2).photo
+    for _, renditions in ipairs { {}, { row } } do
+        local result = simulate { exportRenditions = renditions, unrepresentedPhoto = other,
+            scope = 'source', photos = { row.photo }, files = { row.photo[1], other[1] },
+            catalogPhotos = { row.photo, other }, exportDialogResult = 'ok' }
+        rejected(result, 'LR_EXPORT_SOURCE_SELECTION_INCOMPLETE')
+        assert(result.renderCalls == 0 and result.waited == 0)
+    end
+end)
+
+test('pusta sesja u źródła po zamknięciu okna eksportuje folder aktywnego zdjęcia', function()
+    local photo = { source .. '\\A.CR3', 5, false, 0 }
+    local other = { source .. '\\B.CR3', 2, false, 0 }
+    local result = simulate { exportRenditions = {}, scope = 'source', photos = { photo },
+        files = { photo[1], other[1] }, catalogPhotos = { photo, other }, exportDialogResult = 'ok',
+        copyExportSettings = true }
+    contains(result.settings.pgContext, 'Zaznaczone w Lightroomie: 1')
+    assert(result.settings.pgCatalog == '2', 'Brakuje statystyk odczytanych przed zamknięciem okna')
+    assert(result.renderCalls == 0 and result.waited == 0)
+    assert(#result.jobs == 1, 'Nie powstało zlecenie podglądów: ' .. (result.summary and viewText(result.summary) or ''))
+    assert(result.jobs[1].mode == 'source_folder')
+    local job = decodeTestJob(result.jobs[1].body)
+    assert(job.folder == source and job.destination == nil and job.full_snapshot and #job.photos == 2)
+    assert(job.photos[1].name == 'A.CR3' and job.photos[1].selected and job.photos[1].rating == 5)
+    assert(job.photos[2].name == 'B.CR3' and not job.photos[2].selected)
+    local event = assert(find(result.logs, function(row) return row.code == 'LR_EXPORT_SOURCE_RECOVERED' end),
+        'Brakuje wpisu o odzyskaniu zakresu eksportu')
+    assert(event.id == result.jobs[1].id)
+    for key, value in pairs { renditionCount = 0, renditionRows = 0, sessionPhotoCount = 0,
+        dialogSelectedCount = 1, activeSelectedCount = 1, snapshotMatched = 1, selectionRecovered = 1 } do
+        assert(event.counts and event.counts[key] == value, 'Niepoprawny licznik diagnostyczny: ' .. key)
+    end
+end)
+
+test('pusta sesja Adobe, 1 zaznaczone, 322 w katalogu, 486 RAW, 59 flag i 3 oceny', function()
+    local files, catalog = {}, {}
+    for i = 1, 486 do
+        files[i] = source .. string.format('\\IMG_%04d.CR3', i)
+        if i <= 322 then
+            catalog[i] = { files[i], i <= 3 and 4 or 0, false, i <= 59 and 1 or 0 }
+        end
+    end
+    local result = simulate { exportRenditions = {}, scope = 'source', photos = { catalog[90] },
+        files = files, catalogPhotos = catalog, exportDialogResult = 'ok', copyExportSettings = true }
+    assert(#result.jobs == 1 and result.renderCalls == 0 and result.waited == 0)
+    local job = decodeTestJob(result.jobs[1].body)
+    assert(job.folder == source and job.destination == nil and #job.photos == 486)
+    local selected, ai, picked, rated = 0, 0, 0, 0
+    for _, item in ipairs(job.photos) do
+        if item.selected then
+            assert(item.name == 'IMG_0090.CR3')
+            selected = selected + 1
+        end
+        if item.ai == true then ai = ai + 1 end
+        if item.flag == 1 then picked = picked + 1 end
+        if type(item.rating) == 'number' and item.rating > 0 then rated = rated + 1 end
+    end
+    assert(selected == 1 and ai == 322 and picked == 59 and rated == 3)
+    local counts = result.logs[#result.logs].counts
+    assert(counts.sourceUnc == 1 and counts.targetUnc == 1 and counts.defaultPreviewFolder == 1)
+end)
+
+test('pusta sesja u źródła bez aktywnego zdjęcia pomija cały filmstrip', function()
+    local photo = { source .. '\\A.CR3', 5, false, 0 }
+    local other = { source .. '\\B.CR3', 2, false, 0 }
+    local result = simulate { exportRenditions = {}, scope = 'source', photos = { photo },
+        files = { photo[1], other[1] }, catalogPhotos = { photo, other }, exportDialogResult = 'ok',
+        photosAfterDialog = {} }
+    contains(result.settings.pgContext, 'Zaznaczone w Lightroomie: 1')
+    rejected(result, 'LR_EXPORT_SOURCE_NO_ACTIVE')
+    assert(result.renderCalls == 0 and result.waited == 0)
+end)
+
+test('pusta sesja u źródła odrzuca zmianę zaznaczenia po zamknięciu okna', function()
+    local photo = { source .. '\\A.CR3', 5, false, 0 }
+    local other = { source .. '\\B.CR3', 2, false, 0 }
+    local foreign = { 'D:\\Inny folder\\C.CR3', 1, false, 0 }
+    for _, selection in ipairs { { other }, { photo, foreign } } do
+        local result = simulate { exportRenditions = {}, scope = 'source', photos = { photo },
+            files = { photo[1], other[1] }, catalogPhotos = { photo, other }, exportDialogResult = 'ok',
+            photosAfterDialog = selection }
+        contains(result.settings.pgContext, 'Zaznaczone w Lightroomie: 1')
+        rejected(result, 'LR_SELECTION_CHANGED')
+        assert(result.renderCalls == 0 and result.waited == 0)
+    end
+end)
+
+test('pusta sesja u źródła wymaga zatwierdzonego okna i zgodnego katalogu', function()
+    local photo = { source .. '\\A.CR3', 5, false, 0 }
+    for _, options in ipairs { { skipDialog = true }, { exportDialogResult = 'cancel' },
+        { exportDialogResult = 'ok', otherExportCatalog = true } } do
+        options.exportRenditions, options.scope = {}, 'source'
+        options.photos, options.files, options.catalogPhotos = { photo }, { photo[1] }, { photo }
+        local result = simulate(options)
+        rejected(result, 'LR_EXPORT_SOURCE_UNVERIFIED')
+        assert(result.renderCalls == 0 and result.waited == 0)
+        local event = result.logs[#result.logs]
+        assert(event.code == 'LR_EXPORT_SOURCE_UNVERIFIED' and event.counts and event.counts.exportFailed == 1,
+            'Końcowy wpis musi oznaczać nieudany eksport')
+    end
+end)
+
+test('weryfikacja pustej sesji u źródła pozwala na jedno zlecenie', function()
+    local photo = { source .. '\\A.CR3', 5, false, 0 }
+    local result = simulate { exportRenditions = {}, scope = 'source', photos = { photo },
+        files = { photo[1] }, catalogPhotos = { photo }, exportDialogResult = 'ok', repeatExport = true }
+    assert(#result.jobs == 1 and result.jobs[1].mode == 'source_folder')
+    contains(viewText(result.summary), 'LR_EXPORT_SOURCE_UNVERIFIED')
+    assert(result.renderCalls == 0 and result.waited == 0)
+end)
+
+test('aktywna lista filtrów wyklucza odzyskanie zakresu z pustej sesji u źródła', function()
+    local photo = { source .. '\\A.CR3', 5, false, 0 }
+    local result = simulate { exportRenditions = {}, scope = 'source', photos = { photo },
+        files = { photo[1] }, catalogPhotos = { photo }, exportDialogResult = 'ok', exportFilters = { sample = 1 } }
+    rejected(result, 'LR_EXPORT_SOURCE_FILTERED')
+    assert(result.renderCalls == 0 and result.waited == 0)
+end)
+
 test('tryb źródłowy odrzuca błędne dane bez uruchamiania renderowania lub workera', function()
     local row = exportRow('A.CR3', 4)
     local args = { exportRenditions = { row }, scope = 'source', files = { row.photo[1] } }
@@ -2006,6 +2190,24 @@ local function applyDialogSetting(dialog, key, value)
     dialog.settings[key] = value
     dialog.observers[key]()
 end
+
+test('planowanie u źródła wybiera rename, a oba tryby kopii zachowują skip', function()
+    local dialog = simulate { exportRenditions = {}, dialogOnly = true, scope = 'source' }
+    local settings, provider = dialog.settings, dialog.provider
+    assert(settings.LR_collisionHandling == 'rename', 'startDialog ustawia obsługę kolizji dla źródła')
+    settings.LR_collisionHandling = 'overwrite'
+    provider.updateExportSettings(settings)
+    assert(settings.LR_collisionHandling == 'rename', 'updateExportSettings ustawia obsługę kolizji dla źródła')
+    for _, scope in ipairs { 'selected', 'folder_copy' } do
+        applyDialogSetting(dialog, 'previewScope', scope)
+        assert(settings.LR_collisionHandling == 'skip', 'Zmiana trybu na kopie przywraca skip')
+        settings.LR_collisionHandling = 'overwrite'
+        provider.updateExportSettings(settings)
+        assert(settings.LR_collisionHandling == 'skip', 'Planowanie kopii zachowuje skip')
+        applyDialogSetting(dialog, 'previewScope', 'source')
+        assert(settings.LR_collisionHandling == 'rename', 'Powrót do źródła przywraca rename')
+    end
+end)
 
 test('późne ustawienia lokalizacji z poprzedniego eksportu nie przywracają pytania ani Temp', function()
     local dialog = simulate { exportRenditions = {}, dialogOnly = true, useDefaultScope = true }

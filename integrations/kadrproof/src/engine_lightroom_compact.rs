@@ -821,10 +821,23 @@ fn report_failures(summary: &mut Summary, failures: &[Diagnostic]) {
     let directory = (|| {
         let temp = storage::absolute(&std::env::temp_dir())?;
         let _guards = storage::guard_ancestors(&temp)?;
-        Directory::make(&temp.join("preview-generator-reports"))
+        let directory = Directory::make(&temp.join("preview-generator-reports"))?;
+        let path = directory.path.join(".report.lock");
+        for _ in 0..10 {
+            match storage::transient_lock(&path) {
+                Ok(lock) => return Ok((directory, lock)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::from(io::ErrorKind::WouldBlock))
     })();
     match directory {
-        Ok(directory) => record_failures(&directory, summary, failures),
+        Ok((directory, _lock)) => {
+            record_failures(&directory, summary, failures, ReportPolicy::Temporary)
+        }
         Err(error) => {
             summary
                 .errors

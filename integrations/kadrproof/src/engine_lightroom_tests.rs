@@ -425,6 +425,38 @@ fn failed_generation_does_not_replace_a_complete_set_or_change_selection() {
 }
 
 #[test]
+fn temporary_report_budget_keeps_new_failures_and_protects_foreign_files() {
+    let fixture = Fixture::new();
+    // Isolate TEMP for this case. Never fill or clean a real user's diagnostic folder.
+    if std::env::var_os("PG_ISOLATED_REPORT_TEST").is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("temporary_report_budget_keeps_new_failures_and_protects_foreign_files")
+            .env("PG_ISOLATED_REPORT_TEST", "1")
+            .env("TMP", &fixture.0)
+            .env("TEMP", &fixture.0)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let source = fixture.folder("export");
+    fs::write(source.join("broken.jpg"), b"broken").unwrap();
+    let fail = || apply(&source, None, "export", &[("broken.jpg", 0)]).unwrap();
+    let first = fail().report_path.unwrap();
+    let dir = first.parent().unwrap();
+    let foreign = dir.join("report-123456789abc-1-2.json");
+    fs::write(&foreign, b"private").unwrap();
+    for _ in 2..MAX_REPORTS {
+        assert!(fail().report_path.unwrap().is_file());
+    }
+    let newest = fail().report_path.unwrap();
+    assert!(newest.is_file());
+    assert!(!first.exists());
+    assert_eq!(fs::read(&foreign).unwrap(), b"private");
+    assert_eq!(fs::read_dir(dir).unwrap().count(), MAX_REPORTS);
+}
+
+#[test]
 fn failed_first_export_leaves_only_the_originals_and_reports_the_error() {
     let fixture = Fixture::new();
     let source = fixture.folder("export");

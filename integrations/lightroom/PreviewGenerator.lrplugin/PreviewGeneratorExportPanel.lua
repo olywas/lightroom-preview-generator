@@ -10,6 +10,8 @@ local Strings = require 'PreviewGeneratorStrings'
 local Worker = require 'PreviewGeneratorWorker'
 local Panel = { defaultScope = 'source', folderCopyScope = 'folder_copy' }
 local sessions = setmetatable({}, { __mode = 'k' })
+local confirmed = {}
+local snapshotLifetime = 120
 local bind = LrView.bind
 
 local copy = {
@@ -277,12 +279,13 @@ end
 
 local function refresh(s, state)
     if state.loading or sessions[s] ~= state then return end
+    state.snapshot, s.pgSourceTicket = nil, ''
     state.loading, state.stats, s.pgReady = true, nil, false
     update(s, state)
     LrTasks.startAsyncTask(function()
         if sessions[s] ~= state then return end
         local id, start = Worker.newId(), LrDate.currentTime()
-        local ok, a, code = LrTasks.pcall(Catalog.exportStats)
+        local ok, a, code, snapshot = LrTasks.pcall(Catalog.exportStats)
         if not ok then a, code = nil, 'LR_EXPORT_STATS_SELECTION_READ_FAILED' end
         local elapsed = (LrDate.currentTime() - start) * 1000
         local issue = code or (a and (a.selectionError or a.diskError or a.entryError or a.catalogError))
@@ -290,6 +293,7 @@ local function refresh(s, state)
         if sessions[s] ~= state then return end
         state.loading, state.stats, s.pgReady = false, a, true
         state.issue, state.incident = issue, id
+        if id and snapshot then state.snapshot, s.pgSourceTicket = snapshot, id end
         update(s, state)
     end, 'Preview Generator statistics')
 end
@@ -366,6 +370,9 @@ local function syncDestination(s, state, finalizeLegacy)
         rememberCopyDestination(s, state)
         applyDestination(s, sourceDestination)
     end
+    -- An ORIGINAL with the same name already exists at source. Keep Lightroom
+    -- from dropping it before we can call skipRender. Copies still skip collisions.
+    s.LR_collisionHandling = Panel.isSource(s) and 'rename' or 'skip'
     state.syncing = false
 end
 
@@ -388,15 +395,42 @@ function Panel.prepareDestination(s)
     else
         migrateLegacyDestination(s)
         if Panel.isSource(s) then applyDestination(s, sourceDestination) end
+        s.LR_collisionHandling = Panel.isSource(s) and 'rename' or 'skip'
     end
 end
 
-function Panel.finish(s)
+local function expireSnapshots(now)
+    for key, snapshot in pairs(confirmed) do
+        if now < snapshot.approved or now - snapshot.approved > snapshotLifetime then
+            confirmed[key] = nil
+        end
+    end
+end
+
+function Panel.takeSnapshot(s)
+    expireSnapshots(LrDate.currentTime())
+    local key = s.pgSourceTicket
+    if type(key) ~= 'string' or key == '' then return end
+    local snapshot = confirmed[key]
+    confirmed[key] = nil
+    return snapshot
+end
+
+function Panel.finish(s, why)
     local state = sessions[s]
     sessions[s] = nil
     if state then
         for _, name in ipairs(observed) do s:removeObserver(name, state) end
         syncDestination(s, state, true)
+        if why == 'ok' and Panel.isSource(s) and state.snapshot and state.incident then
+            local now = LrDate.currentTime()
+            expireSnapshots(now)
+            state.snapshot.approved = now
+            confirmed[state.incident] = state.snapshot
+            s.pgSourceTicket = state.incident
+        else
+            s.pgSourceTicket = ''
+        end
     end
 end
 

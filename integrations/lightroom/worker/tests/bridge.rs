@@ -120,6 +120,187 @@ fn diagnostics_exports_only_technical_fields_and_keeps_a_bounded_history() {
     assert_eq!(fs::read_dir(reports).unwrap().count(), 7);
 }
 
+fn lightroom_diagnostics(log_rows: &[Value]) -> Value {
+    let profile = tempfile::tempdir().unwrap();
+    let logs = profile.path().join("PreviewGenerator/Logs");
+    fs::create_dir_all(&logs).unwrap();
+    let worker_error = json!({
+        "component":"PreviewGeneratorWorker", "job_id":ID, "event_id":ID,
+        "stage":"source_folder", "code":"LR_JOB_INCOMPLETE", "status":"ERROR", "unix_time":1
+    });
+    fs::write(
+        logs.join(format!("job-{ID}.json")),
+        worker_error.to_string(),
+    )
+    .unwrap();
+    let lua_log: String = log_rows.iter().map(|row| format!("{row}\n")).collect();
+    fs::write(logs.join("lightroom-1789000000.jsonl"), lua_log).unwrap();
+    let process = Command::new(env!("CARGO_BIN_EXE_PreviewGeneratorWorker"))
+        .env("TEMP", profile.path())
+        .env("TMP", profile.path())
+        .env("LOCALAPPDATA", profile.path())
+        .args(["--diagnostics", ID])
+        .status()
+        .unwrap();
+    assert!(process.success(), "diagnostics exit {:?}", process.code());
+    let report = profile
+        .path()
+        .join(format!("PreviewGenerator/Reports/diagnostics-{ID}.json"));
+    serde_json::from_slice(&fs::read(report).unwrap()).unwrap()
+}
+
+#[test]
+fn diagnostics_keeps_only_safe_lightroom_export_counts() {
+    let counts = json!({
+        "renditionCount":8, "renditionRows":8, "sessionPhotoCount":0, "skipRenderCount":8,
+        "dialogSelectedCount":8, "activeSelectedCount":8, "sourceMode":1, "sourceDestination":0,
+        "collisionRename":1, "useSubfolder":1, "originalFormat":1, "filterPresent":0,
+        "snapshotMatched":1, "selectionRecovered":0, "exportFailed":1,
+        "sourcePathLength":42, "targetPathLength":57, "sourceDepth":3, "targetDepth":5,
+        "sourceUnc":0, "targetUnc":1, "sourceNonAscii":1, "targetNonAscii":0,
+        "sourceDrive":1, "targetDrive":0, "defaultPreviewFolder":1,
+        "sdkException":1, "sdkReason":2, "sdkLine":713
+    });
+    let mut event = json!({
+        "component":"PreviewGeneratorLightroom", "event_id":ID, "version":"1.8.7",
+        "stage":"export", "code":"LR_EXPORT_SOURCE_SELECTION_INCOMPLETE", "unix_time":2,
+        "counts":counts, "path":"C:/private-source/photo.CR3", "renditionCount":42,
+        "lightroom_version":"15.1.2.3", "sdk_message":"private-source"
+    });
+    event["counts"]["sourceFolder"] = json!("C:/private-source");
+    event["counts"]["unknownCounter"] = json!(42);
+    let mut invalid_event = event.clone();
+    invalid_event["unix_time"] = json!(3);
+    invalid_event["lightroom_version"] = json!("15.1 C:/private-source");
+    invalid_event["counts"] = json!({
+        "renditionCount":2147483648u64, "renditionRows":-1, "skipRenderCount":1.5,
+        "sourceDestination":"C:/private-source", "dialogSelectedCount":"8", "exportFailed":true,
+        "sourcePathLength":"C:/private-source", "targetPathLength":2147483648u64,
+        "targetDepth":-1, "sourceDrive":67, "sourceUnc":2, "sdkException":true,
+        "sdkReason":8, "sdkLine":"private-source"
+    });
+    let mut unknown_version = event.clone();
+    unknown_version["unix_time"] = json!(4);
+    unknown_version["lightroom_version"] = json!("unknown");
+    let report = lightroom_diagnostics(&[event, invalid_event, unknown_version]);
+    assert_eq!(report["events"][1]["counts"], counts);
+    assert_eq!(report["events"][1]["lightroom_version"], "15.1.2.3");
+    assert_eq!(report["events"][2]["counts"], json!({}));
+    assert!(report["events"][2].get("lightroom_version").is_none());
+    assert_eq!(report["events"][3]["lightroom_version"], "unknown");
+    assert!(report["events"][1].get("renditionCount").is_none());
+    assert!(!report.to_string().contains("private-source"));
+}
+
+#[test]
+fn diagnostics_retains_the_latest_lightroom_export_failure_alongside_worker_errors() {
+    let export = |time, code| {
+        json!({"component":"PreviewGeneratorLightroom", "stage":"export", "code":code,
+            "event_id":ID, "unix_time":time})
+    };
+    let legacy = export(2, "LR_SELECTION_EMPTY");
+    let mut other_stage = export(4, "LR_SELECTION_EMPTY");
+    other_stage["stage"] = json!("catalog");
+    other_stage["status"] = json!("ERROR");
+    let progress = export(5, "LR_EXPORT_SOURCE_SELECTION_RECOVERED");
+    let success = export(6, "OK");
+    let report = lightroom_diagnostics(&[
+        legacy.clone(),
+        other_stage.clone(),
+        progress.clone(),
+        success.clone(),
+    ]);
+    assert_eq!(report["last_lightroom_error"]["code"], "LR_SELECTION_EMPTY");
+    assert_eq!(report["last_worker_error"]["code"], "LR_JOB_INCOMPLETE");
+
+    let mut failure = export(3, "LR_EXPORT_SOURCE_UNVERIFIED");
+    failure["counts"] = json!({"exportFailed":1, "sessionPhotoCount":8});
+    let report = lightroom_diagnostics(&[failure.clone(), legacy, other_stage, progress, success]);
+    assert_eq!(report["last_lightroom_error"]["code"], failure["code"]);
+    assert_eq!(report["last_lightroom_error"]["counts"], failure["counts"]);
+    assert!(
+        report["last_lightroom_error"]["explanation"]
+            .as_str()
+            .unwrap()
+            .contains("pust")
+    );
+    assert!(
+        report["last_lightroom_error"]["next_step"]
+            .as_str()
+            .unwrap()
+            .contains("Odśwież")
+    );
+    assert_eq!(report["last_worker_error"]["code"], "LR_JOB_INCOMPLETE");
+}
+
+#[test]
+fn diagnostics_explains_progress_failure_using_only_the_classified_sdk_reason() {
+    let failure = json!({
+        "component":"PreviewGeneratorLightroom", "stage":"progress",
+        "code":"LR_EXPORT_PROGRESS_UNAVAILABLE", "event_id":ID, "unix_time":3,
+        "lightroom_version":"15.1", "counts":{"exportFailed":1,"sdkException":1,"sdkReason":3},
+        "explanation":"private-raw-exception", "next_step":"private-raw-exception"
+    });
+    let progress = json!({
+        "component":"PreviewGeneratorLightroom", "stage":"progress",
+        "code":"LR_EXPORT_PROGRESS_UNAVAILABLE", "event_id":ID, "unix_time":4
+    });
+    let report = lightroom_diagnostics(&[failure, progress]);
+    let error = &report["last_lightroom_error"];
+    assert_eq!(error["code"], "LR_EXPORT_PROGRESS_UNAVAILABLE");
+    assert_eq!(error["stage"], "progress");
+    assert_eq!(error["lightroom_version"], "15.1");
+    assert!(
+        error["explanation"]
+            .as_str()
+            .unwrap()
+            .contains("paska postępu")
+    );
+    assert!(error["sdk_reason"].as_str().unwrap().contains("blokad"));
+    assert!(error["next_step"].as_str().unwrap().contains("Zamknij"));
+    assert!(!report.to_string().contains("private-raw-exception"));
+}
+
+#[test]
+fn diagnostics_explains_win32_rename_errors_in_the_worker_summary() {
+    let profile = tempfile::tempdir().unwrap();
+    let logs = profile.path().join("PreviewGenerator/Logs");
+    fs::create_dir_all(&logs).unwrap();
+    for (number, os_code, explanation, next_step) in [
+        ("1", 32, "blokad", "Zamknij"),
+        ("2", 5, "odmówił dostępu", "uprawnienia"),
+    ] {
+        let worker_error = json!({
+            "component":"PreviewGeneratorWorker", "job_id":ID, "event_id":ID,
+            "stage":"source_folder", "code":"LR_JOB_INCOMPLETE", "status":"ERROR", "unix_time":1,
+            "errors":[{"operation":"rename_output","code":"KADR_OUTPUT_WRITE","os_code":os_code}]
+        });
+        fs::write(
+            logs.join(format!("job-{ID}.json")),
+            worker_error.to_string(),
+        )
+        .unwrap();
+        let report_id = format!("0637fb3b-8dee-45e8-b2e1-00000000000{number}");
+        let process = Command::new(env!("CARGO_BIN_EXE_PreviewGeneratorWorker"))
+            .env("TEMP", profile.path())
+            .env("TMP", profile.path())
+            .env("LOCALAPPDATA", profile.path())
+            .args(["--diagnostics", &report_id])
+            .status()
+            .unwrap();
+        assert!(process.success(), "diagnostics exit {:?}", process.code());
+        let path = profile.path().join(format!(
+            "PreviewGenerator/Reports/diagnostics-{report_id}.json"
+        ));
+        let report: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let error = &report["last_worker_error"];
+        assert_eq!(error["code"], "LR_JOB_INCOMPLETE");
+        assert_eq!(error["errors"][0]["os_code"], os_code);
+        assert!(error["explanation"].as_str().unwrap().contains(explanation));
+        assert!(error["next_step"].as_str().unwrap().contains(next_step));
+    }
+}
+
 #[test]
 fn a_cancel_marker_stops_the_job_before_any_new_output() {
     let profile = tempfile::tempdir().unwrap();

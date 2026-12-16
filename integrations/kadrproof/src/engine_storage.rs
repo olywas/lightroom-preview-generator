@@ -198,6 +198,12 @@ pub(super) fn lock_file(path: &Path) -> io::Result<File> {
     open_regular(path, 0, None)
 }
 
+// Inspect and discard through the same handle. Never follow a reparse point
+// or remove a replacement by name after validating a different file.
+pub(super) fn open_for_cleanup(path: &Path) -> io::Result<File> {
+    open_regular(path, 0, Some(GENERIC_READ | DELETE))
+}
+
 pub(super) fn transient_lock(path: &Path) -> io::Result<File> {
     File::options()
         .write(true)
@@ -610,7 +616,7 @@ pub(super) fn write_failure(error: &io::Error) -> Option<(&'static str, &io::Err
         .map(|failure| (failure.operation, &failure.cause))
 }
 
-fn delete_file(file: &File) -> io::Result<()> {
+pub(super) fn delete_file(file: &File) -> io::Result<()> {
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
     // SAFETY: The live handle identifies the file validated by the caller, even if
     // another file later takes its pathname.

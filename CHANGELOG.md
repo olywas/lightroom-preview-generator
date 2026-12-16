@@ -1,5 +1,11 @@
 # Historia zmian
 
+## 1.8.8 · 16 grudnia 2026
+
+- Eksport WebP u źródła pomija renderowanie oryginałów i chroni zaznaczenie przed pominięciem podczas planowania nazw. Gdy Lightroom zwróci pustą listę, wtyczka sprawdza, czy nadal aktywny jest ten sam wybór z zatwierdzonego okna. Przy niejednoznacznym wyborze zatrzymuje eksport i podaje dokładniejszy kod.
+- Raport pokazuje wersję Lightrooma, liczniki eksportu, cechy ścieżek i kategorię wyjątku SDK, jeśli są dostępne. Osobno opisuje ostatni błąd Lightrooma i silnika wraz z dalszym krokiem. Nazwy klientów i pełne ścieżki pozostają poza raportem.
+- Gdy zabraknie miejsca w limicie raportów tymczasowych Lightrooma, silnik usuwa najstarsze rozpoznane raporty tego typu. Raporty wewnątrz folderów sesji pozostają chronione.
+
 ## 1.8.7 · 16 grudnia 2026
 
 - Generator ponawia zapis przy przejściowej blokadzie. Przy ponowieniu zmiany nazwy pliku sprawdza jego tożsamość i zawartość. Przy zastępowaniu otwartego indeksu na udziale sieciowym Windows może zwrócić kod 5 zamiast kodu blokady. Generator osobno sprawdza, czy plik jest zablokowany.

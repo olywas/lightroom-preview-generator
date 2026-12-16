@@ -1,16 +1,16 @@
 # Preview Generator for Lightroom Classic
 
-[Polski](README.md) · **English** · 1.8.7 for Windows x64 and Lightroom Classic 15
+[Polski](README.md) · **English** · 1.8.8 for Windows x64 and Lightroom Classic 15
 
 Preview Generator creates WebP previews of exported photos or a complete folder. It records the current selection and star ratings separately. Files stay on the drive you choose. You can work offline without a website account.
 
-[Download version 1.8.7 for Windows x64](https://github.com/olywas/lightroom-preview-generator/releases/tag/v1.8.7)
+[Download version 1.8.8 for Windows x64](https://github.com/olywas/lightroom-preview-generator/releases/tag/v1.8.8)
 
-## Install or upgrade to 1.8.7
+## Install or upgrade to 1.8.8
 
-Run **PreviewGenerator-Setup-1.8.7-x64.exe** from the release page to install, upgrade or repair the plug-in. It supports a direct upgrade from the original HayFoto 0.1.0 and Preview Generator 0.1.1 and 0.1.2 releases, even when their built-in updater fails.
+Run **PreviewGenerator-Setup-1.8.8-x64.exe** from the release page to install, upgrade or repair the plug-in. It supports a direct upgrade from the original HayFoto 0.1.0 and Preview Generator 0.1.1 and 0.1.2 releases, even when their built-in updater fails.
 
-1. Start the 1.8.7 installer. Check the detected folder and version. If you added the plug-in manually, choose the same folder shown in **File → Plug-in Manager**. A new destination creates a separate installation.
+1. Start the 1.8.8 installer. Check the detected folder and version. If you added the plug-in manually, choose the same folder shown in **File → Plug-in Manager**. A new destination creates a separate installation.
 2. Choose **Update**. The same version offers **Repair**. A new installation offers **Install**. For later signed updates, choose **Library → Plug-in Extras → Preview Generator – Check for updates → Update**. The window downloads and verifies the package after that one confirmation.
 3. When prompted, save your work, allow preview generation to finish and close Lightroom Classic. Leave the installer open. It resumes automatically. You can cancel before files are replaced. Once it confirms success, reopen Lightroom Classic and check the version in Plug-in Manager.
 
@@ -51,7 +51,7 @@ Use one installation method. When updating a manually added plug-in, keep the sa
 ## Install with the EXE
 
 1. Close Lightroom Classic and wait for any active generation to finish.
-2. Run `PreviewGenerator-Setup-1.8.7-x64.exe`. The installer includes the plug-in, generator and codecs. The installer and updater require Windows .NET Framework 4.8.
+2. Run `PreviewGenerator-Setup-1.8.8-x64.exe`. The installer includes the plug-in, generator and codecs. The installer and updater require Windows .NET Framework 4.8.
 3. Open **File → Export**. Setup installs the preset in your Windows profile.
 
 Setup installs the plug-in for the current user at `%APPDATA%\Adobe\Lightroom\Modules\PreviewGenerator.lrplugin`. If the menu is missing, open **File → Plug-in Manager** and check whether Preview Generator is enabled. If it is missing, click **Add** and select the entire `PreviewGenerator.lrplugin` folder. [Adobe instructions](https://helpx.adobe.com/lightroom-classic/desktop/export-photos/export-presets-settings-plug-ins.html)
@@ -98,7 +98,7 @@ In the index, `selected` records membership in the saved selection. A `rating` o
 
 ## Upgrading older releases and recovering a swap
 
-- If the detected version is correct, choose **Update** once. If you already have the plug-in and see **Install**, use **Browse** to select its existing directory as shown in Plug-in Manager. Close any older installer before starting 1.8.7.
+- If the detected version is correct, choose **Update** once. If you already have the plug-in and see **Install**, use **Browse** to select its existing directory as shown in Plug-in Manager. Close any older installer before starting 1.8.8.
 - The 0.1.0 folder was named **HayFoto.lrplugin**. Setup detects it beside the suggested **PreviewGenerator.lrplugin** destination. If both exist, check the active path in Lightroom. Setup keeps the two copies separate.
 - Setup checks the previous plug-in, moves the directory to a sibling **PreviewGenerator-….previous** folder and verifies the backup before installing the new files. Select **Open backup** after the upgrade. This backup covers the plug-in only. Photos, the Lightroom catalog and external presets are outside its scope.
 - If the swap was interrupted, close Lightroom, run the same installer again and use the proposed path. Setup restores the previous plug-in and resumes the upgrade or verifies the completed swap. If files changed and verification fails, keep both folders, the recovery journal and the error code and incident ID.
@@ -106,13 +106,13 @@ In the index, `selected` records membership in the saved selection. A `rating` o
 
 ## Future updates
 
-Open **Library → Plug-in Extras → Preview Generator – Check for updates (1.8.7)**. The menu shows the loaded version. A successful check also shows the version available on the public GitHub channel. For `LR_UPDATE_VERSION_MISMATCH`, restart Lightroom and check the plug-in path in Plug-in Manager. A connection error leaves the online version unknown. Copy the code and incident ID and open the report when available.
+Open **Library → Plug-in Extras → Preview Generator – Check for updates (1.8.8)**. The menu shows the loaded version. A successful check also shows the version available on the public GitHub channel. For `LR_UPDATE_VERSION_MISMATCH`, restart Lightroom and check the plug-in path in Plug-in Manager. A connection error leaves the online version unknown. Copy the code and incident ID and open the report when available.
 
 Checks no longer require Lightroom to write a request file. The worker still needs an accessible temporary directory to respond and to process preview jobs. You can retry failed checks on the same day.
 
 ### Update window
 
-Choose **Library → Plug-in Extras → Preview Generator – Check for updates (1.8.7)**. If a newer release is available, choose **Update**. The Windows window shows bytes downloaded, signature verification, extraction and installation. The optional daily check only notifies you.
+Choose **Library → Plug-in Extras → Preview Generator – Check for updates (1.8.8)**. If a newer release is available, choose **Update**. The Windows window shows bytes downloaded, signature verification, extraction and installation. The optional daily check only notifies you.
 
 When prompted, save your work and close Lightroom Classic. Let any preview jobs finish. The updater waits for up to 24 hours. You can cancel until the file swap starts. Reopen Lightroom after the success message. Windows can stay running.
 
@@ -131,6 +131,10 @@ When prompted, save your work and close Lightroom Classic. Let any preview jobs 
 Version 0.1.0 appears separately as **HayFoto**. For a manually added copy, select that entry only in Plug-in Manager and choose **Remove**. If the folder is already gone from Modules, restart Lightroom and check again.
 
 ## Local diagnostics
+
+When Lightroom passes an empty list during an export at source, the plug-in can recheck the selection from the confirmed export dialog once within two minutes. If the selection changed, a filter is detected or confirmation is missing, reopen Export, verify the folder and wait for the counters.
+
+The report separates the latest Lightroom and worker errors. It includes a Polish explanation and recovery hint, export counts, collision settings and the Lightroom version when available. It records path length, depth, non-ASCII characters and drive or UNC format. A drive letter may also represent a network share. When possible, SDK exceptions include a category and script line number. Raw exception text and directory names are omitted.
 
 1. Open **File → Plug-in Manager → Preview Generator → Diagnostics → Save diagnostic report**.
 2. File Explorer selects `%LOCALAPPDATA%\PreviewGenerator\Reports\diagnostics-ID.json`. The single report includes recent errors, Windows error codes, operation timings and the latest available job status, including cancellation requests.

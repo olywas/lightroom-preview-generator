@@ -6,7 +6,7 @@
 Windows x64 &nbsp;·&nbsp; Lightroom Classic 15 &nbsp;·&nbsp; Polski / English</p>
 
 <p align="center">
-  <a href="https://github.com/olywas/lightroom-preview-generator/releases/download/v1.8.7/PreviewGenerator-Setup-1.8.7-x64.exe"><strong>Pobierz 1.8.7 dla Windows</strong></a> &nbsp;·&nbsp;
+  <a href="https://github.com/olywas/lightroom-preview-generator/releases/download/v1.8.8/PreviewGenerator-Setup-1.8.8-x64.exe"><strong>Pobierz 1.8.8 dla Windows</strong></a> &nbsp;·&nbsp;
   <a href="integrations/lightroom/README.md">Instalacja i obsługa</a> &nbsp;·&nbsp;
   <a href="integrations/lightroom/README.en.md">English guide</a> &nbsp;·&nbsp;
   <a href="CHANGELOG.md">Co nowego</a> &nbsp;·&nbsp;
@@ -21,7 +21,7 @@ Zaznacz jedno zdjęcie z sesji i otwórz **Plik → Eksportuj… → Eksportuj d
 
 ## Pierwsze uruchomienie
 
-1. Pobierz [instalator dla Windows x64](https://github.com/olywas/lightroom-preview-generator/releases/download/v1.8.7/PreviewGenerator-Setup-1.8.7-x64.exe). Otwórz EXE i sprawdź wskazany folder. Jeśli masz starszą wersję, wskaż dotychczasową wtyczkę. Instalator poczeka na zamknięcie Lightrooma i zachowa kopię poprzedniej wersji.
+1. Pobierz [instalator dla Windows x64](https://github.com/olywas/lightroom-preview-generator/releases/download/v1.8.8/PreviewGenerator-Setup-1.8.8-x64.exe). Otwórz EXE i sprawdź wskazany folder. Jeśli masz starszą wersję, wskaż dotychczasową wtyczkę. Instalator poczeka na zamknięcie Lightrooma i zachowa kopię poprzedniej wersji.
 2. W Lightroomie wybierz **Plik → Eksportuj…** (Ctrl+Shift+E), a następnie **Preview Generator** w polu **Eksportuj do**. Preset **Oryginały RAW + WebP** domyślnie przygotowuje podglądy u źródła, bez kopiowania oryginałów.
 3. Sprawdź zakres, miejsce zapisu i jakość WebP. Jeśli kopiujesz oryginały, wskaż pusty folder. Kliknij **Eksportuj**. Po zakończeniu sprawdź liczbę podglądów.
 
@@ -64,7 +64,7 @@ Generowanie działa lokalnie i nie wymaga logowania. Wtyczka nie publikuje galer
 
 ## English
 
-[Download for Windows x64](https://github.com/olywas/lightroom-preview-generator/releases/download/v1.8.7/PreviewGenerator-Setup-1.8.7-x64.exe) · [Installation and usage](integrations/lightroom/README.en.md)
+[Download for Windows x64](https://github.com/olywas/lightroom-preview-generator/releases/download/v1.8.8/PreviewGenerator-Setup-1.8.8-x64.exe) · [Installation and usage](integrations/lightroom/README.en.md)
 
 Open **File → Export → Export To → Preview Generator**. **At source, no copies** creates WebP previews of all supported photos in one folder, including rejects and uncatalogued originals. Use **Selected + copies** with a separate destination to export previews of only the selected photos. **In catalog** counts matching originals. **AI shortlist** can reflect a partial import after culling. If you imported only part of the folder for another reason, pick **Keep existing marks**. [Local diagnostic reports](integrations/lightroom/README.en.md#local-diagnostics)
 
