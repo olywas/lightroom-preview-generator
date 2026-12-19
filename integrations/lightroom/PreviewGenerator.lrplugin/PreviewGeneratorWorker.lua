@@ -418,20 +418,50 @@ local function runConversion(execute, progressPath, cancelPath, id, hooks, start
     return executed, exitCode
 end
 
-local function run(id, lang, mode, selection, release, hooks, startedAt, approval)
-    local function report(code, counts)
-        Diagnostics.log(id, 'worker', code, (LrDate.currentTime() - startedAt) * 1000, counts)
+-- The SDK may block inside a single filesystem call. Let Lightroom handle a
+-- pending cancel before starting the next one. Log only fixed operation names.
+local function probe(hooks, report, name, fn, argument)
+    if not hooks then return fn(argument), nil end
+    report('LR_WORKER_PROBE_' .. name .. '_STARTED')
+    local start = LrDate.currentTime()
+    local ok, value = LrTasks.pcall(fn, argument)
+    local elapsed = (LrDate.currentTime() - start) * 1000
+    if not ok then
+        local counts = { idleMs = elapsed }
+        Diagnostics.exception(counts, value)
+        report('LR_WORKER_PROBE_' .. name .. '_FAILED', counts)
+        return nil, 'LR_WORKER_UNEXPECTED'
     end
+    if elapsed >= 1000 then
+        report('LR_WORKER_PROBE_' .. name .. '_SLOW', { idleMs = elapsed })
+        LrTasks.yield()
+    end
+    local read, canceled = LrTasks.pcall(hooks.isCanceled)
+    if not read then return nil, 'LR_WORKER_CANCEL_CHECK_FAILED' end
+    if canceled then
+        report('LR_WORKER_PREFLIGHT_CANCELLED')
+        return nil, 'LR_JOB_CANCELLED'
+    end
+    return value
+end
+
+local function run(id, lang, mode, selection, release, hooks, startedAt, report, approval)
     if not validId(id) then return nil, 'LR_WORKER_INVALID_ID' end
     if not WIN_ENV then return nil, 'LR_WORKER_WINDOWS_REQUIRED' end
     local exe = LrPathUtils.child(LrPathUtils.child(_PLUGIN.path, 'bin'), 'PreviewGeneratorWorker.exe')
     if not safeExe(exe) then return nil, 'LR_WORKER_UNSAFE_PATH' end
-    if LrFileUtils.exists(exe) ~= 'file' then return nil, 'LR_WORKER_MISSING' end
+    local exeType, exeError = probe(hooks, report, 'EXE', LrFileUtils.exists, exe)
+    if exeError then return nil, exeError end
+    if exeType ~= 'file' then return nil, 'LR_WORKER_MISSING' end
 
-    local temp = LrPathUtils.getStandardFilePath('temp')
-    if type(temp) ~= 'string' or not LrPathUtils.isAbsolute(temp) or LrFileUtils.exists(temp) ~= 'directory' then
+    local temp, pathError = probe(hooks, report, 'TEMP_PATH', LrPathUtils.getStandardFilePath, 'temp')
+    if pathError then return nil, pathError end
+    if type(temp) ~= 'string' or not LrPathUtils.isAbsolute(temp) then
         return nil, 'LR_WORKER_TEMP_UNAVAILABLE'
     end
+    local tempType, tempError = probe(hooks, report, 'TEMP_FOLDER', LrFileUtils.exists, temp)
+    if tempError then return nil, tempError end
+    if tempType ~= 'directory' then return nil, 'LR_WORKER_TEMP_UNAVAILABLE' end
     local base = LrPathUtils.child(temp, 'preview-' .. id)
     if mode == 'check' or mode == 'install' then
         return runUpdate(exe, temp, base .. '.result', id, lang, mode, release)
@@ -444,14 +474,18 @@ local function run(id, lang, mode, selection, release, hooks, startedAt, approva
     end
     local path, resultPath, progressPath = base .. '.json', base .. '.result', base .. '.progress'
     local failedPath, cancelPath = base .. '.failed', base .. '.cancel'
-    if LrFileUtils.exists(path) or LrFileUtils.exists(resultPath)
-        or LrFileUtils.exists(progressPath) or LrFileUtils.exists(failedPath) or LrFileUtils.exists(cancelPath) then
-        return nil, 'LR_WORKER_TEMP_COLLISION'
+    local suffixes = { 'json', 'result', 'progress', 'failed', 'cancel' }
+    for index, suffix in ipairs(suffixes) do
+        if hooks and hooks.checkingTemp and not LrTasks.pcall(hooks.checkingTemp, index, #suffixes) then
+            return nil, 'LR_EXPORT_PROGRESS_UNAVAILABLE'
+        end
+        local exists, err = probe(hooks, report, suffix:upper(), LrFileUtils.exists, base .. '.' .. suffix)
+        if err then return nil, err end
+        if exists then return nil, 'LR_WORKER_TEMP_COLLISION' end
     end
-    if hooks then
-        local read, canceled = LrTasks.pcall(hooks.isCanceled)
-        if not read then return nil, 'LR_WORKER_CANCEL_CHECK_FAILED' end
-        if canceled then return nil, 'LR_JOB_CANCELLED' end
+    if hooks and hooks.beforeWrite then
+        local current, issue = hooks.beforeWrite()
+        if not current then return nil, issue end
     end
     report('LR_WORKER_JOB_WRITE_STARTED')
     local job = jobJson(lang, mode, selection, approval)
@@ -509,7 +543,7 @@ local function run(id, lang, mode, selection, release, hooks, startedAt, approva
             selection = refreshed
         end
         report('LR_SOURCE_REVIEW_APPROVED')
-        return run(id, lang, mode, selection, release, hooks, startedAt, result.token)
+        return run(id, lang, mode, selection, release, hooks, startedAt, report, result.token)
     end
     if result.status == 'ERROR' and result.code == 'LR_JOB_INCOMPLETE' then
         result.failedNames = failedNames(failedPath)
@@ -525,6 +559,21 @@ function Worker.run(id, lang, mode, selection, release, hooks)
     local start = LrDate.currentTime()
     local stage = (mode == 'install' or mode == 'check') and 'updates'
         or (mode == 'diagnostics' and 'diagnostics' or 'worker')
+    local measureLog = stage == 'worker' and hooks ~= nil
+    local previousLogMs
+    local function report(code, values, elapsed)
+        if previousLogMs then
+            local withTiming = { previousWorkerLogMs = previousLogMs }
+            if values then
+                for key, value in pairs(values) do withTiming[key] = value end
+            end
+            values = withTiming
+        end
+        -- Carry this write's duration forward in the same worker's next event.
+        local before = (measureLog or elapsed == nil) and LrDate.currentTime()
+        Diagnostics.log(id, stage, code, elapsed or (before - start) * 1000, values)
+        if measureLog then previousLogMs = (LrDate.currentTime() - before) * 1000 end
+    end
     local counts
     if mode == 'open_folder' then
         counts = {}
@@ -533,10 +582,10 @@ function Worker.run(id, lang, mode, selection, release, hooks)
         counts = { total = #selection.photos, quality = selection.quality or 80 }
     end
     -- Take the snapshot before logging the act of creating it.
-    if mode ~= 'diagnostics' then Diagnostics.log(id, stage, 'LR_WORKER_STARTED', 0, counts) end
-    local ok, result, code = LrTasks.pcall(run, id, lang, mode, selection, release, hooks, start)
+    if mode ~= 'diagnostics' then report('LR_WORKER_STARTED', counts, 0) end
+    local ok, result, code = LrTasks.pcall(run, id, lang, mode, selection, release, hooks, start, report)
     if not ok then result, code = nil, 'LR_WORKER_UNEXPECTED' end
-    Diagnostics.log(id, stage, code or (result and result.code), (LrDate.currentTime() - start) * 1000, counts)
+    report(code or (result and result.code), counts)
     return result, code
 end
 

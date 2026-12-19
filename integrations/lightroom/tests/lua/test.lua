@@ -201,6 +201,18 @@ local function simulate(options)
     end
 
     local function fileType(path)
+        if options.probeDelay and #result.jobs == 0 and path:sub(1, #temp + 9) == temp .. '\\preview-' then
+            if options.interruptOnProbe == path:match('%.(%a+)$') then
+                result.beforeInterruption = result.logs[#result.logs]
+                error('access denied: ' .. path)
+            end
+            result.clock = result.clock + options.probeDelay
+            if options.switchCatalogOnProbe == path:match('%.(%a+)$') then
+                activeCatalog = setmetatable({}, { __index = catalog })
+            end
+            if options.cancelOnProbe == path:match('%.(%a+)$') then canceled = true end
+            if options.collisionOnProbe == path:match('%.(%a+)$') then return 'file' end
+        end
         if path == exe then return not options.missingExe and 'file' end
         if path == output then
             result.outputChecks = result.outputChecks + 1
@@ -552,6 +564,8 @@ local function simulate(options)
     local modules = {}
     local function captureLog(id, stage, code, ms, counts)
         result.logs[#result.logs+1] = { id = id, stage = stage, code = code, ms = ms, counts = counts }
+        local delay = options.diagnosticDelays and options.diagnosticDelays[code]
+        if delay then result.clock = result.clock + delay end
         return true
     end
     function require(name)
@@ -621,7 +635,8 @@ local function simulate(options)
                     for _, action in ipairs(result.tasks) do action() end
                 end
                 result.tasks = {}
-                provider.endDialog(settings, options.exportDialogResult)
+                if not options.beforeEndDialog then provider.endDialog(settings, options.exportDialogResult) end
+                if options.lostConfirmation then settings.pgSourceTicket = 'unknown-dialog-key' end
                 if options.ticketAge then result.clock = result.clock + options.ticketAge end
                 if options.moveAfterApproval then firstActive[1] = 'D:\\Nowa sesja\\A.CR3' end
                 folderFiles = options.filesAfterApproval or folderFiles
@@ -1460,6 +1475,94 @@ test('podglądy u źródła mają niezależny postęp', function()
     assert(previews.portions[2][1] == 2 and previews.portions[2][2] == 3)
 end)
 
+test('anulowanie podczas kontroli TEMP przerywa kolejne wolne odczyty przed uruchomieniem silnika', function()
+    for index, suffix in ipairs { 'json', 'result', 'progress', 'failed', 'cancel' } do
+        local r = simulate { exportRenditions = { exportRow('A.CR3', 0) },
+            exportDialogResult = 'ok', probeDelay = 24, cancelOnProbe = suffix }
+        assert(r.logs[#r.logs].code == 'LR_EXPORT_CANCELED')
+        assert(#r.jobs == 0 and r.progressDone == 1 and not r.summary)
+        assert(r.clock == 24 * index, 'Po anulowaniu wykonano zbędne sprawdzenia TEMP')
+        local slow, stop
+        for _, event in ipairs(r.logs) do
+            if event.code == 'LR_WORKER_PROBE_' .. suffix:upper() .. '_SLOW' then slow = event end
+            if event.code == 'LR_WORKER_PREFLIGHT_CANCELLED' then stop = event end
+            assert(event.code ~= 'LR_WORKER_JOB_WRITE_STARTED')
+        end
+        assert(slow and slow.counts.idleMs == 24000 and stop and slow.id == stop.id)
+    end
+end)
+
+test('rozróżnia czas zapisu poprzedniego logu od szybkiej kontroli TEMP', function()
+    local r = simulate { exportRenditions = { exportRow('A.CR3', 0) }, exportDialogResult = 'ok',
+        diagnosticDelays = { LR_WORKER_STARTED = 25, LR_WORKER_TEMP_READY = 119 } }
+    local entries = {}
+    for _, event in ipairs(r.logs) do
+        assert(not event.code:match('^LR_WORKER_PROBE_.*_SLOW$'))
+        if event.stage ~= 'worker' and event.counts then assert(event.counts.previousWorkerLogMs == nil) end
+        entries[event.code] = event
+    end
+    local start = entries.LR_WORKER_STARTED
+    local exe = entries.LR_WORKER_PROBE_EXE_STARTED
+    local job = entries.LR_WORKER_PROBE_JSON_STARTED
+    assert(start.counts.total == 1 and start.counts.previousWorkerLogMs == nil and start.ms == 0)
+    assert(exe.id == start.id and job.id == start.id and #r.jobs == 1)
+    assert(exe.ms == 25000 and exe.counts and exe.counts.previousWorkerLogMs == 25000)
+    assert(job.ms == 144000 and job.counts and job.counts.previousWorkerLogMs == 119000)
+end)
+
+test('przed zablokowanym odczytem TEMP pozostaje etap bez prywatnej ścieżki', function()
+    local r = simulate { exportRenditions = { exportRow('A.CR3', 0) },
+        probeDelay = 0, interruptOnProbe = 'progress' }
+    rejected(r, 'LR_WORKER_UNEXPECTED')
+    local last = assert(r.beforeInterruption)
+    assert(last.code == 'LR_WORKER_PROBE_PROGRESS_STARTED', 'Brak śladu rozpoczęcia sprawdzania pliku postępu')
+    for _, row in ipairs(r.logs) do
+        if row.code == 'LR_WORKER_PROBE_PROGRESS_FAILED' then
+            assert(row.id == last.id and row.counts.sdkReason == 2)
+            for _, value in pairs(row.counts) do assert(type(value) == 'number') end
+            return
+        end
+    end
+    error('Brak zapisu błędu sprawdzania pliku postępu')
+end)
+
+test('819 zaznaczonych, 842 RAW i wolne odczyty TEMP bez anulowania dają jedno kompletne zlecenie', function()
+    local rows, files = {}, {}
+    for i = 1, 842 do
+        local row = exportRow(string.format('Kadr%04d.CR3', i), 0)
+        row.photo[4] = 0
+        files[i] = row.photo[1]
+        if i <= 819 then rows[i] = row end
+    end
+    files[843] = source .. '\\opis.txt'
+    local r = simulate { exportRenditions = rows, files = files, exportDialogResult = 'ok',
+        copyExportSettings = true, probeDelay = 24, ai = 'auto' }
+    assert(#r.jobs == 1 and r.renderCalls == 0 and r.skipped == 819)
+    local _, total = r.jobs[1].body:gsub('"name":', '')
+    local _, count = r.jobs[1].body:gsub('"selected":true', '')
+    assert(total == 842 and count == 819)
+    assert(r.logs[#r.logs].code == 'LR_JOB_DONE' and r.progressDone == 1)
+end)
+
+test('eksport sygnalizuje postęp przygotowań i sprawdza katalog po długiej kontroli TEMP', function()
+    for _, lang in ipairs { 'pl', 'en' } do
+        local r = simulate { exportRenditions = { exportRow('A.CR3', 0) }, lang = lang,
+            exportDialogResult = 'ok', lostConfirmation = true, probeDelay = 24, switchCatalogOnProbe = 'cancel' }
+        rejected(r, 'LR_EXPORT_SOURCE_UNVERIFIED')
+        for i = 1, 5 do
+            contains(table.concat(r.captions, '|'), (lang == 'pl' and 'Pliki tymczasowe' or 'Temporary files') .. ' · ' .. i .. ' / 5')
+        end
+        assert(#r.portions == 0)
+    end
+end)
+
+test('kontrola wszystkich pięciu kolizji TEMP nadal chroni pliki przed zapisem', function()
+    for _, suffix in ipairs { 'json', 'result', 'progress', 'failed', 'cancel' } do
+        rejected(simulate { exportRenditions = { exportRow('A.CR3', 0) }, probeDelay = 0,
+            collisionOnProbe = suffix }, 'LR_WORKER_TEMP_COLLISION')
+    end
+end)
+
 test('anuluje eksport WebP podczas postępu lub przed pierwszą próbką', function()
     local rows = { exportRow('A.CR3'), exportRow('B.CR3') }
     for _, scope in ipairs { 'source', 'selected' } do
@@ -1477,7 +1580,7 @@ test('anuluje eksport WebP podczas postępu lub przed pierwszą próbką', funct
                 assert(#result.portions == 0)
             else
                 assert(#result.portions >= 1)
-                assert(result.captions[2] == 'Previews processed · 1 / 3')
+                contains(table.concat(result.captions, '|'), 'Previews processed · 1 / 3')
             end
         end
     end
@@ -2069,10 +2172,102 @@ test('potwierdzone okno porównuje katalog sesji i aktywny katalog Lightrooma', 
     end
 end)
 
-test('niepusta sesja nie omija niedokończonego, niepełnego ani wygasłego potwierdzenia', function()
-    for _, variant in ipairs { { leaveInventoryPending = true }, { noFolderApi = true }, { ticketAge = 180 } } do
-        variant.exportRenditions, variant.exportDialogResult = { exportRow('A.CR3', 5) }, 'ok'
-        rejected(simulate(variant), 'LR_EXPORT_SOURCE_UNVERIFIED')
+local function assertSourceVerificationReason(result, code)
+    local failure, reason = result.logs[#result.logs], result.logs[#result.logs - 1]
+    assert(failure.code == 'LR_EXPORT_SOURCE_UNVERIFIED' and failure.counts.exportFailed == 1)
+    assert(reason and reason.code == code and reason.stage == 'export' and reason.id == failure.id,
+        'Brakuje wpisu przyczyny ' .. code .. ' przed błędem eksportu z tym samym ID')
+end
+
+test('Ctrl+A przed endDialog rozpoznaje 819 zdjęć w katalogu i generuje 842 WebP w folderze źródłowym', function()
+    local rows, files = {}, {}
+    for i = 1, 842 do
+        local row = exportRow(string.format('Kadr%04d.CR3', i), 0)
+        row.photo[4] = 0
+        files[i] = row.photo[1]
+        if i <= 819 then rows[i] = row end
+    end
+    files[843] = source .. '\\opis.txt'
+    local r = simulate { exportRenditions = rows, files = files, exportDialogResult = 'ok',
+        copyExportSettings = true, beforeEndDialog = true, ai = 'auto' }
+    assert(#r.jobs == 1 and r.renderCalls == 0 and r.skipped == 819, viewText(r.summary))
+    local body = r.jobs[1].body
+    local _, total = body:gsub('"name":', '')
+    local _, count = body:gsub('"selected":true', '')
+    local _, ai = body:gsub('"ai":true', '')
+    assert(total == 842 and count == 819 and ai == 819 and decodeTestJob(body).folder == source)
+    assert(r.logs[#r.logs].code == 'LR_JOB_DONE')
+end)
+
+test('pełna sesja po utracie klucza, spóźnionym odczycie lub wygaśnięciu ponownie sprawdza zaznaczenie', function()
+    for _, args in ipairs { { lostConfirmation = true }, { leaveInventoryPending = true }, { ticketAge = 180 } } do
+        local row = exportRow('A.CR3', 5)
+        args.exportRenditions, args.exportDialogResult = { row }, 'ok'
+        local r = simulate(args)
+        assert(#r.jobs == 1 and decodeTestJob(r.jobs[1].body).folder == source, viewText(r.summary))
+        local recovered = false
+        for _, event in ipairs(r.logs) do
+            if event.code == 'LR_EXPORT_SOURCE_REVERIFIED' and event.counts.activeSelectedCount == 1 then recovered = true end
+        end
+        assert(recovered and r.renderCalls == 0)
+    end
+end)
+
+test('ponowna weryfikacja odmawia zapisu przy zmianie wyboru, filtrze, braku katalogu lub zmianie plików', function()
+    local row, other = exportRow('A.CR3', 5), exportRow('B.CR3', 2)
+    for _, args in ipairs {
+        { lostConfirmation = true, photosAfterDialog = { other.photo }, code = 'LR_SELECTION_CHANGED' },
+        { lostConfirmation = true, photosAfterDialog = { row.photo, other.photo }, code = 'LR_SELECTION_CHANGED' },
+        { lostConfirmation = true, switchActiveCatalog = true, code = 'LR_EXPORT_SOURCE_UNVERIFIED' },
+        { lostConfirmation = true, exportFilters = { sample = 1 }, code = 'LR_EXPORT_SOURCE_FILTERED' },
+        { ticketAge = 180, filesAfterApproval = { row.photo[1] }, code = 'LR_EXPORT_SOURCE_CHANGED' },
+        { beforeEndDialog = true, filesAfterApproval = { row.photo[1] }, code = 'LR_EXPORT_SOURCE_CHANGED' },
+        { lostConfirmation = true, unrepresentedPhoto = other.photo, code = 'LR_EXPORT_SOURCE_SELECTION_INCOMPLETE' },
+    } do
+        args.exportRenditions, args.exportDialogResult = { row }, 'ok'
+        args.files, args.catalogPhotos = { row.photo[1], other.photo[1] }, { row.photo, other.photo }
+        rejected(simulate(args), args.code)
+    end
+    local result = simulate { exportRenditions = { row }, exportDialogResult = 'ok', noFolderApi = true }
+    rejected(result, 'LR_EXPORT_SOURCE_UNVERIFIED')
+    assertSourceVerificationReason(result, 'LR_EXPORT_SOURCE_TICKET_NOT_READY')
+end)
+
+test('diagnostyka odróżnia brak potwierdzenia pustej sesji od użytego potwierdzenia', function()
+    local row = exportRow('A.CR3', 5)
+    local result = simulate { exportRenditions = {}, skipDialog = true }
+    rejected(result, 'LR_EXPORT_SOURCE_UNVERIFIED')
+    assertSourceVerificationReason(result, 'LR_EXPORT_SOURCE_EMPTY_SESSION_NO_TICKET')
+
+    result = simulate { exportRenditions = { row }, exportDialogResult = 'ok', repeatExport = true }
+    assert(#result.jobs == 1)
+    contains(viewText(result.summary), 'LR_EXPORT_SOURCE_UNVERIFIED')
+    assertSourceVerificationReason(result, 'LR_EXPORT_SOURCE_TICKET_REUSED')
+end)
+
+test('diagnostyka odnotowuje niezgodność katalogu przy weryfikacji źródła', function()
+    local row = exportRow('A.CR3', 5)
+    for _, variant in ipairs {
+        { exportRenditions = {}, otherExportCatalog = true },
+        { exportRenditions = { row }, switchActiveCatalog = true },
+        { exportRenditions = { row }, switchCatalogOnProgress = true },
+    } do
+        variant.photos, variant.files, variant.catalogPhotos, variant.exportDialogResult =
+            { row.photo }, { row.photo[1] }, { row.photo }, 'ok'
+        local result = simulate(variant)
+        rejected(result, 'LR_EXPORT_SOURCE_UNVERIFIED')
+        assertSourceVerificationReason(result, 'LR_EXPORT_SOURCE_CATALOG_MISMATCH')
+    end
+end)
+
+test('okno blokuje Eksport podczas liczenia oraz odświeżania statystyk źródła', function()
+    local result = simulate { exportRenditions = { exportRow('A.CR3', 5) }, dialogOnly = true }
+    local refresh = assert(find(result.sections[1], function(view) return view.title == 'Odśwież' end))
+    for i = 1, 2 do
+        assert(result.settings.LR_cantExportBecause, 'Eksport jest aktywny podczas liczenia zdjęć')
+        result.tasks[i]()
+        assert(result.settings.LR_cantExportBecause == nil, 'Eksport pozostaje zablokowany po odczycie')
+        if i == 1 then refresh.action() end
     end
 end)
 

@@ -199,6 +199,31 @@ fn diagnostics_keeps_only_safe_lightroom_export_counts() {
 }
 
 #[test]
+fn diagnostics_preserves_only_bounded_worker_log_durations() {
+    let event = |time, stage, duration| {
+        json!({
+            "component":"PreviewGeneratorLightroom", "event_id":ID, "unix_time":time,
+            "stage":stage, "code":"LR_WORKER_PROBE_JSON_STARTED",
+            "counts":{"previousWorkerLogMs":duration,"total":842}
+        })
+    };
+    let report = lightroom_diagnostics(&[
+        event(2, "worker", json!(119000)),
+        event(3, "progress", json!(25000)),
+        event(4, "worker", json!(2147483648u64)),
+        event(5, "worker", json!(-1)),
+        event(6, "worker", json!("C:/private-log")),
+    ]);
+    assert_eq!(
+        report["events"][1]["counts"],
+        json!({"previousWorkerLogMs":119000,"total":842})
+    );
+    for row in &report["events"].as_array().unwrap()[2..] {
+        assert_eq!(row["counts"], json!({"total":842}));
+    }
+}
+
+#[test]
 fn diagnostics_retains_the_latest_lightroom_export_failure_alongside_worker_errors() {
     let export = |time, code| {
         json!({"component":"PreviewGeneratorLightroom", "stage":"export", "code":code,
@@ -220,16 +245,18 @@ fn diagnostics_retains_the_latest_lightroom_export_failure_alongside_worker_erro
     assert_eq!(report["last_worker_error"]["code"], "LR_JOB_INCOMPLETE");
 
     let mut failure = export(3, "LR_EXPORT_SOURCE_UNVERIFIED");
-    failure["counts"] = json!({"exportFailed":1, "sessionPhotoCount":8});
+    failure["counts"] = json!({
+        "exportFailed":1, "sessionPhotoCount":819, "renditionCount":819,
+        "renditionRows":819, "skipRenderCount":819
+    });
     let report = lightroom_diagnostics(&[failure.clone(), legacy, other_stage, progress, success]);
     assert_eq!(report["last_lightroom_error"]["code"], failure["code"]);
     assert_eq!(report["last_lightroom_error"]["counts"], failure["counts"]);
-    assert!(
-        report["last_lightroom_error"]["explanation"]
-            .as_str()
-            .unwrap()
-            .contains("pust")
-    );
+    let explanation = report["last_lightroom_error"]["explanation"]
+        .as_str()
+        .unwrap();
+    assert!(explanation.contains("potwierdzić folderu"));
+    assert!(!explanation.contains("pust"), "{explanation}");
     assert!(
         report["last_lightroom_error"]["next_step"]
             .as_str()

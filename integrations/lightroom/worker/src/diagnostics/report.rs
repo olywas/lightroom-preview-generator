@@ -351,6 +351,13 @@ fn event(raw: &[u8], id: Option<&str>) -> Option<Value> {
         row["counts"] = sanitize_counts(&source["counts"]);
         if id.is_none() {
             add_lightroom_counts(&source["counts"], &mut row["counts"]);
+            if row["stage"] == "worker"
+                && let Some(duration) = source["counts"]["previousWorkerLogMs"]
+                    .as_u64()
+                    .filter(|value| *value <= i32::MAX as u64)
+            {
+                row["counts"]["previousWorkerLogMs"] = duration.into();
+            }
         }
     }
     if id.is_none()
@@ -428,11 +435,11 @@ fn lightroom_error(row: &Value) -> Value {
             "Zaznacz oryginały z jednego folderu i ponownie otwórz okno Eksport.",
         ),
         "LR_EXPORT_SOURCE_UNVERIFIED" => (
-            "Lightroom przekazał pustą sesję eksportu i nie udało się potwierdzić folderu źródłowego.",
+            "Nie udało się potwierdzić folderu oryginałów w bieżącym katalogu Lightrooma.",
             "Otwórz Eksport, wybierz Preview Generator i kliknij „Odśwież”. Poczekaj na liczniki przed eksportem.",
         ),
         "LR_EXPORT_SOURCE_FILTERED" => (
-            "Lightroom przekazał pustą sesję przy włączonym filtrze eksportu.",
+            "Włączony filtr eksportu uniemożliwia ponowne potwierdzenie źródła.",
             "Sprawdź filtry w oknie Eksport i ponów próbę.",
         ),
         "LR_EXPORT_SOURCE_NO_ACTIVE" => (

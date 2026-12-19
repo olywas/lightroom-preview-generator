@@ -109,6 +109,10 @@ local function record(id, stage, code, elapsedMs, counts, unixTime)
             local value = boundedInteger(rawget(counts, name))
             if value then numericFields[#numericFields + 1] = string.format('"%s":%d', name, value) end
         end
+        if stage == 'worker' then
+            local duration = boundedInteger(rawget(counts, 'previousWorkerLogMs'))
+            if duration then numericFields[#numericFields + 1] = string.format('"previousWorkerLogMs":%d', duration) end
+        end
         if #numericFields > 0 then fields[#fields + 1] = '"counts":{' .. table.concat(numericFields, ',') .. '}' end
         local statusFields = {}
         for _, name in ipairs(statusKeys) do

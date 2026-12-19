@@ -11,6 +11,7 @@ local Worker = require 'PreviewGeneratorWorker'
 local Panel = {}
 local sessions = setmetatable({}, { __mode = 'k' })
 local confirmed = {}
+local claimed = setmetatable({}, { __mode = 'k' })
 local snapshotLifetime = 120
 local bind = LrView.bind
 
@@ -137,7 +138,7 @@ local function update(s, state)
     local validation = not Panel.previewDirectory(s) and state.strings.LR_EXPORT_PREVIEW_DIRECTORY_INVALID
     local pathIssue = a and a.catalogError == 'LR_EXPORT_FOLDER_PATH_MISMATCH'
     if pathIssue then validation = state.strings[a.catalogError] end
-    if WIN_ENV then s.LR_cantExportBecause = validation or nil end
+    if WIN_ENV then s.LR_cantExportBecause = validation or (state.loading and t.loading) or nil end
     s.pgHint = t.sourceOutputHint
     local ai = Catalog.aiMode(s.pgAI)
     s.pgAIHint = t.aiHints[ai] or t.sourceHint
@@ -246,22 +247,41 @@ function Panel.prepareDestination(s)
     if state then state.syncing = false end
 end
 
-local function expireSnapshots(now)
+local function expireSnapshots(now, requested)
+    local expired
     for key, snapshot in pairs(confirmed) do
         if now < snapshot.approved or now - snapshot.approved > snapshotLifetime then
             confirmed[key] = nil
+            if key == requested then expired = snapshot end
         end
     end
+    return expired
 end
 
-function Panel.takeSnapshot(s)
-    expireSnapshots(LrDate.currentTime())
+function Panel.takeSnapshot(s, session)
     local key = s.pgSourceTicket
+    local expired = expireSnapshots(LrDate.currentTime(), key)
     if key == nil or key == '' then return end
-    if type(key) ~= 'string' then return nil, true end
-    local snapshot = confirmed[key]
+    if claimed[session] then return nil, 'LR_EXPORT_SOURCE_TICKET_REUSED' end
+    claimed[session] = true
+    if key == 'unverified' then return nil, 'LR_EXPORT_SOURCE_TICKET_NOT_READY' end
+    -- Only the first return value authorizes recovery of an empty session.
+    -- A pending/expired inventory can constrain an independent live check.
+    if expired then return nil, 'LR_EXPORT_SOURCE_TICKET_EXPIRED', expired end
+    local snapshot = type(key) == 'string' and confirmed[key]
+    if not snapshot then
+        for _, state in pairs(sessions) do
+            if state.incident == key and state.snapshot then
+                local pending = state.snapshot
+                state.snapshot = nil
+                pending.previewDirectory = Panel.previewDirectory(s)
+                return nil, 'LR_EXPORT_SOURCE_TICKET_PENDING', pending
+            end
+        end
+        return nil, 'LR_EXPORT_SOURCE_TICKET_UNKNOWN'
+    end
     confirmed[key] = nil
-    return snapshot, true
+    return snapshot
 end
 
 function Panel.finish(s, why)

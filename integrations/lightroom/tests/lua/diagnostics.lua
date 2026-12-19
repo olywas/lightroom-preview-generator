@@ -220,8 +220,10 @@ do
     local load, files = sandbox()
     local diagnostics = load('PreviewGeneratorDiagnostics')
     assert(diagnostics.log(eventId, 'progress', 'LR_WORKER_HEARTBEAT', 60008,
-        { processed = 0, total = 100, idleMs = 60000 }))
-    assert(diagnostics.log(eventId, 'worker', 'LR_WORKER_PROCESS_EXITED', 61000, { exitCode = 1 }))
+        { processed = 0, total = 100, idleMs = 60000, previousWorkerLogMs = 5 }))
+    assert(diagnostics.log(eventId, 'worker', 'LR_WORKER_PROCESS_EXITED', 61000,
+        { exitCode = 1, previousWorkerLogMs = 24000 }))
+    assert(diagnostics.log(eventId, 'worker', 'LR_WORKER_RESULT_READ', 61001, { previousWorkerLogMs = private }))
     local _, file = next(files)
     assert(file.body:find('"stage":"progress","code":"LR_WORKER_HEARTBEAT"', 1, true))
     for _, field in ipairs { '"total":100', '"processed":0', '"idleMs":60000' } do
@@ -229,6 +231,8 @@ do
     end
     assert(file.body:find('"stage":"worker","code":"LR_WORKER_PROCESS_EXITED"', 1, true))
     assert(file.body:find('"exitCode":1', 1, true))
+    assert(file.body:find('"previousWorkerLogMs":24000', 1, true))
+    assert(select(2, file.body:gsub('"previousWorkerLogMs"', '')) == 1)
     assert(file.body:find('"event_id":"' .. eventId .. '"', 1, true))
 end
 

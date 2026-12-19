@@ -1,14 +1,14 @@
 # Preview Generator for Lightroom Classic
 
-[Polski](README.md) · **English** · 1.8.16 for Windows x64 and Lightroom Classic 15
+[Polski](README.md) · **English** · 1.8.17 for Windows x64 and Lightroom Classic 15
 
 Preview Generator creates WebP previews of a complete folder. One JSON file records selections, star ratings and flags. RAW, JPEG and XMP files stay untouched. You can work offline.
 
-[Download 1.8.16 for Windows](https://github.com/olywas/lightroom-preview-generator/releases/download/v1.8.16/PreviewGenerator-Setup-1.8.16-x64.exe) · [All releases](https://github.com/olywas/lightroom-preview-generator/releases)
+[Download 1.8.17 for Windows](https://github.com/olywas/lightroom-preview-generator/releases/download/v1.8.17/PreviewGenerator-Setup-1.8.17-x64.exe) · [All releases](https://github.com/olywas/lightroom-preview-generator/releases)
 
-## Install or upgrade to 1.8.16
+## Install or upgrade to 1.8.17
 
-Use **PreviewGenerator-Setup-1.8.16-x64.exe** to install, upgrade or repair the plug-in. It supports a direct upgrade from the original HayFoto 0.1.0 and Preview Generator 0.1.1 and 0.1.2 releases.
+Use **PreviewGenerator-Setup-1.8.17-x64.exe** to install, upgrade or repair the plug-in. It supports a direct upgrade from the original HayFoto 0.1.0 and Preview Generator 0.1.1 and 0.1.2 releases.
 
 1. Start the installer. Check the detected folder and version. If you added the plug-in manually, choose the same folder shown in **File → Plug-in Manager**.
 2. Choose **Update**. The same version offers **Repair**. A new installation offers **Install**. For later signed updates, choose **Library → Plug-in Extras → Preview Generator – Check for updates → Update**. The window downloads and verifies the package after that one confirmation.
@@ -58,6 +58,8 @@ On repeat exports, an unchanged photo in the catalog keeps its last known flag i
 
 Check **Save to** before the first export. There is no earlier index for that set yet. If the catalog, folder or photo list changes after the dialog scan, reopen **Export** and click **Refresh**.
 
+If the source lacks current confirmation, the plug-in identifies the folder again using the complete photo list from the current export session. It continues when that list matches the active Lightroom catalog and one folder of originals. If they differ, the plug-in stops the export and gives you an error code to report.
+
 When regenerating an existing set, the plug-in shows the path, counts and up to three names each for added, missing or changed originals. Choose **Update previews** only if you expect the changes. Otherwise choose **Cancel** and check the originals. If no unchanged originals match or the index points to a different photo’s WebP, the plug-in stops. Keep the old set and choose a separate folder for a different session.
 
 The check uses names and available file attributes, including sizes, timestamps and file IDs. It does not need to read every byte of the RAW files. Exports without a dialog use the list provided by Lightroom and a current scan of the folder.
@@ -73,7 +75,7 @@ Use one installation method. When updating a manually added plug-in, keep the sa
 ## Install with the EXE
 
 1. Close Lightroom Classic and wait for any active generation to finish.
-2. Run `PreviewGenerator-Setup-1.8.16-x64.exe`. It includes the plug-in, generator and codecs. Setup and the updater require .NET Framework 4.8.
+2. Run `PreviewGenerator-Setup-1.8.17-x64.exe`. It includes the plug-in, generator and codecs. Setup and the updater require .NET Framework 4.8.
 3. Open **File → Export**. Setup installs the preset in your Windows profile.
 
 Setup installs the plug-in for the current user at `%APPDATA%\Adobe\Lightroom\Modules\PreviewGenerator.lrplugin`. If the menu is missing, open **File → Plug-in Manager** and check whether Preview Generator is enabled. If it is missing, click **Add** and select the entire `PreviewGenerator.lrplugin` folder. [Adobe instructions](https://helpx.adobe.com/lightroom-classic/desktop/export-photos/export-presets-settings-plug-ins.html)
@@ -119,7 +121,7 @@ In the index, `selected` records membership in the saved selection. A `rating` o
 
 ## Upgrading older releases and recovering a swap
 
-- If the detected version is correct, choose **Update** once. If you already have the plug-in and see **Install**, use **Browse** to select its existing directory as shown in Plug-in Manager. Close any older installer before starting 1.8.16.
+- If the detected version is correct, choose **Update** once. If you already have the plug-in and see **Install**, use **Browse** to select its existing directory as shown in Plug-in Manager. Close any older installer before starting 1.8.17.
 - The 0.1.0 folder was named **HayFoto.lrplugin**. Setup detects it beside the suggested **PreviewGenerator.lrplugin** destination. If both exist, check the active path in Lightroom. Setup keeps the two copies separate.
 - Setup checks the previous plug-in, moves the directory to a sibling **PreviewGenerator-….previous** folder and verifies the backup before installing the new files. Select **Open backup** after the upgrade. This backup covers the plug-in only. Photos, the Lightroom catalog and external presets are outside its scope.
 - If the swap was interrupted, close Lightroom, run the same installer again and use the proposed path. Setup restores the previous plug-in and resumes the upgrade or verifies the completed swap. If files changed and verification fails, keep both folders, the recovery journal and the error code and incident ID.
@@ -127,13 +129,13 @@ In the index, `selected` records membership in the saved selection. A `rating` o
 
 ## Future updates
 
-Open **Library → Plug-in Extras → Preview Generator – Check for updates (1.8.16)**. The menu shows the loaded version. A successful check also shows the version available on the public GitHub channel. For `LR_UPDATE_VERSION_MISMATCH`, restart Lightroom and check the plug-in path in Plug-in Manager. A connection error leaves the online version unknown. Copy the code and incident ID and open the report when available.
+Open **Library → Plug-in Extras → Preview Generator – Check for updates (1.8.17)**. The menu shows the loaded version. A successful check also shows the version available on the public GitHub channel. For `LR_UPDATE_VERSION_MISMATCH`, restart Lightroom and check the plug-in path in Plug-in Manager. A connection error leaves the online version unknown. Copy the code and incident ID and open the report when available.
 
 Checks no longer require Lightroom to write a request file. The worker still needs an accessible temporary directory to respond and to process preview jobs. You can retry failed checks on the same day.
 
 ### Update window
 
-Choose **Library → Plug-in Extras → Preview Generator – Check for updates (1.8.16)**. If a newer release is available, choose **Update**. The Windows window shows bytes downloaded, signature verification, extraction and installation. The optional daily check only notifies you.
+Choose **Library → Plug-in Extras → Preview Generator – Check for updates (1.8.17)**. If a newer release is available, choose **Update**. The Windows window shows bytes downloaded, signature verification, extraction and installation. The optional daily check only notifies you.
 
 When prompted, save your work and close Lightroom Classic. Let any preview jobs finish. The updater waits for up to 24 hours. You can cancel until the file swap starts. Reopen Lightroom after the success message. Windows can stay running.
 

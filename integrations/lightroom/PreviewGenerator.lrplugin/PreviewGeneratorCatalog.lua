@@ -502,7 +502,7 @@ function Catalog.exportStats()
     return nil, 'LR_EXPORT_STATS_SELECTION_READ_FAILED'
 end
 
--- Only for an empty export session, and only with a one-use dialog snapshot.
+-- Cross-check live selection against a dialog inventory or a freshly read one.
 function Catalog.verifySourceSelection(catalog, snapshot, counts)
     if not snapshot or not Catalog.isCurrentCatalog(catalog, snapshot) then
         return nil, 'LR_EXPORT_SOURCE_UNVERIFIED'

@@ -1,5 +1,11 @@
 # Historia zmian
 
+## 1.8.17 · 19 grudnia 2026
+
+- Gdy brakuje aktualnego potwierdzenia źródła, eksport ponownie ustala folder z pełnej listy zdjęć bieżącej sesji. Zapis rusza po potwierdzeniu zgodności aktywnego katalogu i folderu oryginałów. Przy rozbieżności eksport zostaje zatrzymany.
+- Raport diagnostyczny precyzyjniej wskazuje przyczynę odmowy potwierdzenia źródła i etap kontroli folderu tymczasowego.
+- Podczas sprawdzania plików tymczasowych widać kolejne kroki od 1 do 5. Wtyczka reaguje na anulowanie między kontrolami i ponownie sprawdza katalog przed zapisem zlecenia.
+
 ## 1.8.16 · 16 grudnia 2026
 
 Wydanie zawiera również opisane poniżej zmiany z wersji testowych 1.8.9–1.8.15. Generator tworzy podglądy przy oryginałach, sprawdza skład folderu i obsługuje więcej plików równolegle.
