@@ -102,6 +102,10 @@ local function sandbox(options)
         assert(path:sub(1, #logs + 1) == logs .. '\\', 'Log outside local diagnostics directory')
         assert(mode == 'wbx', 'Creation must refuse to overwrite existing files')
         if options.openError then error(private) end
+        if options.openFailures and options.openFailures > 0 then
+            options.openFailures = options.openFailures - 1
+            return nil, private, 13
+        end
         if files[path] then return nil, 'File exists' end
         serial = serial + 1
         local file = { mtime = serial, body = '' }
@@ -163,6 +167,7 @@ do
     assert(file.body:find('"code":"LR_EXPORT_OUTPUT_MISSING"', 1, true))
     assert(file.body:find('"stage":"export"', 1, true))
     assert(file.body:find('"unix_time":978307201', 1, true))
+    assert(file.body:find('"unix_ms":978307201250', 1, true))
     assert(file.body:find('"elapsed_ms":22', 1, true))
     assert(file.body:find('"quality":80', 1, true))
     assert(file.body:find('"exported":8', 1, true))
@@ -281,6 +286,26 @@ do
     assert(messages[1][2]:find('LR_DIAGNOSTICS_OPEN_FAILED', 1, true))
 end
 
+do
+    local load, files = sandbox { openFailures = 2 }
+    local diagnostics = load('PreviewGeneratorDiagnostics')
+    local laterId = '20ad9e2b-6e16-4443-82df-359f2d806589'
+    assert(not diagnostics.log(eventId, 'export', 'LR_EXPORT_STARTED', 12))
+    assert(not diagnostics.log(laterId, 'worker', 'LR_WORKER_STARTED', 18))
+    assert(diagnostics.log(laterId, 'worker', 'LR_WORKER_TEMP_READY', 20))
+    assert(diagnostics.log(laterId, 'worker', 'LR_WORKER_JOB_READY', 30))
+    local _, file = next(files)
+    local failure = assert(file.body:match('[^\n]+"code":"LR_DIAGNOSTICS_WRITE_FAILED"[^\n]+'))
+    assert(failure:find('"event_id":"' .. eventId .. '"', 1, true))
+    assert(failure:find('"stage":"diagnostics"', 1, true))
+    for _, field in ipairs { '"diagnosticLogFailures":2', '"ioRole":3', '"ioOperation":1', '"ioFailureKind":1', '"luaErrno":13' } do
+        assert(failure:find(field, 1, true), field)
+    end
+    assert(not file.body:find('Prywatna', 1, true))
+    assert(select(2, file.body:gsub('LR_DIAGNOSTICS_WRITE_FAILED', '')) == 1)
+    assert(file.body:find('LR_WORKER_TEMP_READY', 1, true) and file.body:find('LR_WORKER_JOB_READY', 1, true))
+end
+
 local function reportButton(load)
     local diagnostics = load('PreviewGeneratorDiagnostics')
     local factory = {
@@ -336,6 +361,23 @@ do
     reportButton(load).action()
     assert(files[reportPath] and #revealed == 0)
     assert(hasError(state.dialogs[1], 'LR_DIAGNOSTICS_REPORT_OPEN_FAILED'))
+end
+
+for _, code in ipairs {
+    'LR_DIAGNOSTICS_LOG_DIRECTORY_FAILED', 'LR_DIAGNOSTICS_REPORT_DIRECTORY_FAILED',
+    'LR_DIAGNOSTICS_REPORT_LOCK_FAILED', 'LR_DIAGNOSTICS_REPORT_BUILD_FAILED',
+    'LR_DIAGNOSTICS_REPORT_CREATE_FAILED', 'LR_DIAGNOSTICS_REPORT_FLUSH_FAILED',
+} do
+    for _, lang in ipairs { 'pl', 'en' } do
+        local load, _, revealed, _, state = sandbox {
+            lang = lang, exitCode = 1, reply = 'ERROR\n' .. code .. '\nforeign\n\n\n',
+        }
+        reportButton(load).action()
+        local dialog = state.dialogs[1]
+        assert(#revealed == 0 and hasError(dialog, code))
+        local text = load('PreviewGeneratorStrings')[lang][code]
+        assert(text and dialog.contents[1].title == text)
+    end
 end
 
 do

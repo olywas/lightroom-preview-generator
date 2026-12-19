@@ -28,7 +28,9 @@ const SESSION_FILENAME: &str = "session.json";
 const LOCK_FILENAME: &str = ".session.lock";
 const MAX_EDGE: u16 = 1600;
 const MAX_JSON_BYTES: u64 = 32 * 1024 * 1024;
-const MAX_WEBP_BYTES: u64 = 32 * 1024 * 1024;
+// Match the gallery's input limit. Keep a separate allowance for decoding.
+const MAX_WEBP_BYTES: u64 = 6 * 1024 * 1024;
+const VERIFY_WORKER_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_REPORTS: usize = 32;
 const MAX_REPORT_BYTES: u64 = 8 * 1024 * 1024;
 const SESSION_VERSION: u8 = 1;
@@ -148,6 +150,11 @@ struct IoDetails {
     kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     operation: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<&'static str>,
+    reason: &'static str,
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    retry: Option<storage::RetryEvidence>,
 }
 
 #[derive(Debug, Serialize)]
@@ -172,6 +179,8 @@ impl Diagnostic {
     }
 
     fn io(mut self, cause: &io::Error) -> Self {
+        let role = storage::write_role(cause);
+        let retry = storage::write_retry(cause);
         let (operation, cause) = if let Some((step, inner)) = storage::write_failure(cause) {
             (Some(step), inner)
         } else {
@@ -181,7 +190,22 @@ impl Diagnostic {
         self.io_details = Some(Box::new(IoDetails {
             kind: format!("{:?}", cause.kind()),
             operation,
+            role,
+            reason: match operation {
+                Some("index_changed") => "changed",
+                Some("index_in_use") => "sharing_violation",
+                _ => metrics::io_reason(cause),
+            },
+            retry,
         }));
+        self
+    }
+
+    fn io_at(mut self, role: &'static str, operation: &'static str) -> Self {
+        if let Some(details) = &mut self.io_details {
+            details.role.get_or_insert(role);
+            details.operation.get_or_insert(operation);
+        }
         self
     }
 
@@ -600,7 +624,11 @@ fn collect_previews(
                 Err(mut failure) => {
                     let stop = streak.stop(Some(&failure));
                     if let Some(metrics) = metrics {
-                        metrics.failure(&failure);
+                        if stop {
+                            metrics.terminal_failure(&failure);
+                        } else {
+                            metrics.failure(&failure);
+                        }
                     }
                     failure.source = Some(printable.clone().into_boxed_str());
                     summary.failed_files.push(printable.clone());
@@ -673,9 +701,9 @@ fn decode_limit(logical_cpus: usize, available: u64) -> usize {
 }
 
 fn verify_limit(logical_cpus: usize, available: u64) -> usize {
-    // Checks read a bounded WebP, never a full decoded image. Limit concurrent SMB requests.
+    // Budget for the compressed file, decoded pixels and decoder scratch space.
     let remainder = available.saturating_sub(2 * 1024 * 1024 * 1024);
-    let memory = (remainder / (2 * MAX_WEBP_BYTES)) as usize;
+    let memory = (remainder / VERIFY_WORKER_BYTES) as usize;
     logical_cpus.min(memory).clamp(1, 4)
 }
 
@@ -1313,12 +1341,12 @@ fn store_preview(
                         matches!(inner.raw_os_error(), Some(5 | 32 | 33 | 112))
                     }) =>
                 {
-                    return Err(error);
+                    return Err(storage::for_role("webp", "publish_webp", error));
                 }
                 Err(error) if collision(&error) || destination.symlink_metadata().is_ok() => {
                     continue;
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(storage::for_role("webp", "publish_webp", error)),
             }
         }
         let Some(state) = state else {
@@ -1332,12 +1360,13 @@ fn store_preview(
                     return Ok(preview);
                 }
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(storage::for_role("checkpoint", "publish_checkpoint", error)),
         }
     }
-    Err(io::Error::new(
-        io::ErrorKind::AlreadyExists,
-        "kolizja nazw podglądów",
+    Err(storage::for_role(
+        "webp",
+        "allocate_preview_name",
+        io::ErrorKind::AlreadyExists.into(),
     ))
 }
 
@@ -1369,7 +1398,26 @@ fn read_verified_file(file: &File, size: u64, sha256: &str) -> io::Result<Option
     }
     let mut data = Vec::with_capacity(size as usize);
     file.take(size + 1).read_to_end(&mut data)?;
-    Ok((is_webp(&data) && data.len() as u64 == size && digest(&data) == sha256).then_some(data))
+    Ok(
+        (data.len() as u64 == size && digest(&data) == sha256 && check_gallery_webp(&data))
+            .then_some(data),
+    )
+}
+
+fn check_gallery_webp(data: &[u8]) -> bool {
+    if !is_webp(data) {
+        return false;
+    }
+    // Reject oversized dimensions before allocating a pixel buffer. A correct
+    // checksum confirms file identity, but even a truncated image can have one.
+    let Some(header) = webp::BitstreamFeatures::new(data) else {
+        return false;
+    };
+    let range = 1..=u32::from(MAX_EDGE);
+    range.contains(&header.width())
+        && range.contains(&header.height())
+        && !header.has_animation()
+        && webp::Decoder::new(data).decode().is_some()
 }
 
 fn is_webp(data: &[u8]) -> bool {

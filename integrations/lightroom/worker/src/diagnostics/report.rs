@@ -13,6 +13,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
+mod summary;
+
 const SCHEMA: &str = "preview-generator-diagnostics-v1";
 const MAX_REPORT: usize = 4 * 1024 * 1024;
 const KEEP: usize = 6;
@@ -50,7 +52,10 @@ fn read_bounded(path: &Path, limit: u64, for_cleanup: bool) -> io::Result<(File,
 
 fn code(value: &str) -> bool {
     value.len() <= 96
-        && (value == "OK" || value.starts_with("LR_") || value.starts_with("KADR_"))
+        && (value == "OK"
+            || value.starts_with("LR_")
+            || value.starts_with("KADR_")
+            || value.starts_with("CODEC_"))
         && value
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
@@ -143,6 +148,24 @@ fn phase(key: &str) -> bool {
             | "retry_create"
             | "retry_flush"
             | "retry_track"
+            | "communication"
+            | "create"
+            | "open"
+            | "validate"
+            | "write"
+            | "truncate"
+            | "remove"
+            | "monitor"
+            | "publish_owner"
+            | "publish_session"
+            | "serialize_index"
+            | "publish_selection"
+            | "publish_checkpoint"
+            | "publish_webp"
+            | "allocate_preview_name"
+            | "build_report"
+            | "prepare_directory"
+            | "flush"
     )
 }
 
@@ -204,6 +227,7 @@ fn sanitize(input: &Value) -> Value {
             | "failures"
             | "slow_operations"
             | "additional_errors"
+            | "additional_communication_errors"
             | "last_progress_ms_ago"
             | "unix_time"
             | "requested"
@@ -247,6 +271,65 @@ fn sanitize(input: &Value) -> Value {
     out
 }
 
+// Keep native error metadata out of the Lightroom counters. In particular,
+// an errno returned by Lua's file API is not a Win32 GetLastError value.
+fn io_detail(input: &Value) -> Value {
+    let mut detail = sanitize(input);
+    for (key, value) in input.as_object().into_iter().flatten() {
+        let allowed = match key.as_str() {
+            "terminal" => value.is_boolean(),
+            "worker_code" => value.as_str().is_some_and(code),
+            "role" => matches!(
+                value.as_str(),
+                Some(
+                    "webp"
+                        | "index"
+                        | "gallery"
+                        | "write_lock"
+                        | "checkpoint"
+                        | "job"
+                        | "result"
+                        | "progress"
+                        | "cancel"
+                        | "failure_list"
+                        | "report"
+                        | "owner"
+                        | "session"
+                )
+            ),
+            "reason" => matches!(
+                value.as_str(),
+                Some(
+                    "sharing_violation"
+                        | "access_denied"
+                        | "write_protected"
+                        | "disk_full"
+                        | "quota_exceeded"
+                        | "already_exists"
+                        | "not_found"
+                        | "network_unavailable"
+                        | "timed_out"
+                        | "path_too_long"
+                        | "file_too_large"
+                        | "device_error"
+                        | "invalid_data"
+                        | "invalid_input"
+                        | "interrupted"
+                        | "unsupported"
+                        | "io_error"
+                        | "changed"
+                )
+            ),
+            "attempts" | "wait_ms" => value.as_u64().is_some_and(|n| n <= u32::MAX as u64),
+            _ => false,
+        };
+        if allowed {
+            detail[key] = value.clone();
+        }
+    }
+    detail
+}
+
 fn sanitize_counts(input: &Value) -> Value {
     let mut counts = sanitize(input);
     for key in [
@@ -287,6 +370,18 @@ fn lightroom_version(value: &str) -> bool {
 }
 
 fn add_lightroom_counts(input: &Value, counts: &mut Value) {
+    for (key, range) in [
+        ("ioRole", 1..=6),
+        ("ioOperation", 1..=7),
+        ("ioFailureKind", 1..=4),
+        ("luaErrno", 0..=i32::MAX as u64),
+        ("ioOperationMs", 0..=i32::MAX as u64),
+        ("diagnosticLogFailures", 1..=i32::MAX as u64),
+    ] {
+        if let Some(value) = input[key].as_u64().filter(|n| range.contains(n)) {
+            counts[key] = value.into();
+        }
+    }
     for (keys, max) in [
         (
             &[
@@ -329,7 +424,10 @@ fn add_lightroom_counts(input: &Value, counts: &mut Value) {
 fn event(raw: &[u8], id: Option<&str>) -> Option<Value> {
     let source: Value = serde_json::from_slice(raw).ok()?;
     let mut row = sanitize(&source);
-    row["unix_time"].as_u64()?;
+    let seconds = row["unix_time"].as_u64()?;
+    if let Some(ms) = source["unix_ms"].as_u64().filter(|ms| ms / 1000 == seconds) {
+        row["unix_ms"] = ms.into();
+    }
     match id {
         Some(id)
             if row["component"] == COMPONENT && row["job_id"] == id && row["event_id"] == id => {}
@@ -370,8 +468,15 @@ fn event(raw: &[u8], id: Option<&str>) -> Option<Value> {
     if source["statuses"].is_object() {
         row["statuses"] = sanitize(&source["statuses"]);
     }
-    if let Some(errors) = source["errors"].as_array() {
-        row["errors"] = Value::Array(errors.iter().take(8).map(sanitize).collect());
+    if id.is_some() {
+        if source["truncated"] == true {
+            row["truncated"] = true.into();
+        }
+        for field in ["errors", "communication_details"] {
+            if let Some(errors) = source[field].as_array() {
+                row[field] = Value::Array(errors.iter().take(8).map(io_detail).collect());
+            }
+        }
     }
     if source["publication"].is_object() {
         row["publication"] = sanitize_publication(&source["publication"]);
@@ -547,6 +652,61 @@ fn worker_guidance(code: &str) -> Option<Guidance> {
 }
 
 fn operation_guidance(row: &Value, error: &Value) -> Option<Guidance> {
+    if error["role"] == "report" {
+        return Some((
+            "Nie udało się przygotować lub zapisać raportu diagnostycznego.",
+            "Sprawdź kod etapu oraz dostęp do folderów Logs i Reports w profilu Windows. Zachowaj istniejące dzienniki.",
+        ));
+    }
+    if error["stage"] == "communication" {
+        let explanation = match error["reason"].as_str() {
+            Some("already_exists") => {
+                "Plik odpowiedzi w TEMP już istniał. Generator pozostawił go bez zmian."
+            }
+            Some("not_found") => "Generator nie znalazł pliku zlecenia lub folderu TEMP.",
+            Some("invalid_data") => "Generator odrzucił nieprawidłowy plik zlecenia.",
+            _ => error["os_code"].as_i64().and_then(windows_guidance).map_or(
+                "Nie udało się przekazać danych między Lightroomem a generatorem.",
+                |pair| pair.0,
+            ),
+        };
+        return Some((
+            explanation,
+            "Sprawdź dostęp i wolne miejsce w folderze TEMP użytkownika. Otwórz ponownie Eksport.",
+        ));
+    }
+    if !matches!(
+        error["operation"].as_str(),
+        Some("index_in_use" | "index_changed")
+    ) {
+        match error["reason"].as_str() {
+            Some("network_unavailable") => {
+                return Some((
+                    "Podczas operacji na pliku połączenie z zasobem sieciowym było niedostępne.",
+                    "Sprawdź, czy folder sesji odpowiada w Eksploratorze, i ponów eksport po przywróceniu dostępu.",
+                ));
+            }
+            Some("quota_exceeded") => {
+                return Some((
+                    "Przekroczono limit miejsca na dane.",
+                    "Sprawdź przydział miejsca dla konta na dysku lub serwerze.",
+                ));
+            }
+            Some("write_protected") => {
+                return Some((
+                    "Nośnik jest chroniony przed zapisem.",
+                    "Sprawdź możliwość zapisu w folderze sesji.",
+                ));
+            }
+            _ => {}
+        }
+        if let Some(os) = error["os_code"].as_i64()
+            && !matches!(os, 32 | 33)
+            && let Some(hint) = windows_guidance(os)
+        {
+            return Some(hint);
+        }
+    }
     match error["operation"].as_str() {
         Some("index_in_use") => {
             return Some((
@@ -560,7 +720,7 @@ fn operation_guidance(row: &Value, error: &Value) -> Option<Guidance> {
                 "Odśwież dane sesji i ponów eksport.",
             ));
         }
-        Some("replace_index") => {
+        Some("replace_index") if matches!(error["os_code"].as_i64(), Some(32 | 33)) => {
             return Some((
                 "Windows zablokował podmianę JSON. Nie potwierdzono konfliktu z innym czytelnikiem.",
                 "Przekaż raport z tego eksportu i sprawdź możliwość zmiany nazw w folderze.",
@@ -572,7 +732,7 @@ fn operation_guidance(row: &Value, error: &Value) -> Option<Guidance> {
                 "Zachowaj folder podglądów. Po zakończeniu zapisów ponów eksport.",
             ));
         }
-        Some("rename_output_directory") => {
+        Some("rename_output_directory") if matches!(error["os_code"].as_i64(), Some(32 | 33)) => {
             return Some((
                 "Windows zablokował zmianę nazwy całego folderu z podglądami.",
                 "Nie usuwaj folderów. Po zakończeniu innych operacji na folderze ponów eksport. Jeśli problem wróci, przekaż raport.",
@@ -591,7 +751,7 @@ fn operation_guidance(row: &Value, error: &Value) -> Option<Guidance> {
             {
                 return Some((
                     "Windows zablokował zmianę nazwy pliku w nowym folderze roboczym. Nie wiadomo, co go zablokowało.",
-                    "Zaktualizuj wtyczkę do wersji 1.8.9 lub nowszej i ponów eksport. Zachowaj istniejące podglądy.",
+                    "Zaktualizuj wtyczkę, jeśli używasz starszej wersji. Zachowaj podglądy i ponów eksport po zakończeniu innych zapisów.",
                 ));
             }
             Some("create_staged" | "write_staged" | "flush_staged" | "finish_staged") => {
@@ -606,20 +766,30 @@ fn operation_guidance(row: &Value, error: &Value) -> Option<Guidance> {
     windows_guidance(code)
 }
 
-fn worker_error(row: &Value) -> Value {
-    let (explanation, next_step) = row["errors"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find_map(|error| operation_guidance(row, error))
+fn primary_detail(row: &Value) -> Option<&Value> {
+    let errors = row["errors"].as_array().into_iter().flatten().chain(
+        row["communication_details"]
+            .as_array()
+            .into_iter()
+            .flatten(),
+    );
+    errors
+        .clone()
+        .find(|e| e["terminal"] == true)
         .or_else(|| {
-            row["communication_errors"]
-                .as_object()
-                .into_iter()
-                .flat_map(|errors| errors.values())
-                .find_map(|value| value.as_i64().and_then(windows_guidance))
+            errors.clone().find(|e| {
+                row["code"].is_string()
+                    && (e["worker_code"] == row["code"] || e["code"] == row["code"])
+            })
         })
+        .or_else(|| row["errors"].as_array()?.first())
+}
+
+fn worker_error(row: &Value) -> Value {
+    let (explanation, next_step) = primary_detail(row)
+        .and_then(|error| operation_guidance(row, error))
         .or_else(|| row["code"].as_str().and_then(worker_guidance))
+        .or_else(|| row["communication_errors"].get(row["code"].as_str()?)?.as_i64().and_then(windows_guidance))
         .or_else(|| {
             row["errors"].as_array().into_iter().flatten().find_map(|error| {
                 error["cause_code"].as_str().and_then(worker_guidance)
@@ -633,7 +803,7 @@ fn worker_error(row: &Value) -> Value {
     json!({
         "job_id":row["job_id"], "unix_time":row["unix_time"], "code":row["code"],
         "errors":row["errors"], "communication_errors":row["communication_errors"],
-        "publication":row["publication"],
+        "publication":row["publication"], "communication_details":row["communication_details"],
         "explanation":explanation, "next_step":next_step
     })
 }
@@ -646,6 +816,7 @@ fn snapshot(dir: &Path, id: &str) -> io::Result<Vec<u8>> {
         let name = item.file_name().to_string_lossy().into_owned();
         let worker = name
             .strip_prefix("job-")
+            .or_else(|| name.strip_prefix("transport-"))
             .or_else(|| name.strip_prefix("running-"))
             .and_then(|s| s.strip_suffix(".json"))
             .filter(|s| valid_id(s));
@@ -667,7 +838,7 @@ fn snapshot(dir: &Path, id: &str) -> io::Result<Vec<u8>> {
             ));
         }
     }
-    files.sort_unstable_by_key(|item| std::cmp::Reverse(item.0));
+    files.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     skipped += files.len().saturating_sub(300);
     let mut budget = 5 * 1024 * 1024;
     for (_, path, job) in files.into_iter().take(300) {
@@ -692,7 +863,8 @@ fn snapshot(dir: &Path, id: &str) -> io::Result<Vec<u8>> {
                 skipped += 1;
             }
         } else {
-            for line in bytes.split_inclusive(|b| *b == b'\n') {
+            // Read newest first across rotated segments and within a file.
+            for line in bytes.split_inclusive(|b| *b == b'\n').rev() {
                 if line.ends_with(b"\n")
                     && let Some(row) = event(line, None)
                 {
@@ -703,7 +875,9 @@ fn snapshot(dir: &Path, id: &str) -> io::Result<Vec<u8>> {
             }
         }
     }
-    events.sort_by_key(|row| row["unix_time"].as_u64());
+    // Stable sort preserves line order when clocks report identical timestamps.
+    events.reverse();
+    events.sort_by_key(summary::timestamp);
     let mut budget = MAX_REPORT - 4096;
     let mut kept = 0;
     for row in events.iter().rev() {
@@ -716,45 +890,23 @@ fn snapshot(dir: &Path, id: &str) -> io::Result<Vec<u8>> {
     }
     skipped += events.len() - kept;
     events.drain(..events.len() - kept);
-    let last_worker_error = events
-        .iter()
-        .rev()
-        .find(|row| {
-            row["component"] == COMPONENT
-                && row["status"] == "ERROR"
-                && row["code"] != "LR_JOB_CANCELLED"
-        })
-        .map(worker_error);
-    let last_lightroom_error = events
-        .iter()
-        .rev()
-        .find(|row| {
-            row["component"] == LIGHTROOM
-                && ((row["stage"] == "export" && row["code"] == "LR_SELECTION_EMPTY")
-                    || (matches!(row["stage"].as_str(), Some("export" | "progress"))
-                        && row["counts"]["exportFailed"] == 1
-                        && row["code"]
-                            .as_str()
-                            .is_some_and(|code| code.starts_with("LR_"))))
-        })
-        .map(lightroom_error);
-    let mut snapshot = json!({
-        "schema":SCHEMA,"report_id":id,"version":env!("CARGO_PKG_VERSION"),
-        "unix_time":SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
-        "platform":std::env::consts::OS,"arch":std::env::consts::ARCH,
-        "events":events,"skipped":skipped,"last_worker_error":last_worker_error,
-        "last_lightroom_error":last_lightroom_error
-    });
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
     loop {
-        let bytes = serde_json::to_vec_pretty(&snapshot)?;
+        // The headlines and numbers must describe exactly the retained rows.
+        let report = summary::build(id, now, &events, skipped);
+        let bytes = serde_json::to_vec_pretty(&report)?;
         if bytes.len() <= MAX_REPORT {
             return Ok(bytes);
         }
-        let rows = snapshot["events"].as_array_mut().unwrap();
-        let cut = rows.len().div_ceil(8);
-        rows.drain(..cut);
+        if events.is_empty() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let cut = events.len().div_ceil(8);
+        events.drain(..cut);
         skipped += cut;
-        snapshot["skipped"] = skipped.into();
     }
 }
 
@@ -789,12 +941,32 @@ fn rotate_reports(dir: &Path, current: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn write_report(id: &str) -> io::Result<PathBuf> {
-    let (logs, _guards) = log_directory()?;
+struct ReportFailure {
+    code: &'static str,
+    operation: &'static str,
+    error: io::Error,
+}
+
+fn at(code: &'static str, operation: &'static str) -> impl FnOnce(io::Error) -> ReportFailure {
+    move |error| ReportFailure {
+        code,
+        operation,
+        error,
+    }
+}
+
+fn write_report(id: &str) -> Result<PathBuf, ReportFailure> {
+    let (logs, _guards) =
+        log_directory().map_err(at("LR_DIAGNOSTICS_LOG_DIRECTORY_FAILED", "open"))?;
     let dir = logs.with_file_name("Reports");
-    let _reports = make_directory(&dir)?;
-    let _lock = lock(&dir.join(".report.lock"))?;
-    let bytes = snapshot(&logs, id)?;
+    let _reports = make_directory(&dir).map_err(at(
+        "LR_DIAGNOSTICS_REPORT_DIRECTORY_FAILED",
+        "prepare_directory",
+    ))?;
+    let _lock = lock(&dir.join(".report.lock"))
+        .map_err(at("LR_DIAGNOSTICS_REPORT_LOCK_FAILED", "create_lock"))?;
+    let bytes =
+        snapshot(&logs, id).map_err(at("LR_DIAGNOSTICS_REPORT_BUILD_FAILED", "build_report"))?;
     let path = dir.join(format!("diagnostics-{id}.json"));
     let mut file = File::options()
         .write(true)
@@ -802,8 +974,16 @@ fn write_report(id: &str) -> io::Result<PathBuf> {
         .share_mode(0)
         .access_mode(GENERIC_WRITE | DELETE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&path)?;
-    if let Err(error) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
+        .open(&path)
+        .map_err(at("LR_DIAGNOSTICS_REPORT_CREATE_FAILED", "create"))?;
+    if let Err(error) = file
+        .write_all(&bytes)
+        .map_err(at("LR_DIAGNOSTICS_REPORT_WRITE_FAILED", "write"))
+        .and_then(|_| {
+            file.sync_all()
+                .map_err(at("LR_DIAGNOSTICS_REPORT_FLUSH_FAILED", "flush"))
+        })
+    {
         let _ = discard(&file);
         return Err(error);
     }
@@ -822,12 +1002,16 @@ pub(crate) fn export(id: &str) -> io::Result<bool> {
             )?;
             Ok(true)
         }
-        Err(error) => {
+        Err(ReportFailure {
+            code,
+            operation,
+            error,
+        }) => {
             let communication = super::CommunicationErrors::default();
-            communication.record("LR_DIAGNOSTICS_REPORT_WRITE_FAILED", &error);
+            communication.record_step(code, "report", operation, &error);
             let _ = super::write_job(
                 id,
-                &super::super::error("LR_DIAGNOSTICS_REPORT_WRITE_FAILED", false),
+                &super::super::error(code, false),
                 "diagnostics",
                 std::time::Duration::ZERO,
                 Default::default(),
@@ -835,7 +1019,7 @@ pub(crate) fn export(id: &str) -> io::Result<bool> {
             );
             writeln!(
                 reply,
-                "ERROR\nLR_DIAGNOSTICS_REPORT_WRITE_FAILED\nNie można zapisać raportu. Sprawdź miejsce i dostęp do profilu użytkownika. [{id}]\n\n"
+                "ERROR\n{code}\nNie można zapisać raportu. Sprawdź miejsce i dostęp do profilu użytkownika. [{id}]\n\n"
             )?;
             Ok(false)
         }

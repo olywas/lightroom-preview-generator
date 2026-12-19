@@ -461,8 +461,7 @@ pub(super) fn publish_recorded(
         |file, path| {
             // A metadata-only handle keeps the original file identity alive, even if
             // someone moves the file, and lets ordinary readers open it for verification.
-            let guard = retry_sharing_violation(|| pin_file(file, path))
-                .map_err(|error| write_error("track_output", error))?;
+            let guard = retry_sharing_violation("track_output", || pin_file(file, path))?;
             Ok(PublishedFile {
                 path: path.to_owned(),
                 guard,
@@ -516,7 +515,7 @@ fn publish_inner<T>(
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let mut file = measure_write(metrics, "create_staged", || {
-            retry_sharing_violation(|| {
+            retry_sharing_violation("create_staged", || {
                 File::options()
                     .access_mode(GENERIC_WRITE | DELETE)
                     .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
@@ -529,13 +528,13 @@ fn publish_inner<T>(
         let result = (|| {
             measure_write(metrics, "write_staged", || file.write_all(data))?;
             measure_write(metrics, "flush_staged", || {
-                retry_sharing_violation(|| file.sync_all())
+                retry_sharing_violation("flush_staged", || file.sync_all())
             })?;
             measure_write(metrics, "finish_staged", || finish(&file, &destination))
         })();
         if result.is_err() {
             let _ = measure_write(metrics, "discard_staged", || {
-                retry_sharing_violation(|| delete_file(&file))
+                retry_sharing_violation("discard_staged", || delete_file(&file))
             });
         }
         return result;
@@ -544,7 +543,7 @@ fn publish_inner<T>(
         .path
         .join(format!(".kadrproof-{}.part", incident_id()));
     let mut file = measure_write(metrics, "create_temporary", || {
-        retry_sharing_violation(|| {
+        retry_sharing_violation("create_temporary", || {
             File::options()
                 .write(true)
                 .access_mode(GENERIC_WRITE | DELETE)
@@ -556,7 +555,7 @@ fn publish_inner<T>(
     let result = (|| {
         measure_write(metrics, "write_temporary", || file.write_all(data))?;
         measure_write(metrics, "flush_temporary", || {
-            retry_sharing_violation(|| file.sync_all())
+            retry_sharing_violation("flush_temporary", || file.sync_all())
         })?;
         if let WriteMode::Index {
             expected,
@@ -585,7 +584,7 @@ fn publish_inner<T>(
         };
         let mut attempt = 0;
         measure_write(metrics, "rename_output", || {
-            retry_sharing_violation(|| {
+            retry_sharing_violation("rename_output", || {
                 attempt += 1;
                 if attempt > 1
                     && let Some(expected) = &previous_target
@@ -633,7 +632,7 @@ fn publish_inner<T>(
     })();
     if result.is_err() {
         let _ = measure_write(metrics, "discard_temporary", || {
-            retry_sharing_violation(|| delete_file(&file))
+            retry_sharing_violation("discard_temporary", || delete_file(&file))
         });
     }
     result
@@ -743,21 +742,37 @@ fn is_sharing_violation(error: &io::Error) -> bool {
     )
 }
 
-fn retry_sharing_violation<T>(mut operation: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+fn retry_sharing_violation<T>(
+    step: &'static str,
+    mut operation: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    let mut trace = RetryEvidence::default();
     for delay_ms in SHARING_RETRY_DELAYS_MS {
+        trace.attempts += 1;
         match operation() {
             Err(error) if is_sharing_violation(&error) => {
+                let waiting = Instant::now();
                 std::thread::sleep(Duration::from_millis(delay_ms));
+                trace.wait_ms += super::metrics::milliseconds(waiting.elapsed());
             }
-            result => return result,
+            result => return result.map_err(|error| retry_error(step, error, trace)),
         }
     }
-    operation()
+    trace.attempts += 1;
+    operation().map_err(|error| retry_error(step, error, trace))
+}
+
+#[derive(Clone, Copy, Debug, Default, serde::Serialize)]
+pub(super) struct RetryEvidence {
+    pub attempts: usize,
+    pub wait_ms: u64,
 }
 
 #[derive(Debug)]
 struct WriteFailure {
     operation: &'static str,
+    role: Option<&'static str>,
+    retry: Option<RetryEvidence>,
     cause: io::Error,
 }
 
@@ -774,14 +789,54 @@ impl std::error::Error for WriteFailure {
 }
 
 fn write_error(operation: &'static str, cause: io::Error) -> io::Error {
-    io::Error::new(cause.kind(), WriteFailure { operation, cause })
+    tagged_error(operation, None, None, cause)
+}
+
+fn retry_error(operation: &'static str, cause: io::Error, trace: RetryEvidence) -> io::Error {
+    tagged_error(operation, None, Some(trace), cause)
+}
+
+pub(super) fn for_role(role: &'static str, operation: &'static str, cause: io::Error) -> io::Error {
+    tagged_error(operation, Some(role), None, cause)
+}
+
+fn tagged_error(
+    operation: &'static str,
+    role: Option<&'static str>,
+    retry: Option<RetryEvidence>,
+    cause: io::Error,
+) -> io::Error {
+    io::Error::new(
+        cause.kind(),
+        WriteFailure {
+            operation,
+            role,
+            retry,
+            cause,
+        },
+    )
+}
+
+fn tag(error: &io::Error) -> Option<&WriteFailure> {
+    error.get_ref()?.downcast_ref::<WriteFailure>()
 }
 
 pub(super) fn write_failure(error: &io::Error) -> Option<(&'static str, &io::Error)> {
-    error
-        .get_ref()?
-        .downcast_ref::<WriteFailure>()
-        .map(|failure| (failure.operation, &failure.cause))
+    let mut detail = tag(error)?;
+    while let Some(inner) = tag(&detail.cause) {
+        detail = inner;
+    }
+    Some((detail.operation, &detail.cause))
+}
+
+pub(super) fn write_role(error: &io::Error) -> Option<&'static str> {
+    let detail = tag(error)?;
+    detail.role.or_else(|| write_role(&detail.cause))
+}
+
+pub(super) fn write_retry(error: &io::Error) -> Option<RetryEvidence> {
+    let detail = tag(error)?;
+    detail.retry.or_else(|| write_retry(&detail.cause))
 }
 
 pub(super) fn delete_file(file: &File) -> io::Result<()> {
@@ -1137,6 +1192,14 @@ mod tests {
         assert_eq!(operation, "rename_output");
         assert_eq!(cause.raw_os_error(), Some(32));
         assert!(attempts > 1);
+        let metrics = Metrics::default();
+        metrics.failure(&crate::engine::output_problem(&error));
+        let record = metrics.snapshot(1).unwrap();
+        let failure = &record["errors"][0];
+        assert_eq!(failure["operation"], "rename_output");
+        assert_eq!(failure["reason"], "sharing_violation");
+        assert_eq!(failure["attempts"], attempts);
+        assert!(failure["wait_ms"].as_u64().unwrap() > 0);
         assert_eq!(fs::read(&foreign).unwrap(), b"foreign content");
         assert!(!parent.path.join(name).exists());
         assert_eq!(fs::read_dir(&parent.path).unwrap().count(), 1);

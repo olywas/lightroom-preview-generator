@@ -1,14 +1,14 @@
 # Preview Generator for Lightroom Classic
 
-[Polski](README.md) · **English** · 1.8.17 for Windows x64 and Lightroom Classic 15
+[Polski](README.md) · **English** · 1.8.18 for Windows x64 and Lightroom Classic 15
 
 Preview Generator creates WebP previews of a complete folder. One JSON file records selections, star ratings and flags. RAW, JPEG and XMP files stay untouched. You can work offline.
 
-[Download 1.8.17 for Windows](https://github.com/olywas/lightroom-preview-generator/releases/download/v1.8.17/PreviewGenerator-Setup-1.8.17-x64.exe) · [All releases](https://github.com/olywas/lightroom-preview-generator/releases)
+[Download 1.8.18 for Windows](https://github.com/olywas/lightroom-preview-generator/releases/download/v1.8.18/PreviewGenerator-Setup-1.8.18-x64.exe) · [All releases](https://github.com/olywas/lightroom-preview-generator/releases)
 
-## Install or upgrade to 1.8.17
+## Install or upgrade to 1.8.18
 
-Use **PreviewGenerator-Setup-1.8.17-x64.exe** to install, upgrade or repair the plug-in. It supports a direct upgrade from the original HayFoto 0.1.0 and Preview Generator 0.1.1 and 0.1.2 releases.
+Use **PreviewGenerator-Setup-1.8.18-x64.exe** to install, upgrade or repair the plug-in. It supports a direct upgrade from the original HayFoto 0.1.0 and Preview Generator 0.1.1 and 0.1.2 releases.
 
 1. Start the installer. Check the detected folder and version. If you added the plug-in manually, choose the same folder shown in **File → Plug-in Manager**.
 2. Choose **Update**. The same version offers **Repair**. A new installation offers **Install**. For later signed updates, choose **Library → Plug-in Extras → Preview Generator – Check for updates → Update**. The window downloads and verifies the package after that one confirmation.
@@ -75,7 +75,7 @@ Use one installation method. When updating a manually added plug-in, keep the sa
 ## Install with the EXE
 
 1. Close Lightroom Classic and wait for any active generation to finish.
-2. Run `PreviewGenerator-Setup-1.8.17-x64.exe`. It includes the plug-in, generator and codecs. Setup and the updater require .NET Framework 4.8.
+2. Run `PreviewGenerator-Setup-1.8.18-x64.exe`. It includes the plug-in, generator and codecs. Setup and the updater require .NET Framework 4.8.
 3. Open **File → Export**. Setup installs the preset in your Windows profile.
 
 Setup installs the plug-in for the current user at `%APPDATA%\Adobe\Lightroom\Modules\PreviewGenerator.lrplugin`. If the menu is missing, open **File → Plug-in Manager** and check whether Preview Generator is enabled. If it is missing, click **Add** and select the entire `PreviewGenerator.lrplugin` folder. [Adobe instructions](https://helpx.adobe.com/lightroom-classic/desktop/export-photos/export-presets-settings-plug-ins.html)
@@ -121,7 +121,7 @@ In the index, `selected` records membership in the saved selection. A `rating` o
 
 ## Upgrading older releases and recovering a swap
 
-- If the detected version is correct, choose **Update** once. If you already have the plug-in and see **Install**, use **Browse** to select its existing directory as shown in Plug-in Manager. Close any older installer before starting 1.8.17.
+- If the detected version is correct, choose **Update** once. If you already have the plug-in and see **Install**, use **Browse** to select its existing directory as shown in Plug-in Manager. Close any older installer before starting 1.8.18.
 - The 0.1.0 folder was named **HayFoto.lrplugin**. Setup detects it beside the suggested **PreviewGenerator.lrplugin** destination. If both exist, check the active path in Lightroom. Setup keeps the two copies separate.
 - Setup checks the previous plug-in, moves the directory to a sibling **PreviewGenerator-….previous** folder and verifies the backup before installing the new files. Select **Open backup** after the upgrade. This backup covers the plug-in only. Photos, the Lightroom catalog and external presets are outside its scope.
 - If the swap was interrupted, close Lightroom, run the same installer again and use the proposed path. Setup restores the previous plug-in and resumes the upgrade or verifies the completed swap. If files changed and verification fails, keep both folders, the recovery journal and the error code and incident ID.
@@ -129,13 +129,13 @@ In the index, `selected` records membership in the saved selection. A `rating` o
 
 ## Future updates
 
-Open **Library → Plug-in Extras → Preview Generator – Check for updates (1.8.17)**. The menu shows the loaded version. A successful check also shows the version available on the public GitHub channel. For `LR_UPDATE_VERSION_MISMATCH`, restart Lightroom and check the plug-in path in Plug-in Manager. A connection error leaves the online version unknown. Copy the code and incident ID and open the report when available.
+Open **Library → Plug-in Extras → Preview Generator – Check for updates (1.8.18)**. The menu shows the loaded version. A successful check also shows the version available on the public GitHub channel. For `LR_UPDATE_VERSION_MISMATCH`, restart Lightroom and check the plug-in path in Plug-in Manager. A connection error leaves the online version unknown. Copy the code and incident ID and open the report when available.
 
 Checks no longer require Lightroom to write a request file. The worker still needs an accessible temporary directory to respond and to process preview jobs. You can retry failed checks on the same day.
 
 ### Update window
 
-Choose **Library → Plug-in Extras → Preview Generator – Check for updates (1.8.17)**. If a newer release is available, choose **Update**. The Windows window shows bytes downloaded, signature verification, extraction and installation. The optional daily check only notifies you.
+Choose **Library → Plug-in Extras → Preview Generator – Check for updates (1.8.18)**. If a newer release is available, choose **Update**. The Windows window shows bytes downloaded, signature verification, extraction and installation. The optional daily check only notifies you.
 
 When prompted, save your work and close Lightroom Classic. Let any preview jobs finish. The updater waits for up to 24 hours. You can cancel until the file swap starts. Reopen Lightroom after the success message. Windows can stay running.
 
@@ -174,6 +174,22 @@ The report separates the latest Lightroom and worker errors. It includes a Polis
 3. Include the error code and incident ID from the error dialog when reporting a problem. Review the file and share it manually. The report contains no photos, photo names or photo paths. The plug-in does not send it automatically.
 
 The generator keeps up to six of its reports, each at most 4 MiB. To keep a report for later, copy it outside the `Reports` folder.
+
+### Missing previews
+
+When exporting alongside originals, the generator checks the file size, checksum and full WebP decode. It compares the verified count with the planned photo count. Previews must fit within 6 MiB and 1600 pixels on the longest edge.
+
+If the final check reports `LR_OUTPUT_UNVERIFIED`, copy the original filenames shown when available. Check folder access and repeat the same export. Keep the existing previews and index so the generator can reuse good images.
+
+If the local check passes but a photo is missing online, try the larger view after sync. Record the frame number and time. The export only checks local files and cannot verify later downloads from the website.
+
+### Reading the report
+
+1. Find `last_export` and match its `event_id` with the plug-in message. The status is `completed`, `failed`, `cancelled` or `without_result`. The last status means the available logs have no final outcome. The export may still be running or the logs may be incomplete.
+2. Read `last_incident` for the latest export failure and the suggested next step. It can describe an earlier attempt. Find its `code` and `cause_code` in the [Polish index of codes and events](../../docs/DIAGNOSTYKA.md). For write errors, check the file's `role`, the `operation`, the `reason`, the number of `attempts` and `wait_ms` when present. `os_code` is a Windows error number and `lua_errno` comes from a Lua file operation.
+3. If progress stalls, compare `last_marker`, `slowest_check` and the gap between `gap_from` and `gap_to`. The gap covers time between records, including time without a measurement. `slowest_check.duration_ms` measures the reported check itself. If writing the worker's reply failed, `transport_code` or a local `transport-ID.json` record may explain why.
+
+`statistics.exports` counts each export ID once. `failure_groups` lists up to ten observed causes and `source_recoveries` counts successful source rechecks. `native_io` counts recorded file-operation failures, so one export can contribute several entries. The statistics cover the retained records.
 
 **If progress stalls.** If Lightroom is still responding, you can save a report while the job runs. To stop the job, use Lightroom's cancel control. The plug-in shows when it is still waiting for the worker to stop. During a job, the worker tries to update `running-ID.json` every two seconds and writes `job-ID.json` at completion. The last saved snapshot may remain after a crash. Check its timestamp.
 

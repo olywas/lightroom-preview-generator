@@ -200,7 +200,7 @@ dependencies = [
 
 [[package]]
 name = "lightroom-preview-generator"
-version = "1.8.17"
+version = "1.8.18"
 dependencies = [
  "image",
  "libloading",

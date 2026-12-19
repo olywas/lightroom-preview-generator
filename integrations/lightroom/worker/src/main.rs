@@ -72,8 +72,20 @@ struct Reply {
 fn error(code: &str, en: bool) -> Reply {
     let (pl, eng) = match code {
         "LR_JOB_FORMAT" => (
-            "Nie można odczytać zlecenia. Uruchom polecenie ponownie.",
+            "Nieprawidłowy format lub parametry zlecenia. Uruchom polecenie ponownie.",
             "Invalid job. Run the command again.",
+        ),
+        "LR_JOB_READ_FAILED" => (
+            "Generator nie mógł odebrać pliku zlecenia. Sprawdź operację w raporcie i dostęp do folderu TEMP.",
+            "Could not receive the job file. Check the operation in the report and access to your TEMP folder.",
+        ),
+        "LR_RESULT_RESERVE_FAILED" => (
+            "Nie można utworzyć pliku wyniku w katalogu tymczasowym. Poczekaj na zakończenie innych eksportów i sprawdź dostęp do katalogu TEMP.",
+            "Could not create the result file in the temporary folder. Wait for other exports to finish and check access to the TEMP folder.",
+        ),
+        "LR_RESULT_WRITE_FAILED" => (
+            "Nie można zapisać wyniku dla Lightrooma. Sprawdź raport, dostęp i wolne miejsce w katalogu TEMP przed ponowieniem eksportu.",
+            "Could not write the result for Lightroom. Check the report, access and free space in the TEMP folder before retrying the export.",
         ),
         "LR_JOB_CANCELLED" => ("Anulowano.", "Cancelled."),
         "LR_INDEX_IN_USE" => (
@@ -540,7 +552,7 @@ fn run(j: &Job, base: &Path, metrics: &Metrics, communication: &CommunicationErr
     let s = match result {
         Ok((Ok(summary), _)) => summary,
         Ok((Err(message), requested)) => {
-            if let Some(code) = metrics.destination_error() {
+            if let Some(code) = metrics.terminal_error() {
                 return error(code, en);
             }
             let code = code_from(&message);
@@ -554,12 +566,12 @@ fn run(j: &Job, base: &Path, metrics: &Metrics, communication: &CommunicationErr
             );
         }
         Err(cause) => {
-            communication.record("LR_CANCEL_MONITOR_START", &cause);
+            communication.record_step("LR_CANCEL_MONITOR_START", "cancel", "monitor", &cause);
             return error("LR_CANCEL_MONITOR_START", en);
         }
     };
     metrics.summary(&s);
-    if s.cancelled {
+    if s.cancelled && metrics.terminal_error().is_none() {
         return error("LR_JOB_CANCELLED", en);
     }
     if let Some(review) = s.review {
@@ -571,17 +583,37 @@ fn run(j: &Job, base: &Path, metrics: &Metrics, communication: &CommunicationErr
         || s.available_output.is_none()
         || ((export || folder_export) && s.total != j.photos.len())
         || ((export || annotated) && s.generated + s.skipped != s.total);
-    if !s.failed_files.is_empty()
-        && let Ok(mut f) = File::create_new(base.with_extension("failed"))
-    {
-        for name in &s.failed_files {
-            if let Some(leaf) = Path::new(name).file_name() {
-                let _ = writeln!(f, "{}", one_line(&leaf.to_string_lossy()));
+    if !s.failed_files.is_empty() {
+        let code = "LR_JOB_FAILED_LIST_WRITE_FAILED";
+        match File::create_new(base.with_extension("failed")) {
+            Ok(mut file) => {
+                for name in &s.failed_files {
+                    if let Some(leaf) = Path::new(name).file_name()
+                        && let Err(error) = writeln!(file, "{}", one_line(&leaf.to_string_lossy()))
+                    {
+                        communication.record_step(code, "failure_list", "write", &error);
+                    }
+                }
             }
+            Err(error) => communication.record_step(code, "failure_list", "create", &error),
         }
     }
     if failed && let Some(code) = metrics.destination_error() {
-        return error(code, en);
+        let mut reply = error(code, en);
+        if code == "LR_OUTPUT_UNVERIFIED" && s.failed > 0 {
+            reply.message = if en {
+                format!(
+                    "Could not verify {} of {} WebP previews. Check the original file list and run the export again.",
+                    s.failed, s.total
+                )
+            } else {
+                format!(
+                    "Nie udało się potwierdzić {} z {} podglądów WebP. Sprawdź listę oryginałów i ponów eksport.",
+                    s.failed, s.total
+                )
+            };
+        }
+        return reply;
     }
     let message = match (failed, en, j.mode.as_str()) {
         (false, true, "ratings") => format!(
@@ -658,23 +690,32 @@ fn valid_id(id: &str) -> bool {
             }
         })
 }
-fn read_job(path: &Path) -> io::Result<Vec<u8>> {
+fn read_job(path: &Path, communication: &CommunicationErrors) -> io::Result<Vec<u8>> {
+    let record = |operation, error: &io::Error| {
+        communication.record_step("LR_JOB_READ_FAILED", "job", operation, error);
+    };
     let mut f = File::options()
         .read(true)
         .share_mode(0)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(path)?;
-    let m = f.metadata()?;
+        .open(path)
+        .inspect_err(|error| record("open", error))?;
+    let m = f
+        .metadata()
+        .inspect_err(|error| record("validate", error))?;
     if !m.is_file()
         || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
         || m.len() > 8 * 1024 * 1024
     {
-        return Err(io::Error::other("LR_JOB_INVALID"));
+        let error = io::ErrorKind::InvalidData.into();
+        record("validate", &error);
+        return Err(error);
     }
     let mut bytes = Vec::new();
-    f.read_to_end(&mut bytes)?;
+    f.read_to_end(&mut bytes)
+        .inspect_err(|error| record("read", error))?;
     drop(f);
-    fs::remove_file(path)?;
+    fs::remove_file(path).inspect_err(|error| record("remove", error))?;
     Ok(bytes)
 }
 fn one_line(s: &str) -> String {
@@ -687,24 +728,44 @@ fn bridge(id: &str, direct: Option<(Job, &str)>) -> io::Result<bool> {
     let base = std::env::temp_dir().join(format!("preview-{id}"));
     let result = base.with_extension("result");
     // Reserve the result before starting the update so another invocation with this ID cannot run it twice.
-    let mut f = File::create_new(&result)?;
+    let mut f = File::create_new(&result).inspect_err(|error| {
+        let en = direct.as_ref().is_some_and(|(job, _)| job.lang == "en");
+        diagnostics::write_transport(
+            id,
+            "LR_RESULT_RESERVE_FAILED",
+            en,
+            started.elapsed(),
+            "create",
+            error,
+        );
+    })?;
     let direct_update = direct.is_some();
-    let (job, version_mismatch) = match direct {
-        Some((job, version)) => (Some(job), version != env!("CARGO_PKG_VERSION")),
+    let (input, version_mismatch) = match direct {
+        Some((job, version)) => (Ok(job), version != env!("CARGO_PKG_VERSION")),
         None => (
             metrics
-                .measure("read_job", || read_job(&base.with_extension("json")))
-                .ok()
+                .measure("read_job", || {
+                    read_job(&base.with_extension("json"), &communication)
+                })
+                .map_err(|_| "LR_JOB_READ_FAILED")
                 .and_then(|b| {
                     metrics
                         .measure("parse_job", || serde_json::from_slice::<Job>(&b))
-                        .ok()
+                        .inspect_err(|_| {
+                            communication.record_step(
+                                "LR_JOB_FORMAT",
+                                "job",
+                                "parse",
+                                &io::ErrorKind::InvalidData.into(),
+                            )
+                        })
+                        .map_err(|_| "LR_JOB_FORMAT")
                 }),
             false,
         ),
     };
+    let job = input.as_ref().ok();
     let mode = job
-        .as_ref()
         .map(|j| j.mode.as_str())
         .filter(|mode| {
             matches!(
@@ -721,7 +782,7 @@ fn bridge(id: &str, direct: Option<(Job, &str)>) -> io::Result<bool> {
             )
         })
         .unwrap_or("parse");
-    let requested = job.as_ref().map_or(0, |job| job.photos.len());
+    let requested = job.map_or(0, |job| job.photos.len());
     let mut running = if version_mismatch || matches!(mode, "parse" | "install" | "check") {
         None
     } else {
@@ -731,10 +792,10 @@ fn bridge(id: &str, direct: Option<(Job, &str)>) -> io::Result<bool> {
             })
             .ok()
     };
-    let mut reply = if let Some(j) = &job {
-        if version_mismatch {
-            error("LR_UPDATE_VERSION_MISMATCH", j.lang == "en")
-        } else {
+    let mut reply = match &input {
+        Err(code) => error(code, false),
+        Ok(j) if version_mismatch => error("LR_UPDATE_VERSION_MISMATCH", j.lang == "en"),
+        Ok(j) => {
             let started = Instant::now();
             let work = || {
                 std::panic::catch_unwind(|| run(j, &base, &metrics, &communication))
@@ -748,8 +809,6 @@ fn bridge(id: &str, direct: Option<(Job, &str)>) -> io::Result<bool> {
             metrics.record("run_job", started.elapsed(), reply.status == "ERROR");
             reply
         }
-    } else {
-        error("LR_JOB_FORMAT", false)
     };
     let failed = reply.status == "ERROR";
     // Lua logs the review under the same ID. Reserve the create-new report for the final outcome.
@@ -757,14 +816,37 @@ fn bridge(id: &str, direct: Option<(Job, &str)>) -> io::Result<bool> {
     let incident = if reviewing {
         None
     } else {
-        diagnostics::write_job(
+        match diagnostics::write_job(
             id,
             &reply,
             mode,
             started.elapsed(),
             metrics.finish(requested),
             communication,
-        )
+        ) {
+            Ok(path) => Some(path),
+            Err(failure) => {
+                // The very log we would normally write is unavailable. Use the
+                // existing response channel without replacing the export error.
+                if failed && !direct_update && reply.code != "LR_JOB_CANCELLED" {
+                    let en = job.is_some_and(|job| job.lang == "en");
+                    let hint = if en {
+                        "Could not save the log. Check your Windows profile."
+                    } else {
+                        "Nie zapisano dziennika. Sprawdź dostęp do profilu Windows."
+                    };
+                    let native = failure
+                        .error
+                        .raw_os_error()
+                        .map(|n| format!(" / Win32 {n}"))
+                        .unwrap_or_default();
+                    reply
+                        .message
+                        .push_str(&format!(" {hint} [{}{native}]", failure.code));
+                }
+                None
+            }
+        }
     };
     if let Some(live) = running
         && (reviewing || incident.is_some())
@@ -798,7 +880,17 @@ fn bridge(id: &str, direct: Option<(Job, &str)>) -> io::Result<bool> {
     if let Some(line) = reply.extra_line {
         lines.push(line);
     }
-    writeln!(f, "{}", lines.join("\n"))?;
+    writeln!(f, "{}", lines.join("\n")).inspect_err(|error| {
+        let en = job.is_some_and(|job| job.lang == "en");
+        diagnostics::write_transport(
+            id,
+            "LR_RESULT_WRITE_FAILED",
+            en,
+            started.elapsed(),
+            "write",
+            error,
+        );
+    })?;
     Ok(!failed)
 }
 

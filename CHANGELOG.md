@@ -1,5 +1,16 @@
 # Historia zmian
 
+## 1.8.18 · 19 grudnia 2026
+
+- Eksport przy oryginałach sprawdza, czy da się odczytać całe obrazy WebP i czy ich liczba odpowiada zawartości folderu. Przy błędach końcowej kontroli widać liczbę problemów i nazwy oryginałów. Ponowny eksport uzupełnia brakujące lub uszkodzone podglądy.
+- Raport lokalny pokazuje ostatnią próbę eksportu oraz ostatni rozpoznany błąd. Rozróżnia sukces, błąd, anulowanie i brak zarejestrowanego wyniku. Statystyki grupują zachowane przyczyny według prób eksportu.
+- Szczegóły pomagają ustalić, czy problem dotyczył źródła, pliku w katalogu tymczasowym, zapisu WebP albo odczytu lub podmiany indeksu. Gdy są dostępne, raport podaje operację, przyczynę, kod systemowy i wyniki ponawiania.
+- Dodano [wykaz 378 kodów i zdarzeń](docs/DIAGNOSTYKA.md), dokładniejsze komunikaty po polsku i angielsku oraz opis raportu w obu językach.
+
+**English.** Local reports now separate the most recent export attempt from the latest known export failure. They show completion, failure, cancellation or a missing final record and distinguish source checks, temporary-file communication, WebP writes and index operations. [Read the diagnostics guide](integrations/lightroom/README.en.md#reading-the-report).
+
+WebP export now checks that the images decode and the verified count matches the source folder. The final check reports affected originals. Run the same export again to rebuild missing or damaged previews.
+
 ## 1.8.17 · 19 grudnia 2026
 
 - Gdy brakuje aktualnego potwierdzenia źródła, eksport ponownie ustala folder z pełnej listy zdjęć bieżącej sesji. Zapis rusza po potwierdzeniu zgodności aktywnego katalogu i folderu oryginałów. Przy rozbieżności eksport zostaje zatrzymany.

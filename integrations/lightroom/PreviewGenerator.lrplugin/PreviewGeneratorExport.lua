@@ -113,7 +113,9 @@ end
 local function planSource(session, settings, photos, snapshot, recovering)
     local directory = Panel.previewDirectory(settings)
     if not directory then return nil, 'LR_EXPORT_PREVIEW_DIRECTORY_INVALID' end
-    if snapshot and snapshot.previewDirectory ~= directory then return nil, 'LR_EXPORT_SOURCE_CHANGED' end
+    if snapshot and snapshot.previewDirectory ~= directory then
+        return nil, 'LR_EXPORT_SOURCE_CHANGED', 'LR_EXPORT_SOURCE_PREVIEW_DIRECTORY_CHANGED'
+    end
     local read, metadata = LrTasks.pcall(session.catalog.batchGetRawMetadata, session.catalog, photos,
         { 'path', 'rating', 'isVirtualCopy', 'pickStatus' })
     if not read or type(metadata) ~= 'table' then return nil, 'LR_EXPORT_METADATA_UNAVAILABLE' end
@@ -126,16 +128,18 @@ local function planSource(session, settings, photos, snapshot, recovering)
         local parent = Catalog.photoPath(absolutePath(item.path))
         if not parent then return nil, 'LR_SELECTION_INVALID_PATH' end
         if recovering and snapshot.paths[photo] ~= Catalog.pathKey(item.path) then
-            return nil, 'LR_SELECTION_CHANGED'
+            return nil, 'LR_SELECTION_CHANGED', 'LR_EXPORT_SOURCE_SELECTION_PATH_CHANGED'
         end
         local key = Catalog.pathKey(parent)
         if folderKey and key ~= folderKey then return nil, 'LR_SELECTION_MIXED_FOLDERS' end
         folder, folderKey = folder or parent, key
     end
-    if snapshot and Catalog.pathKey(snapshot.folder) ~= folderKey then return nil, 'LR_EXPORT_SOURCE_CHANGED' end
+    if snapshot and Catalog.pathKey(snapshot.folder) ~= folderKey then
+        return nil, 'LR_EXPORT_SOURCE_CHANGED', 'LR_EXPORT_SOURCE_FOLDER_CHANGED'
+    end
     if managedFolder(folderKey) then return nil, 'LR_OUTPUT_OVERLAP' end
     local all, code, aiSource = Catalog.folderExport(session.catalog, folder, photos, settings.pgAI, metadata, snapshot)
-    if not all then return nil, code end
+    if not all then return nil, code, aiSource end
     for _, photo in ipairs(all) do
         if settings.pgAI == 'flags' then
             if photo.rating ~= nil and photo.flag == nil then return nil, 'LR_EXPORT_FLAGS_UNKNOWN' end
@@ -173,13 +177,16 @@ local function generatePreviews(progress, id, lang, strings, state, selection, c
     local snapshot = state.snapshot
     if not Catalog.isCurrentCatalog(state.catalog, snapshot) then
         if snapshot then counts.snapshotMatched = 0 end
+        state.detailCode = 'LR_EXPORT_SOURCE_CATALOG_MISMATCH'
         return nil, 'LR_EXPORT_SOURCE_UNVERIFIED'
     end
     if snapshot and Panel.previewDirectory(state.settings) ~= selection.previewDirectory then
         counts.snapshotMatched = 0
+        state.detailCode = 'LR_EXPORT_SOURCE_PREVIEW_DIRECTORY_CHANGED'
         return nil, 'LR_EXPORT_SOURCE_CHANGED'
     end
-    local result, workerError = Worker.run(id, lang, selection.mode, selection, nil, hooks)
+    local result, workerError, detail = Worker.run(id, lang, selection.mode, selection, nil, hooks)
+    state.detailCode = detail
     return result, workerError, counts, Worker.wasCanceled(result, workerError)
 end
 
@@ -189,12 +196,12 @@ local function hasFilters(value)
 end
 
 local function verifySelection(session, snapshot, counts)
-    local read, verified, issue = LrTasks.pcall(Catalog.verifySourceSelection, session.catalog, snapshot, counts)
+    local read, verified, issue, detail = LrTasks.pcall(Catalog.verifySourceSelection, session.catalog, snapshot, counts)
     if not read then
         Diagnostics.exception(counts, verified)
         return nil, 'LR_SELECTION_READ_FAILED'
     end
-    return verified, issue
+    return verified, issue, detail
 end
 
 local function runSource(functionContext, context, progress, id, lang, strings, state)
@@ -217,40 +224,57 @@ local function runSource(functionContext, context, progress, id, lang, strings, 
         end
         if not empty then
             Diagnostics.log(id, 'export', state.sourceIssue, (LrDate.currentTime() - state.start) * 1000, counts)
+            state.sourceIssue = nil
             -- Never substitute the filmstrip for a nonempty export. Use the actual
             -- renditions and compare their identities and paths to the live selection.
             if not Catalog.isCurrentCatalog(session.catalog, state.guard) then
-                state.sourceIssue = 'LR_EXPORT_SOURCE_CATALOG_MISMATCH'
+                state.detailCode = 'LR_EXPORT_SOURCE_CATALOG_MISMATCH'
                 return nil, 'LR_EXPORT_SOURCE_UNVERIFIED'
             end
             snapshot = state.guard
             if not snapshot then
                 local _, issue, current = Catalog.exportStats()
                 if progress:isCanceled() then return nil, nil, nil, true end
-                if not current then return nil, issue or 'LR_EXPORT_SOURCE_UNVERIFIED' end
+                if not current then
+                    state.detailCode = 'LR_EXPORT_SOURCE_REVERIFY_FAILED'
+                    return nil, issue or 'LR_EXPORT_SOURCE_UNVERIFIED'
+                end
                 current.previewDirectory = Panel.previewDirectory(settings)
                 snapshot = current
             end
-            if #photos ~= snapshot.count then return nil, 'LR_SELECTION_CHANGED' end
-            state.snapshot, state.sourceIssue = snapshot, nil
+            if #photos ~= snapshot.count then
+                state.detailCode = 'LR_EXPORT_SOURCE_SELECTION_COUNT_CHANGED'
+                return nil, 'LR_SELECTION_CHANGED'
+            end
+            state.snapshot = snapshot
             counts.snapshotMatched = 0
         end
-        local verified, issue = verifySelection(session, snapshot, counts)
-        if not verified then return nil, issue end
+        local verified, issue, detail = verifySelection(session, snapshot, counts)
+        if not verified then
+            state.detailCode = detail
+            return nil, issue
+        end
         if empty then photos = verified end
     elseif not Catalog.isCurrentCatalog(session.catalog, snapshot) then
+        state.detailCode = 'LR_EXPORT_SOURCE_CATALOG_MISMATCH'
         return nil, 'LR_EXPORT_SOURCE_UNVERIFIED'
     end
     local quality = Panel.quality(settings)
     if not quality then return nil, 'LR_EXPORT_QUALITY_INVALID' end
-    local selection, planError = planSource(session, settings, photos, snapshot, recovering)
+    local selection, planError, planDetail = planSource(session, settings, photos, snapshot, recovering)
     if progress:isCanceled() then return nil, nil, nil, true end
-    if not selection then return nil, planError end
+    if not selection then
+        state.detailCode = planDetail
+        return nil, planError
+    end
     Diagnostics.paths(counts, selection.folder, LrPathUtils.child(selection.folder, selection.previewDirectory))
     if recovering then
         -- Metadata and network enumeration may yield while a user changes folders.
-        local verified, issue = verifySelection(session, snapshot, counts)
-        if not verified then return nil, issue end
+        local verified, issue, detail = verifySelection(session, snapshot, counts)
+        if not verified then
+            state.detailCode = detail
+            return nil, issue
+        end
         counts.snapshotMatched = 1
         if empty then counts.selectionRecovered = 1 end
         Diagnostics.log(id, 'export', empty and 'LR_EXPORT_SOURCE_RECOVERED' or 'LR_EXPORT_SOURCE_REVERIFIED',
@@ -265,10 +289,10 @@ local function runSource(functionContext, context, progress, id, lang, strings, 
     -- Calls into the Windows filesystem can yield to Lightroom for a long time.
     state.beforeWrite = function()
         if not Catalog.isCurrentCatalog(session.catalog, snapshot) then
-            return nil, 'LR_EXPORT_SOURCE_UNVERIFIED'
+            return nil, 'LR_EXPORT_SOURCE_UNVERIFIED', 'LR_EXPORT_SOURCE_CATALOG_MISMATCH'
         end
         if Panel.previewDirectory(settings) ~= selection.previewDirectory then
-            return nil, 'LR_EXPORT_SOURCE_CHANGED'
+            return nil, 'LR_EXPORT_SOURCE_CHANGED', 'LR_EXPORT_SOURCE_PREVIEW_DIRECTORY_CHANGED'
         end
         if recovering then return verifySelection(session, snapshot, counts) end
         return true
@@ -276,15 +300,19 @@ local function runSource(functionContext, context, progress, id, lang, strings, 
     -- A review prompt also requires a fresh scan of the folder and metadata.
     state.recheckSource = function()
         if progress:isCanceled() then return nil, 'LR_JOB_CANCELLED' end
-        local current, problem = state.beforeWrite()
-        if not current then return nil, problem end
-        local refreshed, issue = planSource(session, settings, photos, snapshot, recovering)
-        if not refreshed then return nil, issue end
-        if not Catalog.isCurrentCatalog(session.catalog, snapshot)
-            or Catalog.pathKey(refreshed.folder) ~= Catalog.pathKey(selection.folder)
-            or refreshed.previewDirectory ~= selection.previewDirectory
+        local current, problem, detail = state.beforeWrite()
+        if not current then return nil, problem, detail end
+        local refreshed, issue, planDetail = planSource(session, settings, photos, snapshot, recovering)
+        if not refreshed then return nil, issue, planDetail end
+        if not Catalog.isCurrentCatalog(session.catalog, snapshot) then
+            return nil, 'LR_EXPORT_SOURCE_CHANGED', 'LR_EXPORT_SOURCE_CATALOG_MISMATCH'
+        end
+        if Catalog.pathKey(refreshed.folder) ~= Catalog.pathKey(selection.folder) then
+            return nil, 'LR_EXPORT_SOURCE_CHANGED', 'LR_EXPORT_SOURCE_FOLDER_CHANGED'
+        end
+        if refreshed.previewDirectory ~= selection.previewDirectory
             or Panel.previewDirectory(settings) ~= selection.previewDirectory then
-            return nil, 'LR_EXPORT_SOURCE_CHANGED'
+            return nil, 'LR_EXPORT_SOURCE_CHANGED', 'LR_EXPORT_SOURCE_PREVIEW_DIRECTORY_CHANGED'
         end
         refreshed.quality = quality
         return refreshed
@@ -369,10 +397,13 @@ function Export.processRenderedPhotos(functionContext, context)
     for key, value in pairs(counts or {}) do failureCounts[key] = value end
     local elapsed = (LrDate.currentTime() - state.start) * 1000
     if result.code == 'LR_EXPORT_SOURCE_UNVERIFIED' then
-        -- With missing or invalid confirmations handled above, all other checks compare catalogs.
-        Diagnostics.log(id, 'export', state.sourceIssue or 'LR_EXPORT_SOURCE_CATALOG_MISMATCH', elapsed, failureCounts)
+        state.detailCode = state.detailCode or state.sourceIssue
+    end
+    if state.detailCode and state.detailCode:match('^LR_EXPORT_SOURCE_') then
+        Diagnostics.log(id, 'export', state.detailCode, elapsed, failureCounts)
     end
     Diagnostics.log(id, 'export', result.code, elapsed, failureCounts)
+    result.detailCode = state.detailCode
     if state.selection then
         result.retryHint = result.code == 'LR_OUTPUT_FOREIGN' and strings.retrySourceForeignHint or strings.retrySourceHint
     end

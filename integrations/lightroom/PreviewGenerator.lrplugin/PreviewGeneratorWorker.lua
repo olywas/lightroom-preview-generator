@@ -66,11 +66,6 @@ local function safeExe(path)
     return unc and not path:find(':', 1, true) and path:sub(3, 3) ~= '.' and path:sub(3, 3) ~= '?'
 end
 
-local function ioFailed(ok, result, detail, number)
-    -- A bare nil leaves the outcome unconfirmed. Verify the file before using it.
-    return not ok or result == false or (result == nil and (detail ~= nil or number ~= nil))
-end
-
 local function discardJob(path, body, allowPartial)
     local ok, removed = LrTasks.pcall(function()
         if LrFileUtils.exists(path) ~= 'file' then return true end
@@ -83,25 +78,60 @@ local function discardJob(path, body, allowPartial)
     return ok and removed
 end
 
-local function writeJob(path, body)
+local fileFailureCodes = {
+    { 'LR_WORKER_TEMP_FILE_OPEN_FAILED', 'LR_WORKER_TEMP_FILE_OPEN_EXCEPTION' },
+    { 'LR_WORKER_TEMP_FILE_WRITE_FAILED', 'LR_WORKER_TEMP_FILE_WRITE_EXCEPTION' },
+    { 'LR_WORKER_TEMP_FILE_FLUSH_FAILED', 'LR_WORKER_TEMP_FILE_FLUSH_EXCEPTION' },
+    { 'LR_WORKER_TEMP_FILE_CLOSE_FAILED', 'LR_WORKER_TEMP_FILE_CLOSE_EXCEPTION' },
+    { 'LR_WORKER_TEMP_FILE_READBACK_FAILED', 'LR_WORKER_TEMP_FILE_READBACK_EXCEPTION', 'LR_WORKER_TEMP_FILE_READBACK_MISMATCH' },
+}
+
+local function reportFileFailure(report, failure)
+    local detail = fileFailureCodes[failure.ioOperation][failure.ioFailureKind]
+    report(detail, failure)
+    return detail
+end
+
+local function reportCollision(report, role, failure)
+    local detail = 'LR_WORKER_TEMP_FILE_COLLISION'
+    local counts = failure or { ioRole = role }
+    counts.ioOperation, counts.ioFailureKind = 6, 3
+    report(detail, counts)
+    return detail
+end
+
+local function writeJob(path, body, role, report)
     -- Lightroom's Windows Lua runtime passes the exclusive binary mode to fopen.
-    local opened, file = LrTasks.pcall(io.open, path, 'wbx')
-    if not opened or not file then
-        if LrFileUtils.exists(path) then return nil, 'LR_WORKER_TEMP_COLLISION' end
-        if path:find('[\128-\255]') then return nil, 'LR_WORKER_TEMP_PATH_WRITE_FAILED' end
-        return nil, 'LR_WORKER_JOB_OPEN_FAILED'
+    local file, openFailure = Diagnostics.fileCall(role, 1, false, io.open, path, 'wbx')
+    if openFailure then
+        local checked, exists = LrTasks.pcall(LrFileUtils.exists, path)
+        if checked and exists then
+            return nil, 'LR_WORKER_TEMP_COLLISION', reportCollision(report, role, openFailure)
+        end
+        return nil, 'LR_WORKER_JOB_OPEN_FAILED', reportFileFailure(report, openFailure)
     end
 
-    local writeFailed = ioFailed(LrTasks.pcall(function() return file:write(body) end))
-    local closeFailed = ioFailed(LrTasks.pcall(function() return file:close() end))
-    if writeFailed or closeFailed then
-        discardJob(path, body, true)
-        return nil, writeFailed and 'LR_WORKER_JOB_WRITE_FAILED' or 'LR_WORKER_JOB_CLOSE_FAILED'
+    local _, writeFailure = Diagnostics.fileCall(role, 2, true, function() return file:write(body) end)
+    local flushFailure
+    if not writeFailure then
+        local _, failure = Diagnostics.fileCall(role, 3, true, function() return file:flush() end)
+        flushFailure = failure
     end
-    local read, bytes = LrTasks.pcall(LrFileUtils.readFile, path)
-    if not read or bytes ~= body then
+    local _, closeFailure = Diagnostics.fileCall(role, 4, true, function() return file:close() end)
+    local writeIssue = writeFailure or flushFailure
+    if writeIssue or closeFailure then
+        local closeDetail = closeFailure and reportFileFailure(report, closeFailure)
+        local detail = writeIssue and reportFileFailure(report, writeIssue)
         discardJob(path, body, true)
-        return nil, 'LR_WORKER_JOB_READBACK_FAILED'
+        return nil, writeIssue and 'LR_WORKER_JOB_WRITE_FAILED' or 'LR_WORKER_JOB_CLOSE_FAILED', detail or closeDetail
+    end
+    local bytes, readFailure, duration = Diagnostics.fileCall(role, 5, false, LrFileUtils.readFile, path)
+    if readFailure or bytes ~= body then
+        local detail = reportFileFailure(report, readFailure or {
+            ioRole = role, ioOperation = 5, ioFailureKind = 3, ioOperationMs = duration,
+        })
+        discardJob(path, body, true)
+        return nil, 'LR_WORKER_JOB_READBACK_FAILED', detail
     end
     return true
 end
@@ -308,7 +338,8 @@ local function runDiagnostics(exe, temp, resultPath, id)
 end
 
 local function failedNames(path)
-    if LrFileUtils.exists(path) ~= 'file' then return nil end
+    local checked, kind = LrTasks.pcall(LrFileUtils.exists, path)
+    if not checked or kind ~= 'file' then return nil end
     local body = readAndRemove(path)
     if not body then return nil end
     local names = {}
@@ -337,11 +368,17 @@ local function runConversion(execute, progressPath, cancelPath, id, hooks, start
     local lastDone, lastTotal
     local now = LrDate.currentTime()
     local lastAdvance, nextHeartbeat = now, now + 30
-    local function report(code, once)
+    local function report(code, once, counts)
         if once and problems[code] then return end
         if once then problems[code] = true end
-        Diagnostics.log(id, 'progress', code, (now - startedAt) * 1000,
-            { processed = lastDone, total = lastTotal, idleMs = (now - lastAdvance) * 1000 })
+        counts = counts or {}
+        counts.processed, counts.total = lastDone, lastTotal
+        counts.idleMs = (now - lastAdvance) * 1000
+        Diagnostics.log(id, 'progress', code, (now - startedAt) * 1000, counts)
+    end
+    local function reportCancelWrite(code, counts)
+        now = LrDate.currentTime()
+        report(code, true, counts)
     end
     local finished, executed, exitCode
     local launched, task = LrTasks.pcall(LrTasks.startAsyncTask, function()
@@ -371,13 +408,13 @@ local function runConversion(execute, progressPath, cancelPath, id, hooks, start
         end
         if not finished and cancelAt then
             if not signaled and (not nextCancelAttempt or now >= nextCancelAttempt) then
-                local ok, saved = LrTasks.pcall(writeJob, cancelPath, marker)
+                local ok, saved, _, detail = LrTasks.pcall(writeJob, cancelPath, marker, 2, reportCancelWrite)
                 signaled = ok and saved
                 if signaled then
                     report('LR_WORKER_CANCEL_SIGNAL_SENT')
                     display(cancelDelayed and hooks.cancelWaiting or hooks.cancellation, true)
                 else
-                    if not nextCancelAttempt then display(hooks.cancellation, false) end
+                    if not nextCancelAttempt then display(hooks.cancellation, false, detail) end
                     nextCancelAttempt = now + 1
                     report('LR_WORKER_CANCEL_SIGNAL_FAILED', true)
                 end
@@ -469,28 +506,36 @@ local function run(id, lang, mode, selection, release, hooks, startedAt, report,
         return runDiagnostics(exe, temp, base .. '.result', id)
     end
     report('LR_WORKER_TEMP_READY')
-    if selection and Catalog.pathKey(temp) == Catalog.pathKey(selection.folder) then
-        return nil, 'LR_WORKER_TEMP_IS_SOURCE'
+    if selection then
+        report('LR_WORKER_TEMP_PATH_KEY_STARTED')
+        local start = LrDate.currentTime()
+        local sameFolder = Catalog.pathKey(temp) == Catalog.pathKey(selection.folder)
+        report('LR_WORKER_TEMP_PATH_KEY_DONE', { idleMs = (LrDate.currentTime() - start) * 1000 })
+        if sameFolder then return nil, 'LR_WORKER_TEMP_IS_SOURCE' end
     end
     local path, resultPath, progressPath = base .. '.json', base .. '.result', base .. '.progress'
     local failedPath, cancelPath = base .. '.failed', base .. '.cancel'
     local suffixes = { 'json', 'result', 'progress', 'failed', 'cancel' }
+    local roles = { 1, 4, 5, 6, 2 }
     for index, suffix in ipairs(suffixes) do
         if hooks and hooks.checkingTemp and not LrTasks.pcall(hooks.checkingTemp, index, #suffixes) then
             return nil, 'LR_EXPORT_PROGRESS_UNAVAILABLE'
         end
         local exists, err = probe(hooks, report, suffix:upper(), LrFileUtils.exists, base .. '.' .. suffix)
         if err then return nil, err end
-        if exists then return nil, 'LR_WORKER_TEMP_COLLISION' end
+        if exists then return nil, 'LR_WORKER_TEMP_COLLISION', reportCollision(report, roles[index]) end
     end
     if hooks and hooks.beforeWrite then
-        local current, issue = hooks.beforeWrite()
-        if not current then return nil, issue end
+        report('LR_WORKER_SOURCE_RECHECK_STARTED')
+        local start = LrDate.currentTime()
+        local current, issue, detail = hooks.beforeWrite()
+        report('LR_WORKER_SOURCE_RECHECK_DONE', { idleMs = (LrDate.currentTime() - start) * 1000 })
+        if not current then return nil, issue, detail end
     end
     report('LR_WORKER_JOB_WRITE_STARTED')
     local job = jobJson(lang, mode, selection, approval)
-    local saved, saveError = writeJob(path, job)
-    if not saved then return nil, saveError end
+    local saved, saveError, detail = writeJob(path, job, 1, report)
+    if not saved then return nil, saveError, detail end
     report('LR_WORKER_JOB_READY')
 
     -- CALL waits for the GUI executable and preserves its exit status in cmd.exe.
@@ -538,14 +583,21 @@ local function run(id, lang, mode, selection, release, hooks, startedAt, report,
         local answer = LrDialogs.confirm(strings.sourceReviewTitle, info, strings.sourceReviewAction, strings.cancel)
         if answer ~= 'ok' then return nil, 'LR_JOB_CANCELLED' end
         if hooks and hooks.recheckSource then
-            local refreshed, issue = hooks.recheckSource()
-            if not refreshed then return nil, issue end
+            local refreshed, issue, reason = hooks.recheckSource()
+            if not refreshed then return nil, issue, reason end
             selection = refreshed
         end
         report('LR_SOURCE_REVIEW_APPROVED')
         return run(id, lang, mode, selection, release, hooks, startedAt, report, result.token)
     end
-    if result.status == 'ERROR' and result.code == 'LR_JOB_INCOMPLETE' then
+    if mode == 'source_folder' and result.status == 'OK' and result.code == 'LR_JOB_DONE' then
+        local counts = result.counts
+        local expected = selection and selection.photos and #selection.photos
+        if not counts or counts.verified ~= counts.total or (expected and counts.total ~= expected) then
+            result = { status = 'ERROR', code = 'LR_OUTPUT_UNVERIFIED', id = id, report = result.report }
+        end
+    end
+    if result.status == 'ERROR' then
         result.failedNames = failedNames(failedPath)
     end
     return result
@@ -583,10 +635,10 @@ function Worker.run(id, lang, mode, selection, release, hooks)
     end
     -- Take the snapshot before logging the act of creating it.
     if mode ~= 'diagnostics' then report('LR_WORKER_STARTED', counts, 0) end
-    local ok, result, code = LrTasks.pcall(run, id, lang, mode, selection, release, hooks, start, report)
-    if not ok then result, code = nil, 'LR_WORKER_UNEXPECTED' end
+    local ok, result, code, detail = LrTasks.pcall(run, id, lang, mode, selection, release, hooks, start, report)
+    if not ok then result, code, detail = nil, 'LR_WORKER_UNEXPECTED', nil end
     report(code or (result and result.code), counts)
-    return result, code
+    return result, code, detail
 end
 
 function Worker.openFolder(id, lang, path)

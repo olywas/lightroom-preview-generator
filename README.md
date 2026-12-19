@@ -6,7 +6,7 @@
 Windows x64 &nbsp;·&nbsp; Lightroom Classic 15 &nbsp;·&nbsp; Polski / English</p>
 
 <p align="center">
-  <a href="https://github.com/olywas/lightroom-preview-generator/releases/download/v1.8.17/PreviewGenerator-Setup-1.8.17-x64.exe"><strong>Pobierz 1.8.17 dla Windows</strong></a> &nbsp;·&nbsp;
+  <a href="https://github.com/olywas/lightroom-preview-generator/releases/download/v1.8.18/PreviewGenerator-Setup-1.8.18-x64.exe"><strong>Pobierz 1.8.18 dla Windows</strong></a> &nbsp;·&nbsp;
   <a href="integrations/lightroom/README.md">Instalacja i obsługa</a> &nbsp;·&nbsp;
   <a href="integrations/lightroom/README.en.md">English guide</a> &nbsp;·&nbsp;
   <a href="CHANGELOG.md">Co nowego</a> &nbsp;·&nbsp;
@@ -15,13 +15,13 @@ Windows x64 &nbsp;·&nbsp; Lightroom Classic 15 &nbsp;·&nbsp; Polski / English<
 
 ---
 
-W wersji 1.8.17 zaznacz jedno zdjęcie z sesji i otwórz **Plik → Eksportuj… → Eksportuj do → Preview Generator**. Wtyczka zapisuje wyłącznie WebP i indeks JSON w podfolderze przy oryginałach.
+W wersji 1.8.18 zaznacz jedno zdjęcie z sesji i otwórz **Plik → Eksportuj… → Eksportuj do → Preview Generator**. Wtyczka zapisuje wyłącznie WebP i indeks JSON w podfolderze przy oryginałach.
 
 > **Przed udostępnieniem sprawdź zakres w galerii.** Generator obejmuje również odrzucone i niezaimportowane zdjęcia z tego folderu.
 
 ## Pierwsze uruchomienie
 
-1. Uruchom pobrany instalator 1.8.17 i sprawdź wskazany folder. Jeśli masz starszą wersję, wskaż dotychczasową wtyczkę. Instalator poczeka na zamknięcie Lightrooma i zachowa kopię poprzedniej wersji.
+1. Uruchom pobrany instalator 1.8.18 i sprawdź wskazany folder. Jeśli masz starszą wersję, wskaż dotychczasową wtyczkę. Instalator poczeka na zamknięcie Lightrooma i zachowa kopię poprzedniej wersji.
 2. W Lightroomie wybierz **Plik → Eksportuj…** (Ctrl+Shift+E), a następnie **Preview Generator** w polu **Eksportuj do**. Preset **Podglądy WebP** przygotowuje podglądy przy oryginałach.
 3. Sprawdź liczbę zdjęć, nazwę podfolderu i jakość WebP. Kliknij **Eksportuj**. Po zakończeniu sprawdź wynik.
 
@@ -41,7 +41,9 @@ W oknie przed eksportem zobaczysz także dane o folderze i katalogu.
 
 Te grupy mogą się pokrywać. Tryb **Auto z katalogu** zakłada, że częściowy import wynika z preselekcji. Jeśli zdjęcia importujesz ręcznie partiami, wybierz **Zachowaj oznaczenia**. Gwiazdki zmienisz bez ponownego kodowania podglądów.
 
-**Diagnostyka** · Wybierz **Plik → Menedżer wtyczek → Preview Generator → Diagnostyka → Zapisz raport diagnostyczny**. Jeden plik JSON zawiera ostatnie błędy i ostatni zapis stanu zadań. Pozostaje na komputerze, dopóki go ręcznie nie udostępnisz. [Położenie raportów i wskazówki przy błędach zapisu](integrations/lightroom/README.md#diagnostyka-lokalna)
+**Diagnostyka** · Wybierz **Plik → Menedżer wtyczek → Preview Generator → Diagnostyka → Zapisz raport diagnostyczny**. Raport JSON pokazuje wynik ostatniego eksportu, ostatni rozpoznany błąd eksportu oraz statystyki przyczyn z zachowanych dzienników. Pozostaje na komputerze, dopóki go ręcznie nie udostępnisz. [Położenie raportów i wskazówki przy błędach zapisu](integrations/lightroom/README.md#diagnostyka-lokalna)
+
+[Wykaz kodów błędów i zdarzeń](docs/DIAGNOSTYKA.md) · [Jak odczytać wynik ostatniego eksportu](integrations/lightroom/README.md#jak-czytać-raport)
 
 ### Aktualizacja
 
@@ -68,9 +70,11 @@ Generowanie działa lokalnie i nie wymaga logowania. Wtyczka nie publikuje galer
 
 ## English
 
-[Download 1.8.17 for Windows x64](https://github.com/olywas/lightroom-preview-generator/releases/download/v1.8.17/PreviewGenerator-Setup-1.8.17-x64.exe) · [Installation and usage](integrations/lightroom/README.en.md)
+[Download 1.8.18 for Windows x64](https://github.com/olywas/lightroom-preview-generator/releases/download/v1.8.18/PreviewGenerator-Setup-1.8.18-x64.exe) · [Installation and usage](integrations/lightroom/README.en.md)
 
-In version 1.8.17 open **File → Export → Export To → Preview Generator**. The plug-in creates WebP previews of all supported photos in one folder, including rejects and uncatalogued originals. It writes one JSON index and leaves the originals in place. **In catalog** counts matching originals. **AI shortlist** can reflect a partial import after culling. If you imported only part of the folder for another reason, pick **Keep existing marks**. [Local diagnostic reports](integrations/lightroom/README.en.md#local-diagnostics)
+In version 1.8.18 open **File → Export → Export To → Preview Generator**. The plug-in creates WebP previews of all supported photos in one folder, including rejects and uncatalogued originals. It writes one JSON index and leaves the originals in place. **In catalog** counts matching originals. **AI shortlist** can reflect a partial import after culling. If you imported only part of the folder for another reason, pick **Keep existing marks**. [Local diagnostic reports](integrations/lightroom/README.en.md#local-diagnostics)
+
+The local report now distinguishes completed, failed and cancelled exports from those without a recorded result. It shows where a temporary file or preview write failed when the logs identify the step. [Reading the report](integrations/lightroom/README.en.md#reading-the-report) · [Index of 378 codes and events in Polish](docs/DIAGNOSTYKA.md)
 
 After export, the first row shows preview totals, new and up-to-date files, quality and verified previews. The second row shows the saved AI shortlist, star ratings, pick and reject flags, and photos with no recorded marks. A dash means no data was available for that category.
 

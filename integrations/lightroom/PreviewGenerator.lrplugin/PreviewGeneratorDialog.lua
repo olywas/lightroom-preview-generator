@@ -30,6 +30,7 @@ local channelLabels = {
 local destinationHints = {
     LR_DESTINATION_LOCKED = 'retryLockedDestination',
     LR_DESTINATION_WRITE_FAILED = 'retryUnwritableDestination',
+    LR_OUTPUT_UNVERIFIED = 'retryUnverifiedOutput',
 }
 
 local function displayDestination(source)
@@ -97,8 +98,8 @@ local function configure(context, strings, lang, prefs, selection)
     return { mode = props.mode, autoCheck = props.autoCheck }
 end
 
-local function failure(id, code)
-    return { id = id, code = code, status = 'ERROR' }
+local function failure(id, code, detailCode)
+    return { id = id, code = code, detailCode = detailCode, status = 'ERROR' }
 end
 
 local function previewToReveal(path)
@@ -109,18 +110,25 @@ local function previewToReveal(path)
     return path
 end
 
-local function showFolderOpenFailure(strings, path, id, code)
+local function diagnosticText(code, detail, id)
+    if detail then code = code .. ' / ' .. detail end
+    return code .. '  ' .. (id or '—')
+end
+
+local function showFolderOpenFailure(strings, path, id, code, detail)
     local f = LrView.osFactory()
+    local message = strings[code] or strings.LR_FOLDER_OPEN_FAILED
+    if detail and strings[detail] then message = strings[detail] .. '\n\n' .. message end
     LrDialogs.presentModalDialog {
         title = strings.folderOpenError,
         actionVerb = strings.close,
         cancelVerb = '< exclude >',
         contents = f:column {
             spacing = f:control_spacing(),
-            f:static_text { title = strings[code] or strings.LR_FOLDER_OPEN_FAILED, width = width, height_in_lines = -1 },
+            f:static_text { title = message, width = width, height_in_lines = -1 },
             f:static_text { title = strings.folderOpenHint, width = width, height_in_lines = -1 },
             f:edit_field { value = path, width = width },
-            f:edit_field { value = code .. '  ' .. (id or '—'), width = width },
+            f:edit_field { value = diagnosticText(code, detail, id), width = width },
         },
     }
 end
@@ -134,7 +142,7 @@ local function openPreviewFolder(strings, lang, path, exportId, finished)
         return showFolderOpenFailure(strings, path, exportId, code)
     end
     local scheduled, task = LrTasks.pcall(LrTasks.startAsyncTask, function()
-        local ok, response, code = LrTasks.pcall(Worker.openFolder, id, lang, path)
+        local ok, response, code, detail = LrTasks.pcall(Worker.openFolder, id, lang, path)
         if not ok then
             code = 'LR_FOLDER_OPEN_FAILED'
             local counts = {}
@@ -143,7 +151,7 @@ local function openPreviewFolder(strings, lang, path, exportId, finished)
         end
         finished()
         if ok and response and response.status == 'OK' then return end
-        showFolderOpenFailure(strings, path, id, code or (response and response.code) or 'LR_FOLDER_OPEN_FAILED')
+        showFolderOpenFailure(strings, path, id, code or (response and response.code) or 'LR_FOLDER_OPEN_FAILED', detail)
     end, 'Preview Generator open folder')
     if not scheduled or task == false then
         local code = 'LR_FOLDER_OPEN_SCHEDULE_FAILED'
@@ -182,6 +190,8 @@ function Dialog.showResult(strings, result, channel, previewLang)
         end
     else
         local message = result.message or strings[result.code] or strings.LR_WORKER_UNEXPECTED
+        local detail = result.detailCode and strings[result.detailCode]
+        if detail then message = detail .. '\n\n' .. message end
         fields[#fields + 1] = f:static_text { title = message, width = width, height_in_lines = -1 }
     end
 
@@ -196,10 +206,11 @@ function Dialog.showResult(strings, result, channel, previewLang)
         or (result.code == 'LR_JOB_INCOMPLETE' and strings.retryIncomplete)
     if hasError and retryHint then
         fields[#fields + 1] = f:static_text { title = retryHint, height_in_lines = -1, width = width }
-        if result.failedNames then
-            fields[#fields + 1] = f:static_text { title = strings.failedNames }
-            fields[#fields + 1] = f:edit_field { value = result.failedNames, width = width, height_in_lines = 5 }
-        end
+    end
+    if hasError and result.failedNames then
+        local label = result.code == 'LR_JOB_INCOMPLETE' and strings.failedNames or strings.unverifiedNames
+        fields[#fields + 1] = f:static_text { title = label }
+        fields[#fields + 1] = f:edit_field { value = result.failedNames, width = width, height_in_lines = 5 }
     end
 
     local function addPath(path, title, folder)
@@ -235,7 +246,7 @@ function Dialog.showResult(strings, result, channel, previewLang)
     addPath(result.report, strings.openReport, false)
     if hasError then
         fields[#fields + 1] = f:static_text { title = strings.diagnostics }
-        fields[#fields + 1] = f:edit_field { value = result.code .. '  ' .. (result.id or '—'), width = width }
+        fields[#fields + 1] = f:edit_field { value = diagnosticText(result.code, result.detailCode, result.id), width = width }
     end
     if channel then fields[#fields + 1] = f:static_text { title = strings.channel:format(channel), width = width } end
 
@@ -257,8 +268,9 @@ function Dialog.previewProgress(progress, strings, id)
             end
             progress:setCaption(strings.countProgress:format(done, total))
         end,
-        cancellation = function(sent)
+        cancellation = function(sent, detail)
             local code = 'LR_WORKER_CANCEL_SIGNAL_FAILED'
+            if detail then code = code .. ' / ' .. detail end
             progress:setCaption(sent and strings.webPStopping or strings.webPStopFailed:format(code, id))
         end,
         waiting = function() progress:setCaption(strings.webPProgressWaiting) end,
@@ -295,10 +307,10 @@ local function withProgress(context, strings, lang, id, mode, selection, release
         return failure(id, code)
     end
     local hooks = isConversion and Dialog.previewProgress(progress, strings, id) or nil
-    local ok, result, code = LrTasks.pcall(Worker.run, id, lang, mode, selection, release, hooks)
+    local ok, result, code, detail = LrTasks.pcall(Worker.run, id, lang, mode, selection, release, hooks)
     Dialog.finishProgress(progress, id, started)
     if not ok then return failure(id, 'LR_WORKER_UNEXPECTED') end
-    return result or failure(id, code)
+    return result or failure(id, code, detail)
 end
 
 local function channelStatus(strings, prefs)

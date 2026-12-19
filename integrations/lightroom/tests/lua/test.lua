@@ -375,7 +375,8 @@ local function simulate(options)
                 local _, count = bytes:gsub('"selected":', '')
                 local directory = bytes:match('"preview_directory":"([^"]+)"') or '.previews-local'
                 local produced = options.wrongResult and destination or source .. '\\' .. directory
-                response = ('OK\nLR_JOB_DONE\nWebP: %d.\n%s\n\n'):format(count, produced)
+                response = ('OK\nLR_JOB_DONE\nWebP: %d.\n%s\n\nCOUNTS_V1 %d %d 0 %d %d - - - - %d\n')
+                    :format(count, produced, count, count, decodeTestJob(bytes).quality, count, count)
             else
                 response = 'OK\nLR_WORKER_OK\nNowe 4 · istniejące 0 · błędy 0\n' .. (options.legacy and legacy or output) .. '\n\n'
             end
@@ -490,6 +491,9 @@ local function simulate(options)
                 if options.ioFailure == 'readback' and path:match('%.json$') then
                     error('D:\\prywatny-katalog: odczyt')
                 end
+                if options.ioFailure == 'readback-return' and path:match('%.json$') then
+                    return nil, 'D:\\prywatny-katalog: odczyt'
+                end
                 if options.progressReadError and path:match('%.progress$') and not result.progressReadError then
                     result.progressReadError = true
                     error('SDK nie odczytał zapisywanego pliku postępu')
@@ -530,6 +534,10 @@ local function simulate(options)
     WIN_ENV = not options.otherPlatform
     io.open = function(path, mode)
         if options.ioOpenError then return nil, 'symulowany błąd otwarcia pliku przez io.open' end
+        if options.ioFailure == 'open-return' then
+            result.clock = result.clock + 0.125
+            return nil, 'D:\\prywatny-katalog: otwarcie', 13
+        end
         if options.ioFailure == 'open' then error('D:\\prywatny-katalog: otwarcie') end
         local localPath = sandbox(path)
         if path:match('%.cancel$') and options.cancelFileFailures then
@@ -546,15 +554,23 @@ local function simulate(options)
         return {
             write = function(_, body)
                 if options.ioFailure == 'write' then return nil, 'D:\\prywatny-katalog: zapis', 13 end
+                if options.ioFailure == 'write-exception' then error('D:\\prywatny-katalog: zapis (13)') end
                 if options.ioFailure == 'truncated' then body = body:sub(1, -3) end
                 local written = assert(file:write(body))
                 if options.ioReturnNil ~= 'write' then return written end
+            end,
+            flush = function()
+                if options.ioFailure == 'flush-return' then return nil, 'D:\\prywatny-katalog: opróżnienie', 28 end
+                if options.ioFailure == 'flush-exception' then error('D:\\prywatny-katalog: opróżnienie (28)') end
+                local flushed = assert(file:flush())
+                if options.ioReturnNil ~= 'flush' then return flushed end
             end,
             close = function()
                 local closed = assert(file:close())
                 result.jobFileOpen = false
                 if options.ioFailure == 'replaced' then put(localPath, 'cudza zawartość') end
                 if options.ioFailure == 'close' then error('D:\\prywatny-katalog: zamknięcie') end
+                if options.ioFailure == 'close-return' then return nil, 'D:\\prywatny-katalog: zamknięcie', 5 end
                 if options.ioReturnNil ~= 'close' then return closed end
             end,
         }
@@ -1061,7 +1077,7 @@ test('worker otrzymuje zamknięte zlecenie zapisane bezpośrednio bez przenoszen
 end)
 
 test('zlecenie dociera do workera, gdy zapis lub zamknięcie zwróci nil po sukcesie', function()
-    for _, step in ipairs({ 'write', 'close' }) do
+    for _, step in ipairs({ 'write', 'flush', 'close' }) do
         local result = simulate { temp = 'C:\\Temp', ioReturnNil = step }
         assert(#result.jobs == 1, step .. ' odrzuciło w pełni zapisane zlecenie')
         contains(result.jobs[1].body, '"name":"żuraw.CR3"')
@@ -1071,24 +1087,36 @@ end)
 
 test('błędy zapisu mają kody etapów, bez prywatnych danych i uruchamiania workera', function()
     local cases = {
-        { 'open', 'LR_WORKER_JOB_OPEN_FAILED' },
-        { 'write', 'LR_WORKER_JOB_WRITE_FAILED' },
-        { 'close', 'LR_WORKER_JOB_CLOSE_FAILED' },
-        { 'truncated', 'LR_WORKER_JOB_READBACK_FAILED' },
-        { 'readback', 'LR_WORKER_JOB_READBACK_FAILED' },
-        { 'replaced', 'LR_WORKER_JOB_READBACK_FAILED' },
+        { 'open', 'LR_WORKER_JOB_OPEN_FAILED', 'OPEN_EXCEPTION', 1, 2 },
+        { 'open-return', 'LR_WORKER_JOB_OPEN_FAILED', 'OPEN_FAILED', 1, 1, 13, 125 },
+        { 'write', 'LR_WORKER_JOB_WRITE_FAILED', 'WRITE_FAILED', 2, 1, 13 },
+        { 'write-exception', 'LR_WORKER_JOB_WRITE_FAILED', 'WRITE_EXCEPTION', 2, 2 },
+        { 'flush-return', 'LR_WORKER_JOB_WRITE_FAILED', 'FLUSH_FAILED', 3, 1, 28 },
+        { 'flush-exception', 'LR_WORKER_JOB_WRITE_FAILED', 'FLUSH_EXCEPTION', 3, 2 },
+        { 'close', 'LR_WORKER_JOB_CLOSE_FAILED', 'CLOSE_EXCEPTION', 4, 2 },
+        { 'close-return', 'LR_WORKER_JOB_CLOSE_FAILED', 'CLOSE_FAILED', 4, 1, 5 },
+        { 'truncated', 'LR_WORKER_JOB_READBACK_FAILED', 'READBACK_MISMATCH', 5, 3 },
+        { 'readback-return', 'LR_WORKER_JOB_READBACK_FAILED', 'READBACK_FAILED', 5, 1 },
+        { 'readback', 'LR_WORKER_JOB_READBACK_FAILED', 'READBACK_EXCEPTION', 5, 2 },
+        { 'replaced', 'LR_WORKER_JOB_READBACK_FAILED', 'READBACK_MISMATCH', 5, 3 },
     }
     for _, case in ipairs(cases) do
         local result = simulate { temp = 'C:\\Temp', ioFailure = case[1] }
         rejected(result, case[2])
         local summary = viewText(result.summary)
+        local detail = 'LR_WORKER_TEMP_FILE_' .. case[3]
+        contains(summary, detail)
+        local event = assert(find(result.logs, function(log) return log.code == detail end), detail)
+        assert(event.id == result.logs[#result.logs].id and event.stage == 'worker')
+        assert(event.counts.ioRole == 1 and event.counts.ioOperation == case[4] and event.counts.ioFailureKind == case[5])
+        assert(event.counts.luaErrno == case[6] and event.counts.ioOperationMs == (case[7] or 0))
         contains(summary, '01234567-abcd-4567-89ab-')
         assert(not summary:find('prywatny-katalog', 1, true) and not summary:find('C:\\Temp', 1, true))
         local base = string.format('/test-output/preview-01234567-abcd-4567-89ab-%012x', serial)
         assert(not read(base .. '.tmp'))
         if case[1] == 'replaced' then
             assert(read(base .. '.json') == 'cudza zawartość')
-        elseif case[1] == 'readback' then
+        elseif case[1] == 'readback' or case[1] == 'readback-return' then
             assert(read(base .. '.json'), 'Plik o niepotwierdzonej zawartości musi pozostać')
         else
             assert(not read(base .. '.json'))
@@ -1098,8 +1126,29 @@ end)
 
 test('błąd otwarcia pliku w katalogu TEMP z Unicode daje bezpieczną wskazówkę', function()
     local result = simulate { ioOpenError = true }
-    rejected(result, 'LR_WORKER_TEMP_PATH_WRITE_FAILED')
-    contains(viewText(result.summary), 'TEMP i TMP')
+    rejected(result, 'LR_WORKER_JOB_OPEN_FAILED')
+    local summary = viewText(result.summary)
+    contains(summary, 'LR_WORKER_TEMP_FILE_OPEN_FAILED')
+    assert(not summary:find('ASCII', 1, true) and not summary:find('Unicode', 1, true))
+end)
+
+test('diagnostyka odróżnia kontrolę ścieżki TEMP i ponowną kontrolę źródła przed zapisem', function()
+    local row = { photo = { source .. '\\A.CR3', 5, false, 0 } }
+    local result = simulate { exportRenditions = { row }, exportDialogResult = 'ok' }
+    assert(#result.jobs == 1)
+    local expected = {
+        'LR_WORKER_TEMP_READY', 'LR_WORKER_TEMP_PATH_KEY_STARTED', 'LR_WORKER_TEMP_PATH_KEY_DONE',
+        'LR_WORKER_PROBE_JSON_STARTED', 'LR_WORKER_SOURCE_RECHECK_STARTED', 'LR_WORKER_SOURCE_RECHECK_DONE',
+        'LR_WORKER_JOB_WRITE_STARTED',
+    }
+    local nextCode = 1
+    for _, entry in ipairs(result.logs) do
+        if entry.code == expected[nextCode] then
+            assert(entry.id == result.jobs[1].id and entry.stage == 'worker')
+            nextCode = nextCode + 1
+        end
+    end
+    assert(nextCode == #expected + 1, 'Brakuje etapu ' .. (expected[nextCode] or 'TEMP'))
 end)
 
 test('kolizja przed sprawdzeniem i przy otwieraniu nie nadpisuje ani nie usuwa cudzego pliku', function()
@@ -1109,7 +1158,11 @@ test('kolizja przed sprawdzeniem i przy otwieraniu nie nadpisuje ani nie usuwa c
     rejected(simulate { id = id }, 'LR_WORKER_TEMP_COLLISION')
     assert(not read(base .. '.tmp') and read(base .. '.json') == 'wcześniejsze zlecenie')
     assert(os.remove(base .. '.json'))
-    rejected(simulate { id = id, collisionOnOpen = true }, 'LR_WORKER_TEMP_COLLISION')
+    local result = simulate { id = id, collisionOnOpen = true }
+    rejected(result, 'LR_WORKER_TEMP_COLLISION')
+    contains(viewText(result.summary), 'LR_WORKER_TEMP_FILE_COLLISION')
+    local detail = assert(find(result.logs, function(log) return log.code == 'LR_WORKER_TEMP_FILE_COLLISION' end))
+    assert(detail.id == id and detail.counts.ioRole == 1 and detail.counts.ioOperation == 6)
     assert(not read(base .. '.tmp') and read(base .. '.json') == 'cudza zawartość')
 end)
 
@@ -1168,7 +1221,7 @@ test('niepełne generowanie pokazuje kopiowalną listę nazw i zachęca do wznow
     assert(not read(result.jobs[1].base .. '.failed'), 'Plik nieudanych nazw ma być usunięty po odczycie')
 end)
 
-test('pomija niedozwolone ścieżki w wyniku i nie czyta listy przy innych błędach', function()
+test('każdy błąd workera z listą pokazuje tylko bezpieczne nazwy', function()
     local failed = 'żuraw.CR3\nC:\\Users\\prywatny-katalog\\A.NEF\n'
     local result = simulate {
         exitCode = 1,
@@ -1181,8 +1234,9 @@ test('pomija niedozwolone ścieżki w wyniku i nie czyta listy przy innych błę
         responses = { generate = 'ERROR\nLR_JOB_OTHER\nBłąd.\n\n\n' },
         failed = failed,
     }
-    assert(not viewText(otherError.summary):find('żuraw.CR3', 1, true))
-    assert(read(otherError.jobs[1].base .. '.failed') == failed)
+    contains(viewText(otherError.summary), 'żuraw.CR3')
+    assert(not viewText(otherError.summary):find('prywatny-katalog', 1, true))
+    assert(not read(otherError.jobs[1].base .. '.failed'))
 end)
 
 test('nie myli błędnego procesu, niepoprawnego wyniku ani statusu sukcesu przy kodzie wyjścia błędu', function()
@@ -1503,11 +1557,13 @@ test('rozróżnia czas zapisu poprzedniego logu od szybkiej kontroli TEMP', func
     end
     local start = entries.LR_WORKER_STARTED
     local exe = entries.LR_WORKER_PROBE_EXE_STARTED
+    local pathKey = entries.LR_WORKER_TEMP_PATH_KEY_STARTED
     local job = entries.LR_WORKER_PROBE_JSON_STARTED
     assert(start.counts.total == 1 and start.counts.previousWorkerLogMs == nil and start.ms == 0)
     assert(exe.id == start.id and job.id == start.id and #r.jobs == 1)
     assert(exe.ms == 25000 and exe.counts and exe.counts.previousWorkerLogMs == 25000)
-    assert(job.ms == 144000 and job.counts and job.counts.previousWorkerLogMs == 119000)
+    assert(pathKey.ms == 144000 and pathKey.counts and pathKey.counts.previousWorkerLogMs == 119000)
+    assert(job.ms == 144000 and job.counts and job.counts.previousWorkerLogMs == 0)
 end)
 
 test('przed zablokowanym odczytem TEMP pozostaje etap bez prywatnej ścieżki', function()
@@ -1642,6 +1698,8 @@ test('przejściowy błąd zapisu żądania ma kod z ID i ponawianie aż do odpow
     contains(result.captions[1], 'LR_WORKER_CANCEL_SIGNAL_FAILED')
     contains(result.captions[1], result.jobs[1].id)
     assert(result.captions[2] == 'Stopping WebP generation…')
+    local detail = assert(find(result.logs, function(log) return log.code == 'LR_WORKER_TEMP_FILE_OPEN_FAILED' end))
+    assert(detail.stage == 'progress' and detail.id == result.jobs[1].id and detail.counts.ioRole == 2)
 end)
 
 test('konwersja czeka na proces GUI i przekazuje ten sam katalog TEMP co Lightroom', function()
@@ -1816,6 +1874,7 @@ test('preselekcja przy źródle oznacza 707 pozycji z katalogu i wysyła wszystk
         local job = decodeTestJob(result.jobs[1].body)
         assert(job.folder == folder and job.full_snapshot and job.destination == nil)
         assert(#job.photos == 998)
+        contains(viewText(result.summary), 'Verified\n998')
         local inCatalog, sent, marked, incorrectAI = {}, {}, 0, 0
         for _, photo in ipairs(catalog) do inCatalog[photo[1]:sub(#folder + 2)] = photo end
         for _, photo in ipairs(job.photos) do
@@ -2001,7 +2060,7 @@ test('domyślny eksport zapisuje WebP dla całego folderu RAW u źródła, równ
         contains(body, '"name":"B.CR3","rating":0,"selected":false')
         contains(body, '"name":"C.CR3","rating":null,"selected":false')
         assert(not body:find('"destination"', 1, true) and not body:find('A.xmp', 1, true))
-        contains(viewText(result.summary), 'WebP: 3.')
+        contains(viewText(result.summary), 'Podglądy\n3')
     end
 end)
 
@@ -2086,7 +2145,7 @@ test('tryb podglądów u źródła omija renderowanie i wysyła oryginały oraz 
     contains(body, '"name":"C.CR3","rating":null,"selected":false,"flag":null,"ai":false')
     contains(body, '"name":"A.CR3","rating":5,"selected":true,"flag":1,"ai":true')
     assert(not body:find('"destination"', 1, true) and not body:find('"rendered_name"', 1, true))
-    contains(viewText(result.summary), 'WebP: 3.')
+    contains(viewText(result.summary), 'Podglądy\n3')
     assert(not viewText(result.summary):find('Oryginały: 0 z', 1, true))
 
     row.photo[2], row.photo[4] = 2, 0
@@ -2129,6 +2188,7 @@ test('potwierdzone okno wykrywa zamianę zdjęcia spoza zaznaczenia w katalogu',
     local result = simulate { exportRenditions = { row }, exportDialogResult = 'ok',
         files = { row.photo[1], b[1], c[1] }, catalogPhotos = { row.photo, b }, catalogAfterApproval = { row.photo, c } }
     rejected(result, 'LR_EXPORT_SOURCE_CHANGED')
+    contains(viewText(result.summary), 'LR_EXPORT_SOURCE_CATALOG_MEMBERS_CHANGED')
 end)
 
 test('potwierdzony eksport wykrywa usunięcie zaznaczonego zdjęcia z katalogu mimo listy Adobe', function()
@@ -2143,6 +2203,9 @@ test('potwierdzone okno wykrywa zmianę końcowego podfolderu', function()
     local result = simulate { exportRenditions = { row }, exportDialogResult = 'ok', copyExportSettings = true,
         previewDirectory = '.previews-local-proba', directoryAfterApproval = '.previews-local-druga' }
     rejected(result, 'LR_EXPORT_SOURCE_CHANGED')
+    contains(viewText(result.summary), 'LR_EXPORT_SOURCE_PREVIEW_DIRECTORY_CHANGED')
+    local detail, failure = result.logs[#result.logs - 1], result.logs[#result.logs]
+    assert(detail.code == 'LR_EXPORT_SOURCE_PREVIEW_DIRECTORY_CHANGED' and detail.id == failure.id)
 end)
 
 test('potwierdzony cel pozostaje sprawdzony przy zmianie ustawień tuż przed uruchomieniem', function()
@@ -2154,12 +2217,13 @@ end)
 test('potwierdzony folder ogranicza nową listę Adobe przed eksportem', function()
     local first, second = exportRow('A.CR3', 5), exportRow('B.CR3', 2, 'D:\\Drugi')
     for _, sample in ipairs {
-        { rows = { second }, code = 'LR_EXPORT_SOURCE_CHANGED' },
+        { rows = { second }, code = 'LR_EXPORT_SOURCE_CHANGED', detail = 'LR_EXPORT_SOURCE_FOLDER_CHANGED' },
         { rows = { first, second }, code = 'LR_SELECTION_MIXED_FOLDERS' },
     } do
         local result = simulate { exportRenditions = sample.rows, exportDialogResult = 'ok', photos = { first.photo },
             files = { first.photo[1] }, catalogPhotos = { first.photo } }
         rejected(result, sample.code)
+        if sample.detail then contains(viewText(result.summary), sample.detail) end
     end
 end)
 
@@ -2177,6 +2241,7 @@ local function assertSourceVerificationReason(result, code)
     assert(failure.code == 'LR_EXPORT_SOURCE_UNVERIFIED' and failure.counts.exportFailed == 1)
     assert(reason and reason.code == code and reason.stage == 'export' and reason.id == failure.id,
         'Brakuje wpisu przyczyny ' .. code .. ' przed błędem eksportu z tym samym ID')
+    contains(viewText(result.summary), code)
 end
 
 test('Ctrl+A przed endDialog rozpoznaje 819 zdjęć w katalogu i generuje 842 WebP w folderze źródłowym', function()
@@ -2216,21 +2281,27 @@ end)
 test('ponowna weryfikacja odmawia zapisu przy zmianie wyboru, filtrze, braku katalogu lub zmianie plików', function()
     local row, other = exportRow('A.CR3', 5), exportRow('B.CR3', 2)
     for _, args in ipairs {
-        { lostConfirmation = true, photosAfterDialog = { other.photo }, code = 'LR_SELECTION_CHANGED' },
-        { lostConfirmation = true, photosAfterDialog = { row.photo, other.photo }, code = 'LR_SELECTION_CHANGED' },
+        { lostConfirmation = true, photosAfterDialog = { other.photo }, code = 'LR_SELECTION_CHANGED',
+            detail = 'LR_EXPORT_SOURCE_SELECTION_PATH_CHANGED' },
+        { lostConfirmation = true, photosAfterDialog = { row.photo, other.photo }, code = 'LR_SELECTION_CHANGED',
+            detail = 'LR_EXPORT_SOURCE_SELECTION_COUNT_CHANGED' },
         { lostConfirmation = true, switchActiveCatalog = true, code = 'LR_EXPORT_SOURCE_UNVERIFIED' },
         { lostConfirmation = true, exportFilters = { sample = 1 }, code = 'LR_EXPORT_SOURCE_FILTERED' },
-        { ticketAge = 180, filesAfterApproval = { row.photo[1] }, code = 'LR_EXPORT_SOURCE_CHANGED' },
+        { ticketAge = 180, filesAfterApproval = { row.photo[1] }, code = 'LR_EXPORT_SOURCE_CHANGED',
+            detail = 'LR_EXPORT_SOURCE_DISK_COUNT_CHANGED' },
         { beforeEndDialog = true, filesAfterApproval = { row.photo[1] }, code = 'LR_EXPORT_SOURCE_CHANGED' },
         { lostConfirmation = true, unrepresentedPhoto = other.photo, code = 'LR_EXPORT_SOURCE_SELECTION_INCOMPLETE' },
     } do
         args.exportRenditions, args.exportDialogResult = { row }, 'ok'
         args.files, args.catalogPhotos = { row.photo[1], other.photo[1] }, { row.photo, other.photo }
-        rejected(simulate(args), args.code)
+        local result = simulate(args)
+        rejected(result, args.code)
+        if args.detail then contains(viewText(result.summary), args.detail) end
     end
     local result = simulate { exportRenditions = { row }, exportDialogResult = 'ok', noFolderApi = true }
     rejected(result, 'LR_EXPORT_SOURCE_UNVERIFIED')
-    assertSourceVerificationReason(result, 'LR_EXPORT_SOURCE_TICKET_NOT_READY')
+    assertSourceVerificationReason(result, 'LR_EXPORT_SOURCE_REVERIFY_FAILED')
+    assert(find(result.logs, function(log) return log.code == 'LR_EXPORT_SOURCE_TICKET_NOT_READY' end))
 end)
 
 test('diagnostyka odróżnia brak potwierdzenia pustej sesji od użytego potwierdzenia', function()
@@ -2555,7 +2626,7 @@ test('zmiany oryginałów wymagają świadomego zatwierdzenia tylko dla tego zes
     assert(#accepted.jobs == 2 and #accepted.confirms == 1)
     assert(decodeTestJob(accepted.jobs[1].body).source_guard == 'check')
     assert(decodeTestJob(accepted.jobs[2].body).source_guard == token)
-    contains(viewText(accepted.summary), 'WebP: 2.')
+    contains(viewText(accepted.summary), 'Previews\n2')
     args.responses.source_folder = { challenge, challenge }
     local repeated = simulate(args)
     assert(#repeated.jobs == 2 and #repeated.confirms == 1)
@@ -2611,6 +2682,42 @@ local function successWithCounts(counts, folder)
     return 'OK\nLR_JOB_DONE\nOriginal worker message.\n' .. (folder or output) .. '\n\nCOUNTS_V1 ' .. counts .. '\n'
 end
 
+test('eksport u źródła odrzuca brak potwierdzenia pełnej weryfikacji podglądów', function()
+    local row = exportRow('A.CR3')
+    for _, reply in ipairs {
+        'OK\nLR_JOB_DONE\nAll ready.\n' .. output .. '\n\n',
+        successWithCounts('2 2 0 80 1 - - - - 2'),
+        successWithCounts('1 1 0 80 1 - - - - 1'),
+        successWithCounts('3 3 0 80 3 - - - - 3'),
+    } do
+        local result = simulate { exportRenditions = { row }, files = { row.photo[1], source .. '\\B.NEF' },
+            responses = { source_folder = reply } }
+        assert(#result.jobs == 1)
+        local summary = viewText(result.summary)
+        contains(summary, 'LR_OUTPUT_UNVERIFIED')
+        contains(summary, result.jobs[1].id)
+        assert(not summary:find('Otwórz folder', 1, true))
+        assert(not summary:find('All ready.', 1, true) and not summary:find('Original worker message.', 1, true))
+        assert(result.logs[#result.logs].code == 'LR_OUTPUT_UNVERIFIED')
+    end
+end)
+
+test('niesprawdzone podglądy pokazują trzy lokalne nazwy oraz krok naprawy w PL i EN', function()
+    local names = 'żuraw.CR3\nIMG 2.NEF\nA.JPG'
+    for _, lang in ipairs { 'pl', 'en' } do
+        local result = simulate { lang = lang, exportRenditions = { exportRow('A.CR3') }, exitCode = 1,
+            responses = { source_folder = 'ERROR\nLR_OUTPUT_UNVERIFIED\nWorker failure.\n\n\n' },
+            failed = names .. '\nC:\\private\\excluded.NEF\n../bad.raw\n' }
+        local summary = viewText(result.summary)
+        contains(summary, 'LR_OUTPUT_UNVERIFIED')
+        contains(summary, names)
+        contains(summary, lang == 'pl' and 'Podglądy wymagające sprawdzenia' or 'Previews that need checking')
+        contains(summary, lang == 'pl' and 'uruchom ponownie eksport' or 'run the export again')
+        assert(not summary:find('excluded.NEF', 1, true) and not summary:find('bad.raw', 1, true))
+        assert(not read(result.jobs[1].base .. '.failed'))
+    end
+end)
+
 local function assertSummaryRows(result, expected)
     local contents = result.summary.contents
     for rowIndex, rowValues in ipairs(expected) do
@@ -2629,7 +2736,10 @@ local function assertSummaryRows(result, expected)
 end
 
 test('natywny wynik eksportu pokazuje dwa rzędy metryk PL i zachowuje przycisk folderu', function()
-    local result = simulate { exportRenditions = { exportRow('A.CR3') }, open = { 'Otwórz folder' },
+    local row = exportRow('A.CR3')
+    local files = { row.photo[1] }
+    for i = 2, 486 do files[i] = source .. ('\\Kadr-%04d.CR3'):format(i) end
+    local result = simulate { exportRenditions = { row }, files = files, open = { 'Otwórz folder' },
         responses = { source_folder = successWithCounts('486 486 0 80 486 322 3 59 0 164') } }
     assertSummaryRows(result, {
         { 'Podglądy', '486', 'Utworzone', '486', 'Aktualne', '0', 'Jakość', '80%', 'Sprawdzone', '486' },

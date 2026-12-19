@@ -589,7 +589,7 @@ pub fn lightroom_observed(
                 .measure("write_manifest", || {
                     publish_selection(&output, &next, Some(notes))
                 })
-                .map_err(|error| selection_write_error(&error))?;
+                .map_err(|error| selection_problem(metrics, "publish_selection", &error))?;
             if mode == Mode::Export {
                 check_published_selection(&output, &next)?;
             }
@@ -607,8 +607,11 @@ pub fn lightroom_observed(
             version: VERSION,
             source_sha256: source_key(&source, &canonical_source)?,
         };
-        publish_json(&output, OWNER_NAME, &identity)
-            .map_err(|error| output_problem(&error).display())?;
+        publish_json(&output, OWNER_NAME, &identity).map_err(|error| {
+            let diagnostic = output_problem(&error).io_at("owner", "publish_owner");
+            metrics.terminal_failure(&diagnostic);
+            diagnostic.display()
+        })?;
     }
     if session.is_none() {
         let initial_quality = if separate || mode == Mode::Export {
@@ -621,8 +624,11 @@ pub fn lightroom_observed(
             version: SESSION_VERSION,
             initial_quality,
         };
-        publish_json(&output, SESSION_FILENAME, &session)
-            .map_err(|error| output_problem(&error).display())?;
+        publish_json(&output, SESSION_FILENAME, &session).map_err(|error| {
+            let diagnostic = output_problem(&error).io_at("session", "publish_session");
+            metrics.terminal_failure(&diagnostic);
+            diagnostic.display()
+        })?;
         summary.quality = initial_quality;
     }
     let _ = output.ensure_hidden();
@@ -693,7 +699,7 @@ pub fn lightroom_observed(
             previous: previous.as_ref(),
         };
         let selection = metrics.measure("write_manifest", || {
-            commit_selection(session, &manifest, ratings, mode)
+            commit_selection(session, &manifest, ratings, mode, metrics)
         })?;
         if mode == Mode::Export {
             check_published_selection(&output, &selection)?;
@@ -1144,6 +1150,7 @@ fn commit_selection(
     manifest: &Manifest,
     ratings: &BTreeMap<String, CatalogMark>,
     mode: Mode,
+    metrics: &Metrics,
 ) -> Result<Selection, String> {
     let previous_notes = session.previous.map(|previous| &previous.selection);
     if let Some((sequence, _)) = session
@@ -1158,11 +1165,12 @@ fn commit_selection(
         let data = updated_selection(name, hash, &manifest.files, ratings, session.previous, mode);
         return publish_selection(session.output, &data, previous_notes)
             .map(|()| data)
-            .map_err(|error| selection_write_error(&error));
+            .map_err(|error| selection_problem(metrics, "publish_selection", &error));
     }
     let sequence = session.sequence.checked_add(1).ok_or_else(stale_output)?;
     let name = manifest_name(sequence);
-    let bytes = json_bytes(manifest).map_err(|error| output_problem(&error).display())?;
+    let bytes = json_bytes(manifest)
+        .map_err(|error| selection_problem(metrics, "serialize_index", &error))?;
     let data = updated_selection(
         name.clone(),
         digest(&bytes),
@@ -1179,9 +1187,11 @@ fn commit_selection(
     .map(|()| data)
     .map_err(|error| {
         if writing_selection {
-            selection_write_error(&error)
+            selection_problem(metrics, "publish_selection", &error)
         } else {
-            output_problem(&error).display()
+            let diagnostic = output_problem(&error).io_at("index", "publish_manifest");
+            metrics.terminal_failure(&diagnostic);
+            diagnostic.display()
         }
     })
 }
@@ -1199,9 +1209,14 @@ fn publish_selection(
     selection: &Selection,
     previous: Option<&Selection>,
 ) -> io::Result<()> {
-    let stored = read_json::<Selection>(&output.path.join(SELECTION_NAME))?;
+    let stored = read_json::<Selection>(&output.path.join(SELECTION_NAME))
+        .map_err(|error| storage::for_role("index", "read_index_before_publish", error))?;
     if stored.as_ref() != previous {
-        return Err(io::Error::other("oznaczenia zmieniły się podczas zapisu"));
+        return Err(storage::for_role(
+            "index",
+            "index_changed",
+            io::ErrorKind::InvalidData.into(),
+        ));
     }
     if Some(selection) == previous {
         return Ok(());
@@ -1209,7 +1224,8 @@ fn publish_selection(
     storage::publish_with(
         output,
         OsStr::new(SELECTION_NAME),
-        &json_bytes(selection)?,
+        &json_bytes(selection)
+            .map_err(|error| storage::for_role("index", "serialize_index", error))?,
         previous.is_some(),
         || Ok(()),
     )
@@ -1280,13 +1296,22 @@ fn foreign_output() -> String {
 }
 
 fn selection_write_error(error: &io::Error) -> String {
+    selection_diagnostic(error).display()
+}
+
+fn selection_problem(metrics: &Metrics, operation: &'static str, error: &io::Error) -> String {
+    let diagnostic = selection_diagnostic(error).io_at("index", operation);
+    metrics.terminal_failure(&diagnostic);
+    diagnostic.display()
+}
+
+fn selection_diagnostic(error: &io::Error) -> Diagnostic {
     Diagnostic::new(
         "LR_SELECTION_WRITE",
         "lightroom",
         "Nie udało się zapisać selekcji i ocen. Sprawdź dostęp do wyniku i ponów.",
     )
     .io(error)
-    .display()
 }
 
 #[cfg(test)]

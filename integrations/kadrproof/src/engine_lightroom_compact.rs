@@ -113,19 +113,22 @@ impl Drop for UnpublishedPreviews<'_> {
                         "publish",
                         "Nie można usunąć podglądu utworzonego przez przerwane zadanie.",
                     )
-                    .io(&cause),
+                    .io(&cause)
+                    .io_at("webp", "remove"),
                 );
             }
         }
     }
 }
 
-fn destination_problem(metrics: &Metrics, operation: &'static str, cause: &io::Error) -> String {
-    let mut diagnostic = output_problem(cause);
-    if let Some(details) = &mut diagnostic.io_details {
-        details.operation.get_or_insert(operation);
-    }
-    metrics.failure(&diagnostic);
+fn destination_problem(
+    metrics: &Metrics,
+    role: &'static str,
+    operation: &'static str,
+    cause: &io::Error,
+) -> String {
+    let diagnostic = output_problem(cause).io_at(role, operation);
+    metrics.terminal_failure(&diagnostic);
     diagnostic.display()
 }
 
@@ -244,15 +247,16 @@ impl Batch<'_> {
         emit: &mut impl FnMut(Progress),
     ) -> Result<Summary, String> {
         let output = Directory::open_optional(&summary.output_dir)
-            .map_err(|error| destination_problem(self.metrics, "open_output", &error))?;
+            .map_err(|error| destination_problem(self.metrics, "gallery", "open_output", &error))?;
         if let Some(output) = output {
             if !is_compact(&output)? {
                 return Err(foreign_output());
             }
             self.update(&output, summary, emit)
         } else {
-            let parent = Directory::open(parent)
-                .map_err(|error| destination_problem(self.metrics, "open_parent", &error))?;
+            let parent = Directory::open(parent).map_err(|error| {
+                destination_problem(self.metrics, "gallery", "open_parent", &error)
+            })?;
             self.create(&parent, summary, emit)
         }
     }
@@ -307,11 +311,12 @@ impl Batch<'_> {
                     "session",
                     "Ten folder jest już przetwarzany. Poczekaj na zakończenie drugiego uruchomienia.",
                 )
-                .io(&error);
-                self.metrics.failure(&diagnostic);
+                .io(&error)
+                .io_at("write_lock", "create_lock");
+                self.metrics.terminal_failure(&diagnostic);
                 diagnostic.display()
             } else {
-                destination_problem(self.metrics, "create_lock", &error)
+                destination_problem(self.metrics, "write_lock", "create_lock", &error)
             }
         })?;
         let bytes = self
@@ -319,8 +324,13 @@ impl Batch<'_> {
             .measure("read_manifest", || read_json_bytes(&output.path.join(NAME)))
             .map_err(|error| {
                 if matches!(error.raw_os_error(), Some(32 | 33)) {
-                    destination_problem(self.metrics, "read_manifest", &error)
+                    destination_problem(self.metrics, "index", "read_manifest", &error)
                 } else {
+                    if error.raw_os_error().is_some() {
+                        self.metrics.terminal_failure(
+                            &output_problem(&error).io_at("index", "read_manifest"),
+                        );
+                    }
                     selection_read_error(&error)
                 }
             })?
@@ -672,17 +682,27 @@ impl Batch<'_> {
             };
             &manifest
         };
-        summary.cancelled = !self.metrics.measure("verify_set", || {
-            verify_set(
-                self.source,
-                self.names,
-                output,
-                current,
-                self.exported,
-                self.cancel,
-                self.metrics,
-            )
-        })?;
+        let verification = self.metrics.measure("verify_set", || {
+            if self.source_annotations.is_some() {
+                self.verify_source_previews(output, current, &mut summary.failed_files)
+            } else {
+                verify_set(
+                    self.source,
+                    self.names,
+                    output,
+                    current,
+                    self.exported,
+                    self.cancel,
+                    self.metrics,
+                )
+            }
+        });
+        if !summary.failed_files.is_empty() {
+            summary.failed = summary.failed_files.len();
+            summary.cancelled = self.cancel.load(Ordering::Relaxed);
+            return Ok(summary);
+        }
+        summary.cancelled = !verification?;
         if !summary.cancelled {
             if let Some(old) = previous
                 && self.source_guard.is_some()
@@ -770,6 +790,64 @@ impl Batch<'_> {
             emit(summary.progress(None));
         }
         Ok(summary)
+    }
+
+    fn verify_source_previews(
+        &self,
+        output: &Directory,
+        manifest: &Manifest,
+        failures: &mut Vec<String>,
+    ) -> Result<bool, String> {
+        let width = verification_width(manifest.files.len());
+        self.metrics.verify_workers(width);
+        if !self.metrics.measure("verify_sources", || {
+            self.verify_export_sources(manifest, self.cancel)
+        })? {
+            return Ok(false);
+        }
+        let previews: Vec<_> = manifest.files.iter().collect();
+        let mut paths = BTreeMap::new();
+        for (_, preview) in &previews {
+            *paths.entry(preview.preview.as_str()).or_insert(0) += 1;
+        }
+        ordered_workers(
+            previews.len(),
+            width,
+            self.cancel,
+            |index| {
+                let (name, preview) = previews[index];
+                self.metrics.measure("verify_webp", || {
+                    if paths[preview.preview.as_str()] != 1 {
+                        return Err(io::ErrorKind::AlreadyExists.into());
+                    }
+                    let path = export_preview_path(output, manifest.quality, name, preview)
+                        .ok_or(io::ErrorKind::InvalidData)?;
+                    let file = storage::read_file(&path)?;
+                    read_verified_file(&file, preview.size, &preview.sha256)?
+                        .ok_or(io::ErrorKind::InvalidData)?;
+                    Ok::<_, io::Error>(())
+                })
+            },
+            |index, result| {
+                if let Err(error) = result {
+                    let diagnostic = Diagnostic::new(
+                        "LR_OUTPUT_UNVERIFIED",
+                        "output",
+                        "Nie można potwierdzić podglądu WebP.",
+                    )
+                    .io(&error)
+                    .io_at("webp", "verify_webp");
+                    self.metrics.terminal_failure(&diagnostic);
+                    failures.push(previews[index].0.clone());
+                }
+                false
+            },
+        )
+        .map_err(|error| error.display())?;
+        if !failures.is_empty() {
+            return Err(unverified_output());
+        }
+        Ok(!self.cancel.load(Ordering::Relaxed))
     }
 
     fn updated_ai_source(&self, previous: Option<&SelectionSnapshot>) -> Option<AiSource> {
@@ -989,8 +1067,9 @@ fn publish_manifest(
     batch: &Batch<'_>,
 ) -> Result<(String, PhotoCounts), String> {
     let metrics = batch.metrics;
-    let actual = read_json_bytes(&output.path.join(NAME))
-        .map_err(|error| destination_problem(metrics, "read_index_before_publish", &error))?;
+    let actual = read_json_bytes(&output.path.join(NAME)).map_err(|error| {
+        destination_problem(metrics, "index", "read_index_before_publish", &error)
+    })?;
     if actual.as_deref().map(digest).as_ref() != previous.map(|old| &old.selection.manifest_sha256)
     {
         return Err(stale_output());
@@ -1023,10 +1102,12 @@ fn publish_manifest(
     {
         let mut stored: serde_json::Value =
             serde_json::from_slice(&actual).map_err(|_| damaged_selection())?;
-        let stored_counts = serde_json::to_value(&summary)
-            .map_err(|error| selection_write_error(&io::Error::other(error)))?;
-        let source = serde_json::to_value(ai_source)
-            .map_err(|error| selection_write_error(&io::Error::other(error)))?;
+        let stored_counts = serde_json::to_value(&summary).map_err(|error| {
+            selection_problem(metrics, "serialize_index", &io::Error::other(error))
+        })?;
+        let source = serde_json::to_value(ai_source).map_err(|error| {
+            selection_problem(metrics, "serialize_index", &io::Error::other(error))
+        })?;
         let unchanged = stored["display_names"] == display_names
             && stored["summary"] == stored_counts
             && stored.get("ai_source") == Some(&source);
@@ -1038,7 +1119,8 @@ fn publish_manifest(
         stored["summary"] = stored_counts;
         stored["ai_source"] = source;
         stored["display_names"] = display_names;
-        let bytes = manifest_bytes(&stored).map_err(|error| selection_write_error(&error))?;
+        let bytes = manifest_bytes(&stored)
+            .map_err(|error| selection_problem(metrics, "serialize_index", &error))?;
         if unchanged && !was_pretty && !is_pretty_manifest(&bytes) {
             return Ok((old.selection.manifest_sha256.clone(), summary));
         }
@@ -1077,7 +1159,7 @@ fn publish_manifest(
             display_names: &display_names,
         })
     }
-    .map_err(|error| selection_write_error(&error))?;
+    .map_err(|error| selection_problem(metrics, "serialize_index", &error))?;
     let hash = digest(&bytes);
     if let Some(old) = previous
         && hash == old.selection.manifest_sha256
@@ -1097,7 +1179,7 @@ fn publish_manifest(
         storage::publish_measured(output, OsStr::new(NAME), &bytes, false, Some(metrics))
     }
     .map_err(|error| {
-        let _ = destination_problem(metrics, "publish_manifest", &error);
+        let _ = destination_problem(metrics, "index", "publish_manifest", &error);
         selection_write_error(&error)
     })?;
     if output.is_private_stage() {
@@ -1105,7 +1187,9 @@ fn publish_manifest(
         // handing the whole staged directory to the client as a complete set.
         metrics.measure("verify_staged_manifest", || {
             let saved = read_json_bytes(&output.path.join(NAME))
-                .map_err(|error| destination_problem(metrics, "verify_staged_manifest", &error))?
+                .map_err(|error| {
+                    destination_problem(metrics, "index", "verify_staged_manifest", &error)
+                })?
                 .ok_or_else(unverified_output)?;
             if digest(&saved) != hash {
                 return Err(unverified_output());
@@ -1152,7 +1236,7 @@ impl<'a> Stage<'a> {
     fn new(parent: &Directory, metrics: &'a Metrics) -> Result<Self, String> {
         Directory::stage(parent)
             .map(|directory| Self(Some(directory), metrics))
-            .map_err(|error| destination_problem(metrics, "create_staging", &error))
+            .map_err(|error| destination_problem(metrics, "gallery", "create_staging", &error))
     }
 
     fn directory(&self) -> &Directory {
@@ -1171,7 +1255,7 @@ impl<'a> Stage<'a> {
                 if collision(&error) {
                     foreign_output()
                 } else {
-                    destination_problem(metrics, "publish_directory", &error)
+                    destination_problem(metrics, "gallery", "publish_directory", &error)
                 }
             })?;
         self.0.take();
@@ -1202,6 +1286,93 @@ impl Drop for Stage<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_export_lists_all_three_bad_previews_and_keeps_staging_private() {
+        let fixture = tempfile::tempdir().unwrap();
+        let source = fixture.path();
+        let image = image::RgbImage::from_pixel(8, 8, image::Rgb([20, 35, 44]));
+        for i in 1..=4 {
+            image.save(source.join(format!("public-{i}.jpg"))).unwrap();
+        }
+        let metrics = Metrics::default();
+        let mut damaged = false;
+        let mut damaged_names = Vec::new();
+        let summary = source_folder_export(
+            SourceFolderRequest {
+                source_guard: Some("check"),
+                folder: source,
+                preview_directory: None,
+                quality: 80,
+                full_snapshot: false,
+                photos: BTreeMap::new(),
+                ai_source: None,
+            },
+            &AtomicBool::new(false),
+            &metrics,
+            |progress| {
+                if progress.processed != 4 || damaged {
+                    return;
+                }
+                let stage = fs::read_dir(source)
+                    .unwrap()
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .find(|path| path.is_dir())
+                    .unwrap();
+                let mut previews: Vec<_> = fs::read_dir(stage)
+                    .unwrap()
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .filter(|path| path.extension().is_some_and(|ext| ext == "webp"))
+                    .collect();
+                previews.sort();
+                assert_eq!(previews.len(), 4);
+                for i in 1..=4 {
+                    let name = format!("public-{i}.jpg");
+                    let stamp = storage::source_attributes(&source.join(&name)).unwrap();
+                    let key = preview_key(&name, 80, &stamp).unwrap();
+                    if previews[..3].iter().any(|preview| {
+                        preview
+                            .file_name()
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .starts_with(&key)
+                    }) {
+                        damaged_names.push(name);
+                    }
+                }
+                fs::remove_file(&previews[0]).unwrap();
+                fs::write(&previews[1], b"RIFF....WEBP").unwrap();
+                fs::write(&previews[2], b"not a preview").unwrap();
+                damaged = true;
+            },
+        )
+        .unwrap();
+        assert!(damaged);
+        assert_eq!(summary.failed, 3);
+        assert_eq!(damaged_names.len(), 3);
+        assert_eq!(summary.failed_files, damaged_names);
+        assert!(summary.available_output.is_none() && !summary.output_dir.exists());
+        assert_eq!(metrics.terminal_error(), Some("LR_OUTPUT_UNVERIFIED"));
+        let snapshot = metrics.snapshot(4).unwrap();
+        assert_eq!(snapshot["phases"]["verify_webp"]["operations"], 4);
+        assert_eq!(snapshot["phases"]["verify_webp"]["failures"], 3);
+        assert_eq!(snapshot["phases"]["verify_set"]["failures"], 1);
+        let errors = snapshot["errors"].as_array().unwrap();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error["reason"] == "not_found" && error["count"] == 1)
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error["reason"] == "invalid_data" && error["count"] == 2)
+        );
+        assert!(!snapshot.to_string().contains("public-"));
+    }
 
     #[test]
     fn large_index_uses_multiline_rows_and_keeps_source_identity_exact() {

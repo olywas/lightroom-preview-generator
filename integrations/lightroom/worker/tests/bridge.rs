@@ -127,18 +127,26 @@ fn diagnostics_exports_only_technical_fields_and_keeps_a_bounded_history() {
 }
 
 fn lightroom_diagnostics(log_rows: &[Value]) -> Value {
+    diagnostics_with_worker(
+        log_rows,
+        &[(
+            "job",
+            json!({
+                "component":"PreviewGeneratorWorker", "job_id":ID, "event_id":ID,
+                "stage":"source_folder", "code":"LR_JOB_INCOMPLETE", "status":"ERROR", "unix_time":1
+            }),
+        )],
+    )
+}
+
+fn diagnostics_with_worker(log_rows: &[Value], workers: &[(&str, Value)]) -> Value {
     let profile = tempfile::tempdir().unwrap();
     let logs = profile.path().join("PreviewGenerator/Logs");
     fs::create_dir_all(&logs).unwrap();
-    let worker_error = json!({
-        "component":"PreviewGeneratorWorker", "job_id":ID, "event_id":ID,
-        "stage":"source_folder", "code":"LR_JOB_INCOMPLETE", "status":"ERROR", "unix_time":1
-    });
-    fs::write(
-        logs.join(format!("job-{ID}.json")),
-        worker_error.to_string(),
-    )
-    .unwrap();
+    for (prefix, row) in workers {
+        let id = row["job_id"].as_str().unwrap();
+        fs::write(logs.join(format!("{prefix}-{id}.json")), row.to_string()).unwrap();
+    }
     let lua_log: String = log_rows.iter().map(|row| format!("{row}\n")).collect();
     fs::write(logs.join("lightroom-1789000000.jsonl"), lua_log).unwrap();
     let process = Command::new(env!("CARGO_BIN_EXE_PreviewGeneratorWorker"))
@@ -153,6 +161,407 @@ fn lightroom_diagnostics(log_rows: &[Value]) -> Value {
         .path()
         .join(format!("PreviewGenerator/Reports/diagnostics-{ID}.json"));
     serde_json::from_slice(&fs::read(report).unwrap()).unwrap()
+}
+
+#[test]
+fn diagnostics_distinguishes_report_directory_lock_and_existing_report() {
+    for (name, expected) in [
+        ("Logs", "LR_DIAGNOSTICS_LOG_DIRECTORY_FAILED"),
+        ("Reports", "LR_DIAGNOSTICS_REPORT_DIRECTORY_FAILED"),
+        ("Reports/.report.lock", "LR_DIAGNOSTICS_REPORT_LOCK_FAILED"),
+        (
+            "Reports/diagnostics-92ad0bb9-1428-468a-8be3-8321879ad9c9.json",
+            "LR_DIAGNOSTICS_REPORT_CREATE_FAILED",
+        ),
+    ] {
+        let profile = tempfile::tempdir().unwrap();
+        let dir = profile.path();
+        let foreign = dir.join("PreviewGenerator").join(name);
+        fs::create_dir_all(foreign.parent().unwrap()).unwrap();
+        fs::write(&foreign, b"foreign").unwrap();
+        let status = Command::new(env!("CARGO_BIN_EXE_PreviewGeneratorWorker"))
+            .env("TEMP", dir)
+            .env("TMP", dir)
+            .env("LOCALAPPDATA", dir)
+            .args(["--diagnostics", ID])
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(1));
+        let result = fs::read_to_string(dir.join(format!("preview-{ID}.result"))).unwrap();
+        assert_eq!(result.lines().nth(1), Some(expected));
+        assert!(result.contains(ID));
+        assert_eq!(fs::read(foreign).unwrap(), b"foreign");
+        if name != "Logs" {
+            let log: Value = serde_json::from_slice(
+                &fs::read(dir.join(format!("PreviewGenerator/Logs/job-{ID}.json"))).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(log["communication_details"][0]["role"], "report");
+            assert_eq!(log["communication_details"][0]["code"], expected);
+        }
+    }
+}
+
+#[test]
+fn diagnostics_log_failure_does_not_replace_the_original_failure() {
+    let profile = tempfile::tempdir().unwrap();
+    let file = profile
+        .path()
+        .join(format!("PreviewGenerator/Logs/job-{ID}.json"));
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, b"foreign").unwrap();
+    let reply = call_in(
+        profile.path(),
+        ID,
+        json!({"version":0,"lang":"en","mode":"export"}),
+    );
+    assert_eq!(reply[1], "LR_JOB_FORMAT");
+    assert!(reply[2].contains("LR_LOG_JOB_CREATE_FAILED"));
+    assert!(reply[2].contains("Win32"));
+    assert!(reply[2].contains(ID));
+    assert_eq!(fs::read(file).unwrap(), b"foreign");
+}
+
+#[test]
+fn diagnostics_same_second_preserves_the_latest_lua_failure_and_probe_cause() {
+    let first = "12ad0bb9-1428-468a-8be3-8321879ad9c9";
+    let e = |id, stage, code, counts| {
+        json!({"event_id":id,"unix_time":100,
+        "component":"PreviewGeneratorLightroom","code":code,"stage":stage,"counts":counts})
+    };
+    let report = diagnostics_with_worker(
+        &[
+            e(
+                first,
+                "export",
+                "LR_SELECTION_EMPTY",
+                json!({"exportFailed":1}),
+            ),
+            e(
+                ID,
+                "worker",
+                "LR_WORKER_PROBE_JSON_FAILED",
+                json!({"sdkReason":2,"idleMs":2345}),
+            ),
+            e(
+                ID,
+                "export",
+                "LR_WORKER_UNEXPECTED",
+                json!({"exportFailed":1}),
+            ),
+        ],
+        &[],
+    );
+    let latest = &report["last_export"];
+    assert_eq!(latest["event_id"], ID);
+    assert_eq!(latest["cause_code"], "LR_WORKER_PROBE_JSON_FAILED");
+    assert_eq!(latest["sdk_reason"], "Odmowa dostępu.");
+    assert_eq!(latest["slowest_check"]["duration_ms"], 2345);
+    assert_eq!(report["last_incident"], *latest);
+}
+
+#[test]
+fn diagnostics_bounded_report_starts_with_headlines_and_excludes_expired_failures() {
+    let profile = tempfile::tempdir().unwrap();
+    let logs = profile.path().join("PreviewGenerator/Logs");
+    fs::create_dir_all(&logs).unwrap();
+    let mut row = json!({"component":"PreviewGeneratorLightroom","stage":"export","code":"LR_JOB_DONE",
+        "event_id":ID,"version":env!("CARGO_PKG_VERSION"),"unix_time":2,"lightroom_version":"16.0.1",
+        "counts":{"sourceUnc":1,"targetUnc":1,"sourceDepth":5,"targetDepth":6,
+        "sessionPhotoCount":400,"catalogCount":401,"selectedCount":300}});
+    for i in 1..=64 {
+        row["unix_time"] = i.into();
+        let body = format!("{row}\n").repeat(150);
+        assert!(body.len() < 65536);
+        fs::write(logs.join(format!("lightroom-{i}.jsonl")), body).unwrap();
+    }
+    row["unix_time"] = 0.into();
+    row["code"] = "LR_SELECTION_EMPTY".into();
+    fs::write(logs.join("lightroom-0.jsonl"), format!("{row}\n")).unwrap();
+    let ok = Command::new(env!("CARGO_BIN_EXE_PreviewGeneratorWorker"))
+        .env("TEMP", profile.path())
+        .env("TMP", profile.path())
+        .env("LOCALAPPDATA", profile.path())
+        .args(["--diagnostics", ID])
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let text = fs::read_to_string(
+        profile
+            .path()
+            .join(format!("PreviewGenerator/Reports/diagnostics-{ID}.json")),
+    )
+    .unwrap();
+    let report: Value = serde_json::from_str(&text).unwrap();
+    assert!(text.len() <= 4 * 1024 * 1024);
+    assert!(report["skipped"].as_u64().unwrap() > 0);
+    assert!(report["last_incident"].is_null());
+    assert_eq!(report["statistics"]["exports"]["completed"], 1);
+    assert!(text.find("\"last_export\"").unwrap() < text.find("\"events\"").unwrap());
+}
+
+#[test]
+fn diagnostics_real_job_read_failure_is_distinct_from_invalid_json_and_result_collision() {
+    let profile = tempfile::tempdir().unwrap();
+    let logs = profile.path().join("PreviewGenerator/Logs");
+    let other = "82ad0bb9-1428-468a-8be3-8321879ad9c9";
+    let bad = "72ad0bb9-1428-468a-8be3-8321879ad9c9";
+    let path = |id, ext| profile.path().join(format!("preview-{id}.{ext}"));
+    fs::write(path(other, "result"), b"foreign").unwrap();
+    fs::write(path(bad, "json"), b"not-json").unwrap();
+    for id in [ID, other, bad] {
+        assert!(
+            !worker_command(profile.path(), id)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    assert_eq!(fs::read(path(other, "result")).unwrap(), b"foreign");
+    let raw = |prefix, id| -> Value {
+        serde_json::from_slice(&fs::read(logs.join(format!("{prefix}-{id}.json"))).unwrap())
+            .unwrap()
+    };
+    let reserve = raw("transport", other);
+    assert_eq!(reserve["code"], "LR_RESULT_RESERVE_FAILED");
+    assert_eq!(
+        reserve["communication_details"][0]["reason"],
+        "already_exists"
+    );
+    let read = raw("job", ID);
+    assert_eq!(read["communication_details"][0]["operation"], "open");
+    assert_eq!(read["code"], "LR_JOB_READ_FAILED");
+    assert_eq!(raw("job", bad)["code"], "LR_JOB_FORMAT");
+    let marker = json!({"unix_time":1,"component":"PreviewGeneratorLightroom",
+        "event_id":other,"stage":"export","code":"LR_EXPORT_STARTED"});
+    let report = diagnostics_with_worker(&[marker], &[("transport", reserve)]);
+    let error = &report["last_incident"];
+    assert_eq!(error["role"], "result");
+    assert_eq!(error["operation"], "create");
+    assert_eq!(error["reason"], "already_exists");
+    assert!(error["next_step"].as_str().unwrap().contains("TEMP"));
+}
+
+#[test]
+fn diagnostics_does_not_confuse_stale_ticket_failure_recovery_and_slow_cancellation() {
+    let second = "82ad0bb9-1428-468a-8be3-8321879ad9c9";
+    let event = |id, time, stage, code, counts| {
+        json!({"component":"PreviewGeneratorLightroom",
+        "event_id":id,"unix_time":time,"stage":stage,"code":code,"counts":counts})
+    };
+    let report = diagnostics_with_worker(
+        &[
+            event(
+                ID,
+                1,
+                "export",
+                "LR_EXPORT_SOURCE_TICKET_PENDING",
+                json!({}),
+            ),
+            event(ID, 2, "export", "LR_EXPORT_SOURCE_REVERIFIED", json!({})),
+            event(
+                ID,
+                3,
+                "export",
+                "LR_EXPORT_SOURCE_DISK_MEMBERS_CHANGED",
+                json!({"exportFailed":1}),
+            ),
+            event(
+                ID,
+                3,
+                "export",
+                "LR_EXPORT_SOURCE_CHANGED",
+                json!({"exportFailed":1}),
+            ),
+            event(second, 4, "export", "LR_EXPORT_STARTED", json!({})),
+            event(
+                second,
+                5,
+                "worker",
+                "LR_WORKER_TEMP_PATH_KEY_STARTED",
+                json!({}),
+            ),
+            event(
+                second,
+                124,
+                "worker",
+                "LR_WORKER_TEMP_PATH_KEY_DONE",
+                json!({"idleMs":119123}),
+            ),
+            event(
+                second,
+                124,
+                "worker",
+                "LR_WORKER_PREFLIGHT_CANCELLED",
+                json!({}),
+            ),
+            event(second, 124, "export", "LR_EXPORT_CANCELED", json!({})),
+        ],
+        &[],
+    );
+    let error = &report["last_incident"];
+    assert_eq!(error["code"], "LR_EXPORT_SOURCE_CHANGED");
+    assert_eq!(error["cause_code"], "LR_EXPORT_SOURCE_DISK_MEMBERS_CHANGED");
+    assert!(
+        error["explanation"]
+            .as_str()
+            .unwrap()
+            .contains("oryginałów")
+    );
+    let latest = &report["last_export"];
+    assert_eq!(latest["status"], "cancelled");
+    assert_eq!(latest["cancel_stage"], "preflight");
+    assert_eq!(latest["max_gap_seconds"], 119);
+    assert_eq!(latest["slowest_check"]["duration_ms"], 119123);
+    assert_eq!(report["statistics"]["exports"]["failed"], 1);
+}
+
+#[test]
+fn diagnostics_correlates_interleaved_exports_without_inventing_a_windows_error() {
+    let b = "82ad0bb9-1428-468a-8be3-8321879ad9c9";
+    let c = "72ad0bb9-1428-468a-8be3-8321879ad9c9";
+    let d = "62ad0bb9-1428-468a-8be3-8321879ad9c9";
+    let row = |id, time: u64, stage, code, counts| {
+        json!({
+            "component":"PreviewGeneratorLightroom","event_id":id,"unix_time":time/1000,
+            "unix_ms":time,"stage":stage,"code":code,"version":env!("CARGO_PKG_VERSION"),"lightroom_version":"15.1","counts":counts
+        })
+    };
+    let report = diagnostics_with_worker(
+        &[
+            row(b, 1000, "export", "LR_EXPORT_STARTED", json!({})),
+            row(
+                b,
+                1001,
+                "export",
+                "LR_EXPORT_SOURCE_TICKET_PENDING",
+                json!({}),
+            ),
+            row(b, 1002, "export", "LR_EXPORT_SOURCE_REVERIFIED", json!({})),
+            row(ID, 1100, "export", "LR_EXPORT_STARTED", json!({})),
+            row(
+                ID,
+                120100,
+                "worker",
+                "LR_WORKER_TEMP_FILE_FLUSH_FAILED",
+                json!({
+                    "ioRole":1,"ioOperation":3,"ioFailureKind":1,"ioOperationMs":52,"luaErrno":32,
+                    "previousWorkerLogMs":301,"private":"C:/private-source"
+                }),
+            ),
+            row(
+                c,
+                120105,
+                "worker",
+                "LR_WORKER_TEMP_FILE_CLOSE_FAILED",
+                json!({"ioRole":2,"luaErrno":5}),
+            ),
+            row(
+                ID,
+                120110,
+                "export",
+                "LR_WORKER_JOB_WRITE_FAILED",
+                json!({"exportFailed":1}),
+            ),
+            row(b, 120109, "export", "LR_JOB_DONE", json!({})),
+            row(
+                c,
+                120200,
+                "export",
+                "LR_JOB_CANCELLED",
+                json!({"exportFailed":1}),
+            ),
+            row(d, 120205, "export", "LR_EXPORT_STARTED", json!({})),
+            row(
+                d,
+                120300,
+                "worker",
+                "LR_WORKER_TEMP_PATH_KEY_STARTED",
+                json!({
+                    "ioRole":9,"ioOperation":0,"ioFailureKind":5,"ioOperationMs":-2,"luaErrno":"private-source"
+                }),
+            ),
+            row(
+                ID,
+                120400,
+                "diagnostics",
+                "LR_DIAGNOSTICS_WRITE_FAILED",
+                json!({"ioRole":3,"diagnosticLogFailures":2}),
+            ),
+        ],
+        &[],
+    );
+    let stats = &report["statistics"];
+    assert_eq!(
+        stats["exports"],
+        json!({"total":4,"failed":1,"completed":1,"cancelled":1,"without_result":1})
+    );
+    assert_eq!(stats["source_recoveries"], 1);
+    assert_eq!(stats["diagnostic_log_failures"], 2);
+    assert_eq!(stats["max_previous_worker_log_ms"], 301);
+    assert_eq!(
+        report["last_export"]["last_marker"],
+        "LR_WORKER_TEMP_PATH_KEY_STARTED"
+    );
+    let failure = &report["last_incident"];
+    assert_eq!(failure["event_id"], ID);
+    assert_eq!(failure["max_gap_ms"], 119000);
+    assert_eq!(failure["code"], "LR_WORKER_JOB_WRITE_FAILED");
+    assert_eq!(failure["cause_code"], "LR_WORKER_TEMP_FILE_FLUSH_FAILED");
+    assert_eq!(failure["operation"], "flush");
+    assert_eq!(failure["role"], "job");
+    assert_eq!(failure["lua_errno"], 32);
+    assert!(failure["os_code"].is_null());
+    assert_eq!(report["last_lightroom_error"]["code"], failure["code"]);
+    assert_eq!(report["events"][10]["counts"], json!({}));
+    assert!(!report.to_string().contains("private-source"));
+}
+
+#[test]
+fn diagnostics_prioritizes_terminal_write_over_nonfatal_and_secondary_errors() {
+    let worker = json!({
+        "component":"PreviewGeneratorWorker", "job_id":ID,"event_id":ID,
+        "stage":"source_folder","code":"LR_INDEX_RENAME_LOCKED","status":"ERROR",
+        "unix_time":10,"unix_ms":10123,"counts":{"cancelled":true},"additional_communication_errors":4,
+        "errors":[
+            {"code":"KADR_OUTPUT_WRITE","operation":"write_staged","os_code":5,"role":"webp"},
+            {"terminal":true,"code":"KADR_OUTPUT_WRITE","worker_code":"LR_INDEX_RENAME_LOCKED",
+             "stage":"write_manifest","operation":"replace_index","os_code":32,
+             "reason":"sharing_violation","role":"index","count":1,"attempts":4,"wait_ms":810},
+            {"code":"KADR_OUTPUT_WRITE","operation":"secret","reason":"secret","role":"secret","attempts":-1}
+        ]
+    });
+    let result = json!({
+        "component":"PreviewGeneratorWorker","job_id":ID,"event_id":ID,
+        "stage":"communication","code":"LR_RESULT_WRITE_FAILED","status":"ERROR",
+        "unix_time":11,"unix_ms":11123,"truncated":true,
+        "communication_details":[{"stage":"communication","code":"LR_RESULT_WRITE_FAILED","role":"result",
+            "reason":"disk_full","os_code":112,"operation":"write","count":1}]
+    });
+    let report = diagnostics_with_worker(&[], &[("job", worker), ("transport", result)]);
+    let incident = &report["last_incident"];
+    assert_eq!(incident["code"], "LR_INDEX_RENAME_LOCKED");
+    assert_eq!(incident["os_code"], 32);
+    assert_eq!(incident["role"], "index");
+    assert_eq!(incident["reason"], "sharing_violation");
+    assert_eq!(incident["operation"], "replace_index");
+    assert_eq!(incident["attempts"], 4);
+    assert_eq!(incident["wait_ms"], 810);
+    assert_eq!(incident["transport_code"], "LR_RESULT_WRITE_FAILED");
+    assert_eq!(report["events"][0]["additional_communication_errors"], 4);
+    // Two output failures plus the separate failure returning the result.
+    assert_eq!(report["statistics"]["native_io"]["failed_operations"], 3);
+    assert_eq!(report["statistics"]["native_io"]["additional_errors"], 4);
+    assert_eq!(report["statistics"]["native_io"]["retry_wait_ms"], 810);
+    assert_eq!(
+        report["events"][1]["communication_details"][0]["role"],
+        "result"
+    );
+    assert_eq!(report["statistics"]["exports"]["failed"], 1);
+    assert_eq!(report["statistics"]["truncated_records"], 1);
+    assert_eq!(report["statistics"]["failure_groups"][0]["exports"], 1);
+    assert_eq!(report["statistics"]["failure_groups"][0]["os_code"], 32);
+    assert!(!report.to_string().contains("secret"));
 }
 
 #[test]
@@ -389,7 +798,6 @@ fn a_cancel_marker_stops_the_job_before_any_new_output() {
     let log: Value = serde_json::from_slice(&fs::read(&reply[4]).unwrap()).unwrap();
     assert_eq!(log["code"], "LR_JOB_CANCELLED");
     assert_eq!(log["status"], "CANCELLED");
-    assert_eq!(log["counts"]["cancelled"], true);
     assert_eq!(log["counts"]["cancelled"], true);
 }
 
@@ -1263,7 +1671,8 @@ fn source_folder_indexes_all_originals_and_refreshes_only_their_annotations() {
     };
     let first = phases(ID);
     assert_eq!(first["verify_sources"]["operations"], 1);
-    assert_eq!(first["verify_webp"]["operations"], 1);
+    assert_eq!(first["verify_webp"]["operations"], 4);
+    assert_eq!(first["verify_webp"]["failures"], 0);
     assert_eq!(first["create_staged"]["operations"], 5);
     assert_eq!(first["flush_staged"]["operations"], 5);
     assert_eq!(first["verify_staged_manifest"]["operations"], 1);

@@ -10,7 +10,7 @@ local Diagnostics = {}
 local component = '{"component":"PreviewGeneratorLightroom"'
 local segmentBytes = 64 * 1024
 local segmentCount = 4
-local segment, writing
+local segment, writing, pendingLogFailure
 local reportRunning
 local stages = {
     catalog = true, diagnostics = true, export = true, generate = true, progress = true, render = true, retry = true,
@@ -27,6 +27,7 @@ local counterKeys = {
     'sourcePathLength', 'targetPathLength', 'sourceDepth', 'targetDepth', 'sourceUnc', 'targetUnc',
     'sourceNonAscii', 'targetNonAscii', 'sourceDrive', 'targetDrive', 'defaultPreviewFolder',
     'sdkException', 'sdkReason', 'sdkLine',
+    'ioRole', 'ioOperation', 'ioFailureKind', 'ioOperationMs', 'luaErrno', 'diagnosticLogFailures',
 }
 local statusKeys = { 'entryStatus', 'diskStatus', 'catalogStatus', 'membershipStatus', 'ratingsStatus', 'flagsStatus', 'selectionStatus' }
 local knownStatuses = { complete = true, partial = true, unavailable = true }
@@ -36,6 +37,21 @@ end
 
 local function boundedInteger(value)
     return type(value) == 'number' and value >= 0 and value <= 2147483647 and math.floor(value + 0.5)
+end
+
+function Diagnostics.fileCall(role, operation, allowBareNil, action, ...)
+    local start = LrDate.currentTime()
+    local ok, value, message, errno = LrTasks.pcall(action, ...)
+    local duration = (LrDate.currentTime() - start) * 1000
+    -- Some Lightroom builds return bare nil after a successful write or close.
+    if ok and value ~= false and (value ~= nil or (allowBareNil and message == nil and errno == nil)) then
+        return value, nil, duration
+    end
+    return nil, {
+        ioRole = role, ioOperation = operation, ioFailureKind = ok and 1 or 2, ioOperationMs = duration,
+        -- Lua's I/O library returns a C runtime errno. SDK errors have no such contract.
+        luaErrno = ok and operation <= 4 and type(errno) == 'number' and boundedInteger(errno) == errno and errno or nil,
+    }
 end
 
 -- Never copy a path or the raw exception text into a shareable log.
@@ -97,8 +113,8 @@ local function record(id, stage, code, elapsedMs, counts, unixTime)
     local fields = {
         component,
         '"lightroom_version":"' .. lightroomVersion() .. '"',
-        string.format('"version":"%s","stage":"%s","code":"%s","unix_time":%.0f',
-            version, stage, code, math.floor(unixTime)),
+        string.format('"version":"%s","stage":"%s","code":"%s","unix_time":%.0f,"unix_ms":%.0f',
+            version, stage, code, math.floor(unixTime), math.floor(unixTime * 1000)),
     }
     if uuid(id) then fields[#fields + 1] = '"event_id":"' .. id:lower() .. '"' end
     local elapsed = boundedInteger(elapsedMs)
@@ -164,53 +180,91 @@ end
 local function closeSegment()
     local previous = segment
     segment = nil
-    if previous then LrTasks.pcall(function() previous.file:close() end) end
-    return previous
+    if previous then
+        local _, failure = Diagnostics.fileCall(3, 4, true, function() return previous.file:close() end)
+        return previous, failure
+    end
 end
 
-local function append(row, unixTime)
-    if segment and segment.bytes + #row > segmentBytes then closeSegment() end
+local function rememberLogFailure(id, elapsedMs, failure, missed)
+    missed = missed or 1
+    if not pendingLogFailure then
+        failure.diagnosticLogFailures = missed
+        pendingLogFailure = { id = uuid(id) and id or nil, elapsedMs = boundedInteger(elapsedMs), counts = failure }
+        return
+    end
+    local pending = pendingLogFailure.counts
+    pending.diagnosticLogFailures = math.min(pending.diagnosticLogFailures + missed, 2147483647)
+end
+
+local function append(row, unixTime, id, elapsedMs)
+    if segment and segment.bytes + #row > segmentBytes then
+        local _, failure = closeSegment()
+        if failure then rememberLogFailure(id, elapsedMs, failure, 0) end
+    end
     if not segment then
         local folder = directory()
         if not folder then return false end
         local name = string.format('lightroom-%.0f.jsonl', unixTime * 1000)
         local path = LrFileUtils.chooseUniqueFileName(LrPathUtils.child(folder, name))
         -- Only write to a newly created file. A pre-existing path can never be opened for writing.
-        local file = io.open(path, 'wbx')
-        if not file then return false end
+        local file, failure = Diagnostics.fileCall(3, 1, false, io.open, path, 'wbx')
+        if failure then return false, failure end
         segment = { file = file, path = path, folder = folder, bytes = 0 }
     end
-    local written, writeError = segment.file:write(row)
-    if written == false or (written == nil and writeError ~= nil) then return false end
-    local flushed, flushError = segment.file:flush()
-    if flushed == false or (flushed == nil and flushError ~= nil) then return false end
+    local _, writeFailure = Diagnostics.fileCall(3, 2, true, function() return segment.file:write(row) end)
+    if writeFailure then return false, writeFailure end
+    local _, flushFailure = Diagnostics.fileCall(3, 3, true, function() return segment.file:flush() end)
+    if flushFailure then return false, flushFailure end
     if segment.bytes == 0 and not rotate(segment.folder, segment.path) then return false end
     segment.bytes = segment.bytes + #row
     return true
 end
 
-function Diagnostics.log(id, stage, code, elapsedMs, counts)
-    if writing then return nil, 'LR_DIAGNOSTICS_WRITE_FAILED' end
-    writing = true
-    local row
-    local ok, written = LrTasks.pcall(function()
-        local unixTime = LrDate.timeToPosixDate(LrDate.currentTime())
+local function writeRecord(id, stage, code, elapsedMs, counts)
+    local start, row
+    local ok, written, failure = LrTasks.pcall(function()
+        start = LrDate.currentTime()
+        local unixTime = LrDate.timeToPosixDate(start)
         row = record(id, stage, code, elapsedMs, counts, unixTime)
-        return append(row, unixTime)
+        return append(row, unixTime, id, elapsedMs)
     end)
-    if not ok or not written then
+    if ok and written then return true end
+    LrTasks.pcall(function()
         local previous = closeSegment()
-        if previous and previous.bytes == 0 then
-            LrTasks.pcall(function()
-                local actual = LrFileUtils.readFile(previous.path)
-                if type(actual) == 'string' and actual == row:sub(1, #actual) then
-                    LrFileUtils.delete(previous.path)
-                end
-            end)
+        if row and previous and previous.bytes == 0 then
+            local actual = LrFileUtils.readFile(previous.path)
+            if type(actual) == 'string' and actual == row:sub(1, #actual) then
+                LrFileUtils.delete(previous.path)
+            end
+        end
+    end)
+    local timed, finish = LrTasks.pcall(LrDate.currentTime)
+    return nil, failure or { ioRole = 3, ioOperation = 7, ioFailureKind = ok and 1 or 2,
+        ioOperationMs = timed and finish and start and (finish - start) * 1000 or nil }
+end
+
+function Diagnostics.log(id, stage, code, elapsedMs, counts)
+    if writing then
+        rememberLogFailure(id, elapsedMs, { ioRole = 3, ioOperation = 7, ioFailureKind = 4 })
+        return nil, 'LR_DIAGNOSTICS_WRITE_FAILED'
+    end
+    writing = true
+    local written, failure = writeRecord(id, stage, code, elapsedMs, counts)
+    if not written then
+        rememberLogFailure(id, elapsedMs, failure)
+    elseif pendingLogFailure then
+        -- Write the missed-event summary once the log works again, separately from the triggering incident.
+        local pending = pendingLogFailure
+        pendingLogFailure = nil
+        if not writeRecord(pending.id, 'diagnostics', 'LR_DIAGNOSTICS_WRITE_FAILED', pending.elapsedMs, pending.counts) then
+            local extra = pendingLogFailure and pendingLogFailure.counts.diagnosticLogFailures or 0
+            pending.counts.diagnosticLogFailures = math.min(pending.counts.diagnosticLogFailures + extra, 2147483647)
+            pendingLogFailure = pending
         end
     end
     writing = false
-    if ok and written then return true end
+    if written then return true end
     return nil, 'LR_DIAGNOSTICS_WRITE_FAILED'
 end
 

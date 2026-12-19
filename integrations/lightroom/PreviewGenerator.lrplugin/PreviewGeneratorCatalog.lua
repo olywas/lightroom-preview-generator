@@ -505,7 +505,7 @@ end
 -- Cross-check live selection against a dialog inventory or a freshly read one.
 function Catalog.verifySourceSelection(catalog, snapshot, counts)
     if not snapshot or not Catalog.isCurrentCatalog(catalog, snapshot) then
-        return nil, 'LR_EXPORT_SOURCE_UNVERIFIED'
+        return nil, 'LR_EXPORT_SOURCE_UNVERIFIED', 'LR_EXPORT_SOURCE_CATALOG_MISMATCH'
     end
     local active = catalog:getTargetPhoto()
     if not active then return nil, 'LR_EXPORT_SOURCE_NO_ACTIVE' end
@@ -513,15 +513,23 @@ function Catalog.verifySourceSelection(catalog, snapshot, counts)
     local selected = catalog:getTargetPhotos()
     if type(selected) ~= 'table' then return nil, 'LR_SELECTION_READ_FAILED' end
     counts.activeSelectedCount = #selected
-    if active ~= snapshot.active or #selected ~= snapshot.count or catalog:getTargetPhoto() ~= active then
-        return nil, 'LR_SELECTION_CHANGED'
+    if active ~= snapshot.active then
+        return nil, 'LR_SELECTION_CHANGED', 'LR_EXPORT_SOURCE_ACTIVE_PHOTO_CHANGED'
+    end
+    if #selected ~= snapshot.count then
+        return nil, 'LR_SELECTION_CHANGED', 'LR_EXPORT_SOURCE_SELECTION_COUNT_CHANGED'
+    end
+    if catalog:getTargetPhoto() ~= active then
+        return nil, 'LR_SELECTION_CHANGED', 'LR_EXPORT_SOURCE_ACTIVE_PHOTO_CHANGED'
     end
     local seen = {}
     for _, photo in ipairs(selected) do
-        if seen[photo] or not snapshot.paths[photo] then return nil, 'LR_SELECTION_CHANGED' end
+        if seen[photo] or not snapshot.paths[photo] then
+            return nil, 'LR_SELECTION_CHANGED', 'LR_EXPORT_SOURCE_SELECTION_MEMBERS_CHANGED'
+        end
         seen[photo] = true
     end
-    if not seen[active] then return nil, 'LR_SELECTION_CHANGED' end
+    if not seen[active] then return nil, 'LR_SELECTION_CHANGED', 'LR_EXPORT_SOURCE_SELECTION_MEMBERS_CHANGED' end
     return selected
 end
 
@@ -635,9 +643,13 @@ function Catalog.folderExport(catalog, sourceFolder, selectedPhotos, aiSource, s
     if not scan then return nil, scanError end
     if scan.duplicate then return nil, 'LR_SELECTION_DUPLICATE_NAME' end
     if snapshot then
-        if scan.count ~= snapshot.originalCount then return nil, 'LR_EXPORT_SOURCE_CHANGED' end
+        if scan.count ~= snapshot.originalCount then
+            return nil, 'LR_EXPORT_SOURCE_CHANGED', 'LR_EXPORT_SOURCE_DISK_COUNT_CHANGED'
+        end
         for _, original in pairs(scan.names) do
-            if snapshot.members[original.name] == nil then return nil, 'LR_EXPORT_SOURCE_CHANGED' end
+            if snapshot.members[original.name] == nil then
+                return nil, 'LR_EXPORT_SOURCE_CHANGED', 'LR_EXPORT_SOURCE_DISK_MEMBERS_CHANGED'
+            end
         end
     end
 
@@ -656,7 +668,7 @@ function Catalog.folderExport(catalog, sourceFolder, selectedPhotos, aiSource, s
         if not validName(original.name) then return nil, 'LR_SELECTION_INVALID_PATH' end
         local listed = original.listed == true
         if (snapshot and snapshot.members[original.name] ~= listed) or (original.selected and not listed) then
-            return nil, 'LR_EXPORT_SOURCE_CHANGED'
+            return nil, 'LR_EXPORT_SOURCE_CHANGED', 'LR_EXPORT_SOURCE_CATALOG_MEMBERS_CHANGED'
         end
         original.listed = nil
         original.selected = original.selected == true

@@ -16,6 +16,30 @@ use std::time::Duration;
 const JPEG: &[u8] = include_bytes!("../../../tests/fixtures/gradient-landscape.jpg");
 const DIFFERENT_JPEG: &[u8] = include_bytes!("../../../tests/fixtures/gradient-portrait.jpg");
 
+#[test]
+fn gallery_verification_rejects_undecodable_webp_even_with_matching_hash() {
+    let folder = TestFolder::new();
+    let path = folder.0.join("preview.webp");
+    let accepts = |bytes: &[u8]| {
+        fs::write(&path, bytes).unwrap();
+        let file = File::open(&path).unwrap();
+        read_verified_file(&file, bytes.len() as u64, &digest(bytes))
+            .unwrap()
+            .is_some()
+    };
+    let pixels = vec![100; 1600 * 3];
+    let valid = webp::Encoder::from_rgb(&pixels, 1600, 1).encode(80.0);
+    assert!(accepts(&valid));
+    assert!(!accepts(b"RIFF\x04\x00\x00\x00WEBP"));
+    let damaged = &valid[..valid.len() / 2];
+    assert!(!accepts(damaged));
+    let too_wide = webp::Encoder::from_rgb(&[0; 1601 * 3], 1601, 1).encode(80.0);
+    assert!(!accepts(&too_wide));
+    let mut oversized = valid.to_vec();
+    oversized.resize(6 * 1024 * 1024 + 1, 0);
+    assert!(!accepts(&oversized));
+}
+
 struct TestFolder(PathBuf);
 
 impl TestFolder {
